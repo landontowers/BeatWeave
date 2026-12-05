@@ -202,6 +202,9 @@ set {
   target_lufs = -14.0
   default_pitch_mode = key_lock
   initial_bpm = 124.0
+  riser_style = 1       # riser sound: 0 noise sweep, 1 snare roll, 2 synth rise, 3 siren, 4 Shepard tone, 5 whoosh
+  riser_pitch = -2      # tonal riser sounds start on G3 (semitones from A3)...
+  riser_range = 24      # ...and climb two octaves by the peak of the build
 }
 
 # Track declarations (auto-analyzed on first load, overridable here)
@@ -344,6 +347,24 @@ once, computes all of its edits against that parse and applies them together:
   at. Their effects are baked in and go with them. The file keeps one BPM, so the tempo must be
   steady across the selection. Played back, the file passes through the deck's stretcher once
   more: the same level and timing within about 2 ms, though not bit-identical.
+- **Copy / paste** (`copy_songs`, `paste_songs`): a copy is each song's `play` statement text
+  (its effects included, and deck effects wholly inside it adopted as a move would), its
+  track's properties and its file. Pasting rewrites only the copy's track id, deck and `at`
+  and adds it at the timeline's end, so the effects stay on the song's grid. A track is
+  declared again (under a free id) unless the script already declares that file with the same
+  properties. Decks: an explicit deck for the earliest song, the rest keeping their offsets;
+  otherwise the songs' own decks, or the first rotation of the deck list that puts none of them
+  on another song.
+- **Insert after** (`insert_song_after`, planned by `plan_insert_after`): the new song starts at
+  the song's end and the next song (the earliest other song starting after the song's start and
+  ending after its end) starts at the new song's end, with no overlap. The next song and every
+  song starting at or after it move back by the same whole number of bars (through
+  `move_songs`, so their effects go with them); no song changes deck. The new song is cut short
+  only if it would run past where the next song lands. It goes on the first deck other than the
+  song's that is free over its span, else the song's own.
+- **Replace** (`replace_song`): a new `track` and `play` take the song's deck, start, end and
+  stretch mode; a lead-in (negative `cue_in`) is kept as far as the new song's intro allows,
+  so the downbeats line up. The old `play` statement is deleted with its effects.
 - **Pitch mode and other properties** (`set_song_props`): rewrite only the named properties.
 - **Remove**: deletes the `play` statement, its effects with it.
 - **New keyframe** (`add_effect_keyframe`): a GUI keyframe joins the song on that deck that

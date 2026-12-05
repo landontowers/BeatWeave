@@ -2,6 +2,7 @@ import { backendIpc } from '../ipc/client';
 import { findCombinableChains, findPlacementsStraddlingBeat } from '../lib/clipSplitSeam';
 import type {
   AstPatchPayload,
+  CopiedSong,
   LibraryEntry,
   LibrarySnapshot,
   PeakBucket,
@@ -523,6 +524,99 @@ class ProjectStore {
     }
   }
 
+  /**
+   * Inserts (`insert`: right after the song, later songs moving back) or swaps in (`replace`) a
+   * library song for song `placementId`, and selects it.
+   */
+  async insertOrReplaceSong(
+    kind: 'insert' | 'replace',
+    placementId: number,
+    flacPath: string,
+    bpmOverride: number | null = null,
+    downbeatOverride: number | null = null,
+  ) {
+    if (!this.snapshot) return;
+    const target = this.snapshot.compiled.placements.find((p) => p.id === placementId);
+    if (!target) return;
+    const prev = this.snapshot.script_text;
+    const oldTracks = new Set(Object.keys(this.snapshot.compiled.tracks));
+    this.error = null;
+    this.statusMessage =
+      kind === 'insert'
+        ? `Analyzing & inserting song after ${target.track_id}…`
+        : `Analyzing & replacing ${target.track_id}…`;
+    try {
+      const snap =
+        kind === 'insert'
+          ? await backendIpc.insertSongAfter(placementId, flacPath, bpmOverride, downbeatOverride)
+          : await backendIpc.replaceSong(placementId, flacPath, bpmOverride, downbeatOverride);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      const added = snap.compiled.placements.find((p) => !oldTracks.has(p.track_id));
+      this.selectedPlacementIds = added ? [added.id] : [];
+      this.libraryAction = null;
+      this.statusMessage =
+        kind === 'insert'
+          ? `Inserted ${added?.track_id ?? 'song'} after ${target.track_id}`
+          : `Replaced ${target.track_id} with ${added?.track_id ?? 'song'}`;
+    } catch (e) {
+      this.error = String(e);
+      this.statusMessage = kind === 'insert' ? 'Insert failed' : 'Replace failed';
+    }
+  }
+
+  /** Copies the selected songs, with their effects. */
+  async copySelectedPlacements(): Promise<boolean> {
+    const ids = [...this.selectedPlacementIds];
+    if (!this.snapshot || ids.length === 0) return false;
+    this.error = null;
+    try {
+      this.clipboard = await backendIpc.copySongs(ids);
+      const n = this.clipboard.length;
+      this.statusMessage = `Copied ${n} song${n === 1 ? '' : 's'}`;
+      return true;
+    } catch (e) {
+      this.error = String(e);
+      return false;
+    }
+  }
+
+  /** Copies the selected songs, then removes them. */
+  async cutSelectedPlacements() {
+    const ids = [...this.selectedPlacementIds];
+    if (!(await this.copySelectedPlacements())) return;
+    await this.removePlacements(ids);
+    const n = this.clipboard.length;
+    this.statusMessage = `Cut ${n} song${n === 1 ? '' : 's'}`;
+  }
+
+  /**
+   * Pastes the copied songs with the earliest at `atBeat`, on `deck` when given (the others
+   * keep their decks relative to it), else on their own decks or wherever they all fit, and
+   * selects them.
+   */
+  async pasteClipboard(atBeat: number, deck: string | null = null) {
+    if (!this.snapshot || this.clipboard.length === 0) return;
+    const key = (p: { track_id: string; deck: string; set_start_beat: number }) =>
+      `${p.track_id}|${p.deck}|${p.set_start_beat.toFixed(3)}`;
+    const before = new Set(this.snapshot.compiled.placements.map(key));
+    const prev = this.snapshot.script_text;
+    this.error = null;
+    try {
+      const snap = await backendIpc.pasteSongs(this.clipboard, Math.max(0, atBeat), deck);
+      if (prev !== snap.script_text) this.pushUndo(prev);
+      await this.applySnapshot(snap);
+      this.selectedPlacementIds = snap.compiled.placements
+        .filter((p) => !before.has(key(p)))
+        .map((p) => p.id);
+      const n = this.clipboard.length;
+      this.statusMessage = `Pasted ${n} song${n === 1 ? '' : 's'}`;
+    } catch (e) {
+      this.error = String(e);
+      this.statusMessage = 'Paste failed';
+    }
+  }
+
   async movePlacement(placementId: number, newDeck: string, newStartBeat: number) {
     await this.movePlacements([{ placementId, newDeck, newStartBeat }]);
   }
@@ -666,6 +760,16 @@ class ProjectStore {
 
   /** True while songs are being rendered into a combined file. */
   bouncing = $state(false);
+  /** Songs copied with Copy/Cut, kept across projects until the app closes. */
+  clipboard = $state<CopiedSong[]>([]);
+
+  /**
+   * Set while the Library is picking a song to insert after, or to replace, a song: its add
+   * buttons do that instead of adding to a deck.
+   */
+  libraryAction = $state<{ kind: 'insert' | 'replace'; placementId: number; label: string } | null>(
+    null,
+  );
 
   /**
    * Combines the selected songs. When they are all touching parts of split songs they are

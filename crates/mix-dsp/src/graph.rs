@@ -7,10 +7,11 @@ use crate::eq::IsolatorEq3;
 use crate::filter::{BipolarColorFilter, DjFilter, SweepFilter};
 use crate::fx::{StereoPingPongDelay, StereoReverb, StereoShimmerDelay};
 use crate::insert_fx::{
-    BeatRepeatRoll, Bitcrusher, NoiseRiser, Saturator, SidechainDuck, StereoChorus, StereoFlanger,
+    BeatRepeatRoll, Bitcrusher, Saturator, SidechainDuck, StereoChorus, StereoFlanger,
     StereoPanner, StereoPhaser, TempoAutoPan, TempoGate, TempoTremolo,
 };
 use crate::limiter::{TruePeakLimiter, db_to_lin};
+use crate::riser::Riser;
 use crate::smoother::OnePoleSmoother;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,6 +63,12 @@ pub struct DeckParams {
     pub tremolo_rate_beats: f64,
     pub riser_mix: f64,
     pub riser_res: f64,
+    /// A [`crate::RiserStyle`] number.
+    pub riser_style: f64,
+    /// The tonal styles' starting note, in semitones from A3.
+    pub riser_pitch: f64,
+    /// Semitones the tonal styles climb by the peak of the build.
+    pub riser_range: f64,
     pub lpf_mix: f64,
     pub lpf_res: f64,
     pub hpf_mix: f64,
@@ -118,6 +125,9 @@ impl Default for DeckParams {
             tremolo_rate_beats: 0.5,
             riser_mix: 0.0,
             riser_res: 2.2,
+            riser_style: 0.0,
+            riser_pitch: 0.0,
+            riser_range: 24.0,
             lpf_mix: 0.0,
             lpf_res: 1.0,
             hpf_mix: 0.0,
@@ -152,7 +162,7 @@ pub struct DeckChannel {
     pub duck: SidechainDuck,
     pub autopan: TempoAutoPan,
     pub tremolo: TempoTremolo,
-    pub riser: NoiseRiser,
+    pub riser: Riser,
     pub panner: StereoPanner,
     pub params: DeckParams,
     gain_smoother: OnePoleSmoother,
@@ -180,7 +190,7 @@ impl DeckChannel {
             duck: SidechainDuck::new(sample_rate),
             autopan: TempoAutoPan::new(sample_rate),
             tremolo: TempoTremolo::new(sample_rate),
-            riser: NoiseRiser::new(sample_rate),
+            riser: Riser::new(sample_rate),
             panner: StereoPanner::new(sample_rate),
             params: DeckParams::default(),
             gain_smoother: OnePoleSmoother::new(1.0, 8.0, sample_rate),
@@ -276,9 +286,15 @@ impl DeckChannel {
         self.autopan
             .process(&mut self.work_block, bpm, block_start_beat);
 
+        self.riser.set_params(
+            self.params.riser_mix,
+            self.params.riser_res,
+            self.params.riser_style,
+            self.params.riser_pitch,
+            self.params.riser_range,
+        );
         self.riser
-            .set_params(self.params.riser_mix, self.params.riser_res);
-        self.riser.process(&mut self.work_block);
+            .process(&mut self.work_block, bpm, block_start_beat);
 
         self.gain_smoother.set_target(db_to_lin(self.params.gain_db));
         self.fader_smoother

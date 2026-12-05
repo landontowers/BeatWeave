@@ -8,7 +8,8 @@ script both ways.
 Developed on both **macOS** and **Linux**; keep both working.
 
 Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.md),
-[GUI](docs/GUI_DESIGN.md), [design language](docs/DESIGN_LANGUAGE.md).
+[GUI](docs/GUI_DESIGN.md), [design language](docs/DESIGN_LANGUAGE.md),
+[v2: transitions, setlists & live playback](docs/V2_DESIGN.md) (proposed).
 
 ## Prerequisites
 
@@ -108,6 +109,9 @@ Click a clip (when no effect is active—press `Esc` to exit effect-drawing mode
 - **Move & multi-select:** Drag a clip horizontally in time or vertically onto another deck; all effects attached to that song move with it. Hold **`Ctrl`** (or **`Cmd`** on macOS) while dragging—or toggle **Ripple** in the top bar—to also shift every song starting after it by the same beat delta (keeping each following song on its own deck) so downstream transitions stay in sync. Hold **`Alt`** while dragging to bypass grid snapping, and use **`Ctrl/Cmd+Click`** or **`Ctrl/Cmd+A`** to select multiple clips.
 - **Box select:** With no effect selected, drag from empty lane space to draw a box: it selects every song lying wholly inside it (in time) on the decks it touches. `Ctrl/Cmd+Drag` adds to the selection; `Esc` cancels the box.
 - **Right-click menu:** Right-click a song (it is selected first unless it is already part of the selection) for **Split at playhead**, which splits every selected song the playhead is inside, **Combine clips** and **Delete**. Combining touching parts of a split song joins them back into one clip, with their effects still editable. Any other selection of two or more songs (on any decks, touching or not) is rendered into a new FLAC in `combined/` beside the script, exactly as it sounds with its effects baked in, and one clip of that file replaces them: a mashup you can move, trim and add effects to as a single song. It needs one steady tempo across the selection; undo brings the songs back (the file stays on disk). With an effect selected, right-clicking one of its points still deletes the point.
+- **Copy, cut & paste songs:** Select songs and press **`Ctrl/Cmd+C`** (or **`Ctrl/Cmd+X`** to cut), or use the right-click menu. **`Ctrl/Cmd+V`** pastes them at the playhead, keeping their spacing, properties and effects (deck effects lying wholly inside a song come along too). Pasted songs stay on their own decks when those are free; if not, the decks swap round together to a layout where they don't land on other songs. To choose the spot yourself, right-click empty lane space and pick **Paste here**: the first song goes on that deck at that beat, and the others keep their places relative to it. The clipboard lasts until the app closes, so you can copy from one project and paste into another; songs from the same file with the same settings reuse the existing track instead of declaring it twice.
+- **Insert a song between two songs:** Right-click a song → **Insert song after…**, then pick a song in the Library (its add button reads **Insert**; `Esc` or **Cancel** backs out). The new song starts exactly where that song ends, and the song that followed starts exactly where the new one ends, with no overlap: it and every later song move back by whole bars, keeping their decks and their effects. Make the transitions overlap afterwards by dragging. You can also drag a Library song onto a song with **Ripple** on (or `Ctrl/Cmd` held): a marker shows where it will go. The new song goes on a deck the previous song isn't on when one is free.
+- **Replace a song:** Right-click a song → **Replace with…**, then pick a song in the Library (its add button reads **Swap**). The new song takes the old one's deck, start and end, lined up on the same downbeat when the old song had a lead-in. The old song's effects go with it; the new one arrives with none.
 - **Trim (`cue_in` / `duration`):** Drag the left or right edge of any clip to crop or reveal its intro/outro cleanly along the beatgrid.
 - **Split at playhead:** Position the playhead inside a selected clip and click **Split** in the Clip Inspector (or use the right-click menu). Automation crossing the split is partitioned cleanly across the two resulting clips.
 - **Loop a region:** Click **Loop Reg** in the Clip Inspector, drag across the clip waveform to highlight a region, pick **`×2`**, **`×4`**, **`×8`**, or a custom repeat count (`2–64`), and click **Apply**.
@@ -131,13 +135,22 @@ Select a parameter under **Automation & FX** in the Inspector (or click a stem l
 | **Core** | `Fader`, `Stereo Pan`, `Pitch Keyshift` |
 | **3-Band EQ** | `EQ Low`, `EQ Mid`, `EQ High` (LR4 isolator) |
 | **Filter** | `Low Pass Filter` (`lpf.mix`), `High Pass Filter` (`hpf.mix`), `Filter Cutoff`, `Filter Resonance`, `Filter Mix`, `Color Filter (LPF/HPF)` |
-| **FX & Sends** | `Tempo Gate`, `Bitcrusher`, `Drive / Saturator`, `Flanger`, `Beat Roll`, `Echo Send`, `Echo Time (Beats)`, `Reverb Send`, `Phaser Mix`, `Chorus Mix`, `Sidechain Ducking`, `Tempo Auto-Pan`, `Tempo Tremolo`, `Shimmer Delay`, `Noise Riser` |
+| **FX & Sends** | `Tempo Gate`, `Bitcrusher`, `Drive / Saturator`, `Flanger`, `Beat Roll`, `Echo Send`, `Echo Time (Beats)`, `Reverb Send`, `Phaser Mix`, `Chorus Mix`, `Sidechain Ducking`, `Tempo Auto-Pan`, `Tempo Tremolo`, `Shimmer Delay`, `Riser` |
 | **Stems** | `Vocals Stem`, `Drums Stem`, `Bass Stem`, `Other / Melody Stem` |
 
 - **Drawing keyframes:** With a parameter selected, click over a clip to place point 1, move the pointer, and click again to place point 2 (or snap onto an existing point to connect regions). Press **`Esc`** (or click the selected parameter pill again) to exit drawing mode.
 - **Bending lines into S-curves:** Grab and drag any sloped automation segment **away from its dashed centerline** to shape a variable-tension **S-curve** (`1.0` to `12.0`); drag back toward the centerline to straighten it cleanly back to **Linear**. Single-clicking a line without dragging, dragging a flat segment, or **`Alt+Drag`** inserts an intermediate keyframe point.
 - **Editing & deleting points:** Drag any keyframe dot to move it (`Alt` disables snap). Click a dot and press **`Del`/`Backspace`** (or right-click it) to delete it. Adjust FX sub-parameters (delay beats, resonance Q, reverb size, etc.) in the Inspector's parameter controls below the grid.
 - **Range-clear:** Hold **`Shift+Drag`** diagonally across deck lanes to delete all automation inside the highlighted window (filtering to the selected parameter if one is active), or use **Clear `<FX>`** / **Clear All** in the Inspector for the selected song.
+- **Riser sounds:** Draw the **Riser** curve up over a build (`0%` silent, `100%` the peak) and cut it at the drop; every sound rises with the curve, so a shorter ramp builds faster. Pick its **Sound** in Effect Controls:
+  - **Noise**: white noise through a resonant filter that opens as it builds (the original riser).
+  - **Snare**: a snare roll on the beat grid that speeds up from quarter notes to 8ths, 16ths and 32nds as the curve passes 25%, 50% and 75%, climbing in pitch.
+  - **Synth**: a detuned supersaw that climbs in pitch while its filter opens.
+  - **Siren**: a rising tone that wails faster and wider toward the peak.
+  - **Shepard**: an endlessly rising Shepard tone that speeds up as it builds.
+  - **Whoosh**: airy noise through a narrow sweeping band, swirling across the stereo field once every 4 beats.
+
+  Effect Controls shows only the settings the chosen sound uses: **Start Note** (A2–A4; match it to the track's key) for the tonal sounds, **Rise** (how far they climb by the peak, up to 3 octaves) for Snare, Synth and Siren, and **Resonance Q** for the filtered ones. These are mix-wide (`riser_style`, `riser_pitch`, `riser_range`, `riser_res` in the script's `set { }` block). In the script you can also switch a deck's riser partway through a set with `set riser.style = 1 at 64b` (and `riser.pitch`, `riser.range`) inside a song; that setting then holds for that deck.
 - **Effect containment:** Parameters stay neutral outside their connected segments—if you want a fade-out or filter sweep to stay down until the end of a clip, end your final keyframe at the clip's end.
 
 ### 6. Hardware-Accelerated Stem Splitting (HTDemucs)
@@ -207,9 +220,12 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 | New / Open / Export | `Ctrl/Cmd+N` / `Ctrl/Cmd+O` / `Ctrl/Cmd+E` |
 | Undo / Redo | `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` (or `Ctrl/Cmd+Y`) |
 | Select All Clips | `Ctrl/Cmd+A` (when no text field is focused) |
+| Copy / Cut Selected Songs | `Ctrl/Cmd+C` / `Ctrl/Cmd+X` |
+| Paste Songs at Playhead | `Ctrl/Cmd+V` (or right-click empty lane space → **Paste here**) |
 | Delete Selected Keyframe or Clip(s) | `Del` or `Backspace` (or right-click a point of the selected effect) |
 | Box-Select Songs | Drag from empty lane space with no effect selected (`Ctrl/Cmd+Drag` adds) |
-| Song Menu: Split at Playhead / Combine Clips / Delete | Right-click a song |
+| Song Menu: Split at Playhead / Combine Clips / Copy / Cut / Paste / Insert Song After… / Replace With… / Delete | Right-click a song |
+| Insert Library Song After a Song | Drag it onto the song with `Ctrl/Cmd` held (or **Ripple** on) |
 | Cancel Drag / Deselect Effect / Clear Selection | `Esc` |
 | Unsnap Beat Grid (Clip or Keyframe Drag) | Hold `Alt` |
 | Ripple Sync Following Songs During Clip Drag | Hold `Ctrl/Cmd` (or toggle **Ripple** in top bar) |

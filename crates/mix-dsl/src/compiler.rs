@@ -195,6 +195,18 @@ pub fn compile_script(
                             mix.fx_defaults.riser_res =
                                 eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
                         }
+                        "riser_style" => {
+                            mix.fx_defaults.riser_style =
+                                eval_number(&a.value, &HashMap::new())?.round().clamp(0.0, 5.0);
+                        }
+                        "riser_pitch" => {
+                            mix.fx_defaults.riser_pitch =
+                                eval_number(&a.value, &HashMap::new())?.clamp(-24.0, 24.0);
+                        }
+                        "riser_range" => {
+                            mix.fx_defaults.riser_range =
+                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 48.0);
+                        }
                         "lpf_res" => {
                             mix.fx_defaults.lpf_res =
                                 eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
@@ -909,6 +921,22 @@ fn default_param_value(target: &ParamTarget, fx: &FxDefaults) -> f64 {
             ("drive", "amount") => fx.drive_amount,
             ("flanger", "rate") => fx.flanger_rate_hz,
             ("flanger", "feedback") => fx.flanger_feedback,
+            ("phaser", "rate") => fx.phaser_rate_hz,
+            ("phaser", "feedback") => fx.phaser_feedback,
+            ("chorus", "rate") => fx.chorus_rate_hz,
+            ("chorus", "depth") => fx.chorus_depth_ms,
+            ("duck", "rate") => fx.duck_rate_beats,
+            ("duck", "release") => fx.duck_release,
+            ("autopan", "rate") => fx.autopan_rate_beats,
+            ("tremolo", "rate") => fx.tremolo_rate_beats,
+            ("shimmer", "beats") => fx.shimmer_beats,
+            ("shimmer", "feedback") => fx.shimmer_feedback,
+            ("riser", "res") => fx.riser_res,
+            ("riser", "style") => fx.riser_style,
+            ("riser", "pitch") => fx.riser_pitch,
+            ("riser", "range") => fx.riser_range,
+            ("lpf", "res") => fx.lpf_res,
+            ("hpf", "res") => fx.hpf_res,
             _ => 0.0,
         },
         ParamTarget::BusParam { bus, param } => match (bus.as_str(), param.as_str()) {
@@ -1135,7 +1163,10 @@ fn deck_param(deck_name: String, path: &[String], span: Span) -> Result<ParamTar
         | "tremolo.rate"
         | "shimmer.beats"
         | "shimmer.feedback"
-        | "riser.res" => {
+        | "riser.res"
+        | "riser.style"
+        | "riser.pitch"
+        | "riser.range" => {
             let (fx, param) = joined.split_once('.').unwrap_or((joined.as_str(), ""));
             Ok(ParamTarget::DeckInsertFx {
                 deck: deck_name,
@@ -1614,11 +1645,14 @@ mod tests {
     #[test]
     fn compiles_all_insert_fx_and_bus_params_and_rejects_invalid_scripts() {
         let src = r#"
-            set { sample_rate = 48000 initial_bpm = 120.0 }
+            set { sample_rate = 48000 initial_bpm = 120.0 riser_style = 2.6 riser_pitch = -5 riser_range = 99 }
             track a "a.flac" { bpm = 120.0 }
             timeline {
                 play a on deck A at 0b {
                     duration = 32b
+                    set riser.style = 1 at 17b
+                    set riser.pitch = 3 at 17b
+                    set riser.range = 12 at 17b
                     set color_filter = -0.5 at 2b
                     set pan = 0.25 at 2b
                     set gate.mix = 100% at 4b
@@ -1665,6 +1699,18 @@ mod tests {
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "autopan" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "tremolo" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "riser" && param == "mix")));
+        for p in ["style", "pitch", "range"] {
+            assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "riser" && param == p)), "riser.{p}");
+        }
+        // Before a deck switches its riser, it plays the mix-wide sound and settings.
+        let style = mix.automations.iter().find(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "riser" && param == "style")).unwrap();
+        assert_eq!(style.evaluate_at_sample(0), 3.0);
+        assert_eq!(style.evaluate_at_sample(48_000 * 10), 1.0);
+        // Mix-wide riser settings: the style is a whole number, the range is capped.
+        assert_eq!(
+            (mix.fx_defaults.riser_style, mix.fx_defaults.riser_pitch, mix.fx_defaults.riser_range),
+            (3.0, -5.0, 48.0)
+        );
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "lpf" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "hpf" && param == "mix")));
         assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Vocals }));

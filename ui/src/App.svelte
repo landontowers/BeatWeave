@@ -89,6 +89,10 @@
         uiStore.selectedKeyframe = null;
         cancelled = true;
       }
+      if (!cancelled && projectStore.libraryAction) {
+        projectStore.libraryAction = null;
+        cancelled = true;
+      }
       const t = e.target as HTMLElement | null;
       const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
       const popoverOpen = Boolean(document.querySelector('[popover]:popover-open'));
@@ -117,6 +121,25 @@
       e.preventDefault();
       projectStore.selectAllPlacements();
       return;
+    }
+    if (mod && !e.shiftKey && !e.altKey && !inTextInput && projectStore.snapshot) {
+      // Leave text the user has selected (in the script view, say) to the system clipboard.
+      const textSelected = (window.getSelection()?.toString() ?? '') !== '';
+      if (keyLower === 'c' && !textSelected && projectStore.selectedPlacementIds.length > 0) {
+        e.preventDefault();
+        void projectStore.copySelectedPlacements();
+        return;
+      }
+      if (keyLower === 'x' && !textSelected && projectStore.selectedPlacementIds.length > 0) {
+        e.preventDefault();
+        void projectStore.cutSelectedPlacements();
+        return;
+      }
+      if (keyLower === 'v' && projectStore.clipboard.length > 0) {
+        e.preventDefault();
+        void projectStore.pasteClipboard(uiStore.snapBeat(projectStore.cursorBeat));
+        return;
+      }
     }
     if (mod && keyLower === 'z' && !inTextInput) {
       e.preventDefault();

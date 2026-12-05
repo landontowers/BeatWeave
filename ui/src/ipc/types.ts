@@ -117,6 +117,12 @@ export interface FxDefaults {
   shimmer_beats: number;
   shimmer_feedback: number;
   riser_res: number;
+  /** 0 noise sweep, 1 snare roll, 2 synth rise, 3 siren, 4 Shepard tone, 5 whoosh. */
+  riser_style: number;
+  /** Tonal riser styles' starting note, in semitones from A3. */
+  riser_pitch: number;
+  /** Semitones the tonal riser styles climb by the peak. */
+  riser_range: number;
   lpf_res: number;
   hpf_res: number;
 }
@@ -135,6 +141,17 @@ export interface CompiledMix {
   placements: TrackPlacement[];
   automations: AutomationTrack[];
   markers: TracklistMarker[];
+}
+
+/** A copied song (`copy_songs`), pasted with `paste_songs`. */
+export interface CopiedSong {
+  track_id: string;
+  file: string;
+  track_props: string[];
+  deck: string;
+  start: number;
+  duration: number;
+  play_text: string;
 }
 
 export interface ProjectSnapshot {

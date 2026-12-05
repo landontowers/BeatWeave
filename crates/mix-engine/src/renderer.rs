@@ -907,6 +907,9 @@ impl MixPlaybackEngine {
             deck.params.autopan_rate_beats = fx.autopan_rate_beats;
             deck.params.tremolo_rate_beats = fx.tremolo_rate_beats;
             deck.params.riser_res = fx.riser_res;
+            deck.params.riser_style = fx.riser_style;
+            deck.params.riser_pitch = fx.riser_pitch;
+            deck.params.riser_range = fx.riser_range;
             deck.params.lpf_res = fx.lpf_res;
             deck.params.hpf_res = fx.hpf_res;
             deck.params.stems = [1.0; 4];
@@ -1262,6 +1265,9 @@ fn apply_automations(mix: &CompiledMix, sample: u64, graph: &mut AudioGraph) {
                         }
                         ("tremolo", _) => ch.params.tremolo_mix = val,
                         ("riser", "res") => ch.params.riser_res = val.clamp(0.5, 8.0),
+                        ("riser", "style") => ch.params.riser_style = val.round().clamp(0.0, 5.0),
+                        ("riser", "pitch") => ch.params.riser_pitch = val.clamp(-24.0, 24.0),
+                        ("riser", "range") => ch.params.riser_range = val.clamp(0.0, 48.0),
                         ("riser", _) => ch.params.riser_mix = val,
                         ("lpf", "res") => ch.params.lpf_res = val.clamp(0.5, 8.0),
                         ("lpf", _) => ch.params.lpf_mix = val.clamp(0.0, 1.0),

@@ -58,8 +58,10 @@ import {
 import {
   EFFECT_CONTROLS,
   MANIP_SPECS,
+  RISER_STYLES,
   formatBarBeat,
   formatTimecode,
+  noteName,
 } from '../src/lib/manipSpecs.ts';
 import { LINE_PX, WheelPanner, wheelDeltaPx } from '../src/lib/wheel.ts';
 
@@ -856,4 +858,19 @@ test('clipSplitSeam identifies continuous split pairs and ignores looped or mism
   assert.equal(hit.left.id, 1);
   assert.equal(hit.right.id, 2);
   assert.equal(findHitSplitSeam([left, right], 'A', 340, (b) => b * 10, 8), null);
+});
+
+test('riser settings show the style picker and only the settings each style uses', () => {
+  assert.deepEqual([-12, -2, 0, 2, 3, 12].map(noteName), ['A2', 'G3', 'A3', 'B3', 'C4', 'A4']);
+  const controls = EFFECT_CONTROLS['riser.mix'] ?? [];
+  assert.equal(controls[0].key, 'riser_style');
+  assert.ok(controls[0].choices);
+  assert.equal(controls[0].presets?.length, RISER_STYLES.length);
+  const shown = (style: number) =>
+    controls
+      .filter((c) => !c.visible || c.visible({ riser_style: style } as never))
+      .map((c) => c.key);
+  assert.deepEqual(shown(0), ['riser_style', 'riser_res']);
+  assert.deepEqual(shown(2), ['riser_style', 'riser_pitch', 'riser_range', 'riser_res']);
+  assert.deepEqual(shown(4), ['riser_style', 'riser_pitch']);
 });

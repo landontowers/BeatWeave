@@ -553,6 +553,9 @@ fn set_fx_default(
         ("shimmer_beats", 0.0625, 4.0, ""),
         ("shimmer_feedback", 0.0, 0.95, ""),
         ("riser_res", 0.5, 8.0, ""),
+        ("riser_style", 0.0, 5.0, ""),
+        ("riser_pitch", -24.0, 24.0, ""),
+        ("riser_range", 0.0, 48.0, ""),
         ("lpf_res", 0.5, 8.0, ""),
         ("hpf_res", 0.5, 8.0, ""),
     ];
@@ -792,6 +795,112 @@ async fn add_song_to_deck(
             fingerprint_file(Path::new(&flac_path)).ok().as_deref(),
         )?;
 
+        eng.commit_script_text(&updated).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Analyzes a library file (outside the engine lock; cached after the first time) and works out
+/// how the open script would declare it.
+fn prepare_new_song<'a>(
+    engine: &'a Arc<Mutex<EngineService>>,
+    flac_path: &str,
+    bpm_override: Option<f64>,
+    downbeat_override: Option<f64>,
+) -> Result<(PreparedSong, std::sync::MutexGuard<'a, EngineService>), String> {
+    let cache = mix_analysis::AnalysisCache::new(default_cache_dir()).map_err(|e| e.to_string())?;
+    let analyzed = cache
+        .load_or_analyze("tmp".into(), Path::new(flac_path))
+        .map_err(|e| e.to_string())?;
+    let hash = fingerprint_file(Path::new(flac_path)).ok();
+    let eng = engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let raw_stem = Path::new(flac_path).file_stem().and_then(|s| s.to_str()).unwrap_or("song");
+    let track_id = unique_track_id(&snap.compiled.tracks, raw_stem);
+    let path_text = match snap.script_path.as_deref().and_then(Path::parent) {
+        Some(dir) => mix_engine::path_for_script(dir, Path::new(flac_path)).to_string_lossy().into_owned(),
+        None => flac_path.to_string(),
+    };
+    let bpm = bpm_override.unwrap_or(analyzed.asset.beatgrid.bpm);
+    let downbeat = downbeat_override.unwrap_or(analyzed.asset.beatgrid.first_downbeat_sec);
+    let seconds = analyzed.asset.duration_samples as f64 / analyzed.asset.sample_rate.max(1) as f64;
+    let length_beats = ((seconds - downbeat) * bpm / 60.0).floor().max(1.0);
+    Ok((
+        PreparedSong { track_id, path_text, bpm, downbeat, hash, length_beats, snap },
+        eng,
+    ))
+}
+
+struct PreparedSong {
+    track_id: String,
+    path_text: String,
+    bpm: f64,
+    downbeat: f64,
+    hash: Option<String>,
+    length_beats: f64,
+    snap: ProjectSnapshot,
+}
+
+impl PreparedSong {
+    fn new_song(&self) -> song_edit::NewSong<'_> {
+        song_edit::NewSong {
+            track_id: &self.track_id,
+            path: &self.path_text,
+            bpm: self.bpm,
+            downbeat_sec: self.downbeat,
+            hash: self.hash.as_deref(),
+            length_beats: self.length_beats,
+        }
+    }
+}
+
+/// Inserts a library song right after a song, with no overlap: it starts where that song ends
+/// and every later song moves back to make room (see `song_edit::plan_insert_after`).
+#[tauri::command]
+async fn insert_song_after(
+    state: State<'_, AppState>,
+    placement_id: u64,
+    flac_path: String,
+    bpm_override: Option<f64>,
+    downbeat_override: Option<f64>,
+) -> Result<ProjectSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (song, mut eng) = prepare_new_song(&engine, &flac_path, bpm_override, downbeat_override)?;
+        let updated = song_edit::insert_song_after(
+            &song.snap.script_text,
+            &song.snap.compiled,
+            placement_id,
+            &song.new_song(),
+        )
+        .map_err(|e| e.to_string())?;
+        eng.commit_script_text(&updated).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Puts a library song in a song's place (same deck, start and end); the old song's effects go
+/// with it.
+#[tauri::command]
+async fn replace_song(
+    state: State<'_, AppState>,
+    placement_id: u64,
+    flac_path: String,
+    bpm_override: Option<f64>,
+    downbeat_override: Option<f64>,
+) -> Result<ProjectSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (song, mut eng) = prepare_new_song(&engine, &flac_path, bpm_override, downbeat_override)?;
+        let updated = song_edit::replace_song(
+            &song.snap.script_text,
+            &song.snap.compiled,
+            placement_id,
+            &song.new_song(),
+        )
+        .map_err(|e| e.to_string())?;
         eng.commit_script_text(&updated).map_err(|e| e.to_string())
     })
     .await
@@ -1189,6 +1298,57 @@ fn remove_song_placements(
         }
         song_edit::delete_statements(src, &ids)
     })
+}
+
+/// Copies songs, with their effects, for `paste_songs`. Track files come back absolute, so the
+/// songs paste into any script.
+#[tauri::command]
+fn copy_songs(
+    state: State<'_, AppState>,
+    placement_ids: Vec<u64>,
+) -> Result<Vec<song_edit::CopiedSong>, String> {
+    let eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let mut copied = song_edit::copy_songs(&snap.script_text, &snap.compiled, &placement_ids)
+        .map_err(|e| e.to_string())?;
+    let script_dir = snap.script_path.as_deref().and_then(Path::parent);
+    for song in &mut copied {
+        let file = Path::new(&song.file);
+        if file.is_relative()
+            && let Some(dir) = script_dir
+        {
+            song.file = dir.join(file).to_string_lossy().into_owned();
+        }
+    }
+    Ok(copied)
+}
+
+/// Pastes copied songs with the earliest at `at_beat` (see `song_edit::paste_songs`): on
+/// `deck` when given, else on their own decks or the first free arrangement of them.
+#[tauri::command]
+fn paste_songs(
+    state: State<'_, AppState>,
+    songs: Vec<song_edit::CopiedSong>,
+    at_beat: f64,
+    deck: Option<String>,
+) -> Result<ProjectSnapshot, String> {
+    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let snap = eng.snapshot().map_err(|e| e.to_string())?;
+    let script_dir = snap.script_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+    let script_path = |file: &str| match &script_dir {
+        Some(dir) => mix_engine::path_for_script(dir, Path::new(file)).to_string_lossy().into_owned(),
+        None => file.to_string(),
+    };
+    let updated = song_edit::paste_songs(
+        &snap.script_text,
+        &snap.compiled,
+        &songs,
+        at_beat,
+        deck.as_deref(),
+        &script_path,
+    )
+    .map_err(|e| e.to_string())?;
+    eng.commit_script_text(&updated).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1874,6 +2034,10 @@ fn main() {
             split_song_placement,
             combine_split_placements,
             bounce_placements,
+            insert_song_after,
+            copy_songs,
+            paste_songs,
+            replace_song,
             loop_song_region,
             set_placement_pitch_mode,
             add_effect_keyframe,

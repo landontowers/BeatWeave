@@ -38,7 +38,7 @@
     findHitSplitSeam,
     findPlacementsStraddlingBeat,
   } from '../lib/clipSplitSeam';
-  import { formatDeckClipLabel } from '../lib/trackLabel';
+  import { formatDeckClipLabel, formatTrackDisplayName } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import type { AstOrigin, AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
@@ -130,7 +130,14 @@
   } | null>(null);
 
   /** Right-click menu for the selected song(s), at the pointer's client position. */
-  let clipMenu = $state<{ clientX: number; clientY: number } | null>(null);
+  /** The right-click menu: on a song, or (`paste` set) on empty lane space to paste there. */
+  let clipMenu = $state<{
+    clientX: number;
+    clientY: number;
+    paste: { beat: number; deck: string } | null;
+  } | null>(null);
+  /** The song a Library drag will be inserted after (Ripple on, or Ctrl/Cmd held). */
+  let dropInsertTarget = $state<TrackPlacement | null>(null);
   let clipMenuEl = $state<HTMLDivElement | null>(null);
   let clipMenuPos = $state<{ left: number; top: number }>({ left: 0, top: 0 });
 
@@ -1298,6 +1305,29 @@
       ctx.restore();
     }
 
+    // Library song about to be inserted after a song (later songs move back)
+    if (dropInsertTarget) {
+      const t = dropInsertTarget;
+      const idx = Math.max(0, decks.indexOf(t.deck));
+      const ex = beatToX(t.set_start_beat + t.duration_beats, pxPerBeat);
+      const sx = beatToX(t.set_start_beat, pxPerBeat);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.10)';
+      ctx.fillRect(sx, idx * laneH, ex - sx, laneH);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(ex - 1.5, 0, 3, height);
+      const label = 'Insert after this song · later songs move back';
+      ctx.font = '10px ui-monospace, monospace';
+      const tw = ctx.measureText(label).width + 10;
+      const lx = Math.max(4, Math.min(width - tw - 4, ex + 6));
+      const ly = idx * laneH + 4;
+      ctx.fillStyle = '#1e1e24';
+      ctx.fillRect(lx, ly, tw, 17);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.strokeRect(lx + 0.5, ly + 0.5, tw - 1, 16);
+      ctx.fillStyle = '#f4f4f5';
+      ctx.fillText(label, lx + 5, ly + 12);
+    }
+
     // Two-click rubber-band line preview from Click 1 to live snapped pointer spot
     if (pendingAnchor) {
       const idx = Math.max(0, decks.indexOf(pendingAnchor.deckId));
@@ -1562,6 +1592,7 @@
     void draggingKf;
     void pendingAnchor;
     void hoveredSplitSeam;
+    void dropInsertTarget;
     drawHeaderPlayhead();
     drawOverlayCanvas();
   });
@@ -2804,7 +2835,21 @@
       void deleteKeyframe(kfHit);
       return;
     }
-    if (!song) return;
+    if (!song) {
+      // Empty lane space: offer to paste there, when there is something to paste.
+      if (projectStore.clipboard.length === 0 || !lanesCanvasEl) return;
+      e.preventDefault();
+      const rect = lanesCanvasEl.getBoundingClientRect();
+      const decks = projectStore.snapshot.compiled.decks;
+      const laneIdx = Math.floor((e.clientY - rect.top) / uiStore.laneHeight);
+      if (laneIdx < 0 || laneIdx >= decks.length) return;
+      const pxPerBeat = rect.width / uiStore.visibleBeats;
+      const beat = Math.max(0, uiStore.snapBeat(xToBeat(e.clientX - rect.left, pxPerBeat), e.altKey));
+      uiStore.selectedKeyframe = null;
+      clipMenuPos = { left: e.clientX, top: e.clientY };
+      clipMenu = { clientX: e.clientX, clientY: e.clientY, paste: { beat, deck: decks[laneIdx] } };
+      return;
+    }
     e.preventDefault();
     if (!projectStore.isPlacementSelected(song.id)) {
       projectStore.selectPlacement(song.id, 'replace');
@@ -2812,7 +2857,7 @@
     uiStore.selectedKeyframe = null;
     hoveredSplitSeam = null;
     clipMenuPos = { left: e.clientX, top: e.clientY };
-    clipMenu = { clientX: e.clientX, clientY: e.clientY };
+    clipMenu = { clientX: e.clientX, clientY: e.clientY, paste: null };
   }
 
   async function handleLanesDoubleClick(e: MouseEvent) {
@@ -2848,9 +2893,37 @@
     clipMenu = null;
   }
 
-  async function runClipMenu(action: 'split' | 'combine' | 'delete') {
+  const modKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+
+  /** Sends the user to the Library to pick the song to insert after, or swap in for, `p`. */
+  function pickLibrarySongFor(kind: 'insert' | 'replace', p: TrackPlacement) {
     clipMenu = null;
-    if (action === 'split') await projectStore.splitSelectedAtCursor();
+    const snap = projectStore.snapshot;
+    projectStore.libraryAction = {
+      kind,
+      placementId: p.id,
+      label: formatTrackDisplayName({
+        trackId: p.track_id,
+        asset: snap?.compiled.tracks[p.track_id] ?? null,
+        libraryTracks: projectStore.library?.tracks,
+      }),
+    };
+    uiStore.dockCollapsed = false;
+    uiStore.dockTab = 'library';
+  }
+
+  async function runClipMenu(
+    action: 'split' | 'combine' | 'delete' | 'copy' | 'cut' | 'paste' | 'paste-here',
+  ) {
+    const paste = clipMenu?.paste ?? null;
+    clipMenu = null;
+    if (action === 'copy') await projectStore.copySelectedPlacements();
+    else if (action === 'cut') await projectStore.cutSelectedPlacements();
+    else if (action === 'paste')
+      await projectStore.pasteClipboard(uiStore.snapBeat(projectStore.cursorBeat));
+    else if (action === 'paste-here' && paste)
+      await projectStore.pasteClipboard(paste.beat, paste.deck);
+    else if (action === 'split') await projectStore.splitSelectedAtCursor();
     else if (action === 'combine') await projectStore.combineSelectedPlacements();
     else await projectStore.removePlacements([...projectStore.selectedPlacementIds]);
   }
@@ -2895,10 +2968,27 @@
     };
   });
 
+  /** With Ripple on (or Ctrl/Cmd held), the song under a Library drag, to insert after. */
+  function rippleDropTarget(e: DragEvent): TrackPlacement | null {
+    if (!(uiStore.rippleDrag || e.ctrlKey || e.metaKey)) return null;
+    return placementAtPointer(e);
+  }
+
+  function handleLibraryDragOver(e: DragEvent) {
+    const types = e.dataTransfer ? Array.from(e.dataTransfer.types) : [];
+    if (!types.includes('application/x-djmix-track-path') || !projectStore.snapshot) return;
+    e.preventDefault();
+    e.dataTransfer!.dropEffect = 'copy';
+    const target = rippleDropTarget(e);
+    if (target?.id !== dropInsertTarget?.id) dropInsertTarget = target;
+  }
+
   function handleLibraryDrop(e: DragEvent) {
+    dropInsertTarget = null;
     const flacPath = e.dataTransfer?.getData('application/x-djmix-track-path');
     if (!flacPath || !lanesCanvasEl || !projectStore.snapshot) return;
     e.preventDefault();
+    const insertAfter = rippleDropTarget(e);
     const rect = lanesCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -2920,6 +3010,16 @@
       } catch {
         // ignore malformed drag metadata
       }
+    }
+    if (insertAfter) {
+      void projectStore.insertOrReplaceSong(
+        'insert',
+        insertAfter.id,
+        flacPath,
+        bpmOverride,
+        downbeatOverride,
+      );
+      return;
     }
     void projectStore.addSongToDeck(flacPath, deck, beat, bpmOverride, downbeatOverride);
   }
@@ -2989,13 +3089,8 @@
         }}
         oncontextmenu={handleLanesContextMenu}
         ondblclick={handleLanesDoubleClick}
-        ondragover={(e) => {
-          const types = e.dataTransfer ? Array.from(e.dataTransfer.types) : [];
-          if (types.includes('application/x-djmix-track-path') && projectStore.snapshot) {
-            e.preventDefault();
-            e.dataTransfer!.dropEffect = 'copy';
-          }
-        }}
+        ondragover={handleLibraryDragOver}
+        ondragleave={() => (dropInsertTarget = null)}
         ondrop={handleLibraryDrop}
       ></canvas>
       <canvas bind:this={overlayCanvasEl} class="lanes-overlay-canvas" aria-hidden="true"></canvas>
@@ -3020,7 +3115,32 @@
   <!-- Pinned 32px Overview Minimap + Logarithmic Zoom Bar -->
   <MinimapNavBar />
 
-  {#if clipMenu}
+  {#if clipMenu?.paste}
+    {@const n = projectStore.clipboard.length}
+    <div
+      bind:this={clipMenuEl}
+      class="clip-menu"
+      role="menu"
+      tabindex="-1"
+      aria-label="Paste"
+      style:left="{clipMenuPos.left}px"
+      style:top="{clipMenuPos.top}px"
+      oncontextmenu={(e) => e.preventDefault()}
+    >
+      <div class="clip-menu-title">{n === 1 ? '1 song copied' : `${n} songs copied`}</div>
+      <button
+        type="button"
+        role="menuitem"
+        title={n === 1
+          ? `Paste the copied song on Deck ${clipMenu.paste.deck} here`
+          : `Paste the copied songs here, the first on Deck ${clipMenu.paste.deck}; the others keep their spacing and decks relative to it`}
+        onclick={() => runClipMenu('paste-here')}
+      >
+        <span>Paste here</span>
+        <span class="clip-menu-hint tabular">{clipMenu.paste.deck} · {formatBarBeat(clipMenu.paste.beat)}</span>
+      </button>
+    </div>
+  {:else if clipMenu}
     {@const count = menuSelection.length}
     {@const joinsSplits = count >= 2 && menuCombineCount === count}
     <div
@@ -3062,6 +3182,62 @@
           <span class="clip-menu-hint">{joinsSplits ? 'rejoin split' : 'into new file'}</span>
         {/if}
       </button>
+      <div class="clip-menu-sep" role="separator"></div>
+      <button
+        type="button"
+        role="menuitem"
+        title="Copy the selected song(s) with their effects"
+        onclick={() => runClipMenu('copy')}
+      >
+        <span>{count === 1 ? 'Copy' : `Copy ${count} songs`}</span>
+        <span class="clip-menu-hint">{modKey}C</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        title="Copy the selected song(s) with their effects, then remove them"
+        onclick={() => runClipMenu('cut')}
+      >
+        <span>{count === 1 ? 'Cut' : `Cut ${count} songs`}</span>
+        <span class="clip-menu-hint">{modKey}X</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        disabled={projectStore.clipboard.length === 0}
+        title={projectStore.clipboard.length === 0
+          ? 'Copy a song first'
+          : 'Paste the copied song(s) at the playhead, on their own decks where free'}
+        onclick={() => runClipMenu('paste')}
+      >
+        <span>Paste at playhead</span>
+        <span class="clip-menu-hint">{modKey}V</span>
+      </button>
+      {#if count === 1}
+        {@const only = menuSelection[0]}
+        <div class="clip-menu-sep" role="separator"></div>
+        <button
+          type="button"
+          role="menuitem"
+          title="Pick a Library song to play right after this one; later songs move back to make room"
+          onclick={() => pickLibrarySongFor('insert', only)}
+        >
+          <span>Insert song after…</span>
+          <span class="clip-menu-hint">Library</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          disabled={(only.origin?.template_call_id ?? null) !== null}
+          title={(only.origin?.template_call_id ?? null) !== null
+            ? 'This song is played from a template: unroll the template first'
+            : "Pick a Library song to take this song's place; this song's effects are removed"}
+          onclick={() => pickLibrarySongFor('replace', only)}
+        >
+          <span>Replace with…</span>
+          <span class="clip-menu-hint">Library</span>
+        </button>
+      {/if}
       <div class="clip-menu-sep" role="separator"></div>
       <button type="button" role="menuitem" class="danger" onclick={() => runClipMenu('delete')}>
         <span>{count === 1 ? 'Delete song' : `Delete ${count} songs`}</span>

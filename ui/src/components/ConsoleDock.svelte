@@ -82,8 +82,32 @@
     await projectStore.importLibraryPaths(paths);
   }
 
+  /** The pending "Insert song after…" / "Replace with…" pick, while its song still exists. */
+  const libraryAction = $derived.by(() => {
+    const action = projectStore.libraryAction;
+    if (!action) return null;
+    const exists = projectStore.snapshot?.compiled.placements.some(
+      (p) => p.id === action.placementId,
+    );
+    return exists ? action : null;
+  });
+  const addLabel = $derived(
+    libraryAction ? (libraryAction.kind === 'insert' ? 'Insert' : 'Swap') : `+${effectiveTargetDeck}`,
+  );
+  const addTitle = $derived(
+    libraryAction
+      ? libraryAction.kind === 'insert'
+        ? `Insert after ${libraryAction.label}; later songs move back`
+        : `Replace ${libraryAction.label} with this song`
+      : `Add to Deck ${effectiveTargetDeck}`,
+  );
+
   async function handleAddLibraryTrack(entry: LibraryEntry, deck = effectiveTargetDeck) {
     if (!projectStore.snapshot) return;
+    if (libraryAction) {
+      await projectStore.insertOrReplaceSong(libraryAction.kind, libraryAction.placementId, entry.path);
+      return;
+    }
     const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
     const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
     await projectStore.addSongToDeck(entry.path, deck, beat);
@@ -91,6 +115,16 @@
 
   async function handleAddStemTrack(entry: LibraryEntry, stemPath: string, deck = effectiveTargetDeck) {
     if (!projectStore.snapshot) return;
+    if (libraryAction) {
+      await projectStore.insertOrReplaceSong(
+        libraryAction.kind,
+        libraryAction.placementId,
+        stemPath,
+        entry.bpm ?? null,
+        entry.first_downbeat_sec ?? null,
+      );
+      return;
+    }
     const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
     const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
     await projectStore.addSongToDeck(
@@ -309,7 +343,8 @@
   const effectControls = $derived.by((): FxControl[] => {
     const spec = activeSpec;
     if (!spec) return [];
-    return EFFECT_CONTROLS[spec.kind] ?? [];
+    const fx = projectStore.snapshot?.compiled.fx_defaults;
+    return (EFFECT_CONTROLS[spec.kind] ?? []).filter((c) => !c.visible || (fx && c.visible(fx)));
   });
 
   const selectedKfSpec = $derived.by(() => {
@@ -529,6 +564,23 @@
           </div>
         {/if}
 
+        {#if libraryAction}
+          <div class="lib-action" role="status">
+            <span class="lib-action-text">
+              {libraryAction.kind === 'insert'
+                ? `Pick a song to insert after ${libraryAction.label}. Later songs move back.`
+                : `Pick a song to replace ${libraryAction.label}. Its effects are removed.`}
+            </span>
+            <button
+              type="button"
+              class="all-pill"
+              title="Cancel (Esc)"
+              onclick={() => (projectStore.libraryAction = null)}
+            >
+              Cancel
+            </button>
+          </div>
+        {:else}
         <div class="row">
           <span class="lbl">Target Deck</span>
           <div class="seg-group" role="group" aria-label="Target deck when adding from library">
@@ -544,6 +596,7 @@
             {/each}
           </div>
         </div>
+        {/if}
 
         <div class="lib-filter-row">
           <input
@@ -593,7 +646,9 @@
                     e.dataTransfer.effectAllowed = 'copy';
                   }
                 }}
-                title={`${entry.path}\nDrag onto timeline or click + ${effectiveTargetDeck} to add`}
+                title={libraryAction
+                  ? `${entry.path}\nClick ${addLabel}: ${addTitle}`
+                  : `${entry.path}\nDrag onto timeline or click + ${effectiveTargetDeck} to add`}
               >
                 <div class="lib-meta">
                   <div class="lib-title-row">
@@ -693,7 +748,9 @@
                                 e.dataTransfer.effectAllowed = 'copy';
                               }
                             }}
-                            title={`Drag ${sm.label} stem onto Timeline or click +${effectiveTargetDeck}`}
+                            title={libraryAction
+                              ? `${addLabel} the ${sm.label} stem: ${addTitle}`
+                              : `Drag ${sm.label} stem onto Timeline or click +${effectiveTargetDeck}`}
                           >
                             <span class="dot" style:background={sm.color}></span>
                             <span class="stem-chip-lbl">{sm.label}</span>
@@ -706,7 +763,7 @@
                                 void handleAddStemTrack(entry, sp);
                               }}
                             >
-                              +{effectiveTargetDeck}
+                              {addLabel}
                             </button>
                           </div>
                         {/if}
@@ -718,12 +775,11 @@
                   type="button"
                   class="lib-add-btn tabular"
                   disabled={!projectStore.snapshot}
-                  title={projectStore.snapshot
-                    ? `Add to Deck ${effectiveTargetDeck}`
-                    : 'Create or open a .mix project first'}
+                  class:action={!!libraryAction}
+                  title={projectStore.snapshot ? addTitle : 'Create or open a .mix project first'}
                   onclick={() => void handleAddLibraryTrack(entry)}
                 >
-                  +{effectiveTargetDeck}
+                  {addLabel}
                 </button>
               </div>
             {/each}
@@ -1342,6 +1398,7 @@
                   <span class="lbl">{ctl.label}</span>
                   <span class="fx-val">{ctl.format(cur)}</span>
                 </div>
+                {#if !ctl.choices}
                 <input
                   type="range"
                   class="fx-slider"
@@ -1354,6 +1411,7 @@
                   oninput={(e) => (fxDraft[ctl.key] = Number((e.currentTarget as HTMLInputElement).value))}
                   onchange={(e) => commitFx(ctl, Number((e.currentTarget as HTMLInputElement).value))}
                 />
+                {/if}
                 {#if ctl.presets}
                   <div class="seg-group" role="group" aria-label={`${ctl.label} presets`}>
                     {#each ctl.presets as pre}
@@ -1362,7 +1420,7 @@
                         class="seg-btn tabular"
                         disabled={!projectStore.snapshot}
                         aria-pressed={Math.abs(cur - pre.value) < 0.01}
-                        title={`${ctl.label}: ${pre.value}`}
+                        title={ctl.choices ? `${ctl.label}: ${ctl.format(pre.value)}` : `${ctl.label}: ${pre.value}`}
                         onclick={() => commitFx(ctl, pre.value)}
                       >
                         {pre.label}
@@ -2149,6 +2207,27 @@
     height: 6px;
     border-radius: 999px;
     background: var(--accent-primary);
+  }
+
+  .lib-action {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--accent-primary) 14%, var(--bg-canvas));
+    border: 1px solid color-mix(in srgb, var(--accent-primary) 55%, transparent);
+  }
+
+  .lib-action-text {
+    flex: 1;
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
+  .lib-add-btn.action {
+    border-color: var(--accent-primary);
+    color: var(--accent-primary);
   }
 
   .lib-progress {

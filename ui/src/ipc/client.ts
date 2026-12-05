@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AstPatchPayload,
   BeatPosition,
+  CopiedSong,
   LibrarySnapshot,
   PeakBucket,
   PlaybackCursor,
@@ -49,6 +50,36 @@ export const backendIpc = {
       bpmOverride,
       downbeatOverride,
     });
+  },
+
+  /** Copies songs with their effects, for `pasteSongs` (into this project or another). */
+  copySongs(placementIds: number[]): Promise<CopiedSong[]> {
+    return invoke('copy_songs', { placementIds });
+  },
+
+  /** Pastes copied songs, the earliest at `atBeat`; on `deck` if given, else on free decks. */
+  pasteSongs(songs: CopiedSong[], atBeat: number, deck: string | null = null): Promise<ProjectSnapshot> {
+    return invoke('paste_songs', { songs, atBeat, deck });
+  },
+
+  /** Puts a library song right after a song; later songs move back to make room. */
+  insertSongAfter(
+    placementId: number,
+    flacPath: string,
+    bpmOverride: number | null = null,
+    downbeatOverride: number | null = null,
+  ): Promise<ProjectSnapshot> {
+    return invoke('insert_song_after', { placementId, flacPath, bpmOverride, downbeatOverride });
+  },
+
+  /** Puts a library song in a song's place; the old song's effects go with it. */
+  replaceSong(
+    placementId: number,
+    flacPath: string,
+    bpmOverride: number | null = null,
+    downbeatOverride: number | null = null,
+  ): Promise<ProjectSnapshot> {
+    return invoke('replace_song', { placementId, flacPath, bpmOverride, downbeatOverride });
   },
 
   moveSongPlacement(

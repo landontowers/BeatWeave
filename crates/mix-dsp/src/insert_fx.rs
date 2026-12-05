@@ -633,92 +633,6 @@ impl TempoTremolo {
     }
 }
 
-/// Resonant sweeping stereo noise riser whose filter opens with its mix curve (`0% -> 100%`).
-pub struct NoiseRiser {
-    sample_rate: u32,
-    mix: OnePoleSmoother,
-    res: f64,
-    rng_state: u64,
-    ic1_l: f64,
-    ic2_l: f64,
-    ic1_r: f64,
-    ic2_r: f64,
-}
-
-impl NoiseRiser {
-    pub fn new(sample_rate: u32) -> Self {
-        Self {
-            sample_rate,
-            mix: OnePoleSmoother::new(0.0, 12.0, sample_rate),
-            res: 2.2,
-            rng_state: 0x9E37_79B9_7F4A_7C15,
-            ic1_l: 0.0,
-            ic2_l: 0.0,
-            ic1_r: 0.0,
-            ic2_r: 0.0,
-        }
-    }
-
-    pub fn set_params(&mut self, mix: f64, res: f64) {
-        self.mix.set_target(mix.clamp(0.0, 1.0));
-        self.res = res.clamp(0.5, 8.0);
-    }
-
-    #[inline]
-    fn next_white(&mut self) -> f64 {
-        let mut x = self.rng_state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng_state = x;
-        // Scale to [-1, 1]
-        ((x >> 11) as f64 / ((1_u64 << 53) as f64)) * 2.0 - 1.0
-    }
-
-    pub fn process(&mut self, block: &mut StereoBlock) {
-        let sr = self.sample_rate as f64;
-        let k = 1.0 / self.res.max(0.5);
-
-        for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
-            let m = self.mix.next();
-            if m <= 1e-5 {
-                continue;
-            }
-            let fc = (180.0 * (10_000.0_f64 / 180.0).powf(m)).min(sr * 0.42);
-            let g = (std::f64::consts::PI * fc / sr).tan();
-            let a1 = 1.0 / (1.0 + g * (g + k));
-            let a2 = g * a1;
-            let a3 = g * a2;
-
-            let n_l = self.next_white();
-            let v3_l = n_l - self.ic2_l;
-            let v1_l = a1 * self.ic1_l + a2 * v3_l;
-            let v2_l = self.ic2_l + a2 * self.ic1_l + a3 * v3_l;
-            self.ic1_l = 2.0 * v1_l - self.ic1_l;
-            self.ic2_l = 2.0 * v2_l - self.ic2_l;
-
-            let n_r = self.next_white();
-            let v3_r = n_r - self.ic2_r;
-            let v1_r = a1 * self.ic1_r + a2 * v3_r;
-            let v2_r = self.ic2_r + a2 * self.ic1_r + a3 * v3_r;
-            self.ic1_r = 2.0 * v1_r - self.ic1_r;
-            self.ic2_r = 2.0 * v2_r - self.ic2_r;
-
-            let sweep_l = (v1_l * 0.7 + (n_l - k * v1_l - v2_l) * 0.3) * (0.32 * m);
-            let sweep_r = (v1_r * 0.7 + (n_r - k * v1_r - v2_r) * 0.3) * (0.32 * m);
-            *l += sweep_l;
-            *r += sweep_r;
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.ic1_l = 0.0;
-        self.ic2_l = 0.0;
-        self.ic1_r = 0.0;
-        self.ic2_r = 0.0;
-    }
-}
-
 #[inline]
 fn read_frac(buf: &[f64], write_idx: usize, delay: f64) -> f64 {
     let len = buf.len();
@@ -841,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn phaser_chorus_duck_autopan_tremolo_and_riser_process_cleanly() {
+    fn phaser_chorus_duck_autopan_and_tremolo_process_cleanly() {
         let sr = 48_000;
         let bpm = 120.0; // 24_000 samples/beat
 
@@ -895,18 +809,5 @@ mod tests {
         t_block.right.fill(0.8);
         trem.process(&mut t_block, bpm, 0.25);
         assert!(t_block.left[0].abs() < 0.05);
-
-        // NoiseRiser: silent at 0, energetic sweep at 1.0
-        let mut riser = NoiseRiser::new(sr);
-        riser.set_params(0.0, 2.5);
-        let mut r_block = StereoBlock::new(512);
-        riser.process(&mut r_block);
-        assert!(r_block.left.iter().all(|&v| v == 0.0));
-        riser.mix.snap(1.0);
-        riser.set_params(1.0, 2.5);
-        riser.process(&mut r_block);
-        let energy: f64 = r_block.left.iter().map(|v| v * v).sum();
-        assert!(energy > 0.01, "expected riser sweep noise energy, got {energy}");
-        riser.reset();
     }
 }

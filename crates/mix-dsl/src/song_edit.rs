@@ -801,30 +801,510 @@ pub fn replace_songs_with_track(
         }
     }
     let mut edits = deletion_edits(src, &index, play_ids)?;
+    edits.extend(new_song_edits(
+        src,
+        &ast,
+        &NewPlay {
+            track_id: track.track_id,
+            path: track.path,
+            props: vec![
+                format!("bpm = {:.4}", track.bpm),
+                format!("downbeat = {:.3}s", track.downbeat_sec),
+                format!("lufs = {:.2}", track.lufs),
+            ],
+            deck: track.deck,
+            start: track.start,
+            cue_in: track.cue_in,
+            duration: track.duration,
+            pitch_mode: "key_lock",
+        },
+    ));
+    apply_edits(src, edits)
+}
 
-    let path = track.path.replace('\\', "\\\\").replace('"', "\\\"");
-    let decl = format!(
-        "track {} \"{path}\" {{\n  bpm = {:.4}\n  downbeat = {:.3}s\n  lufs = {:.2}\n}}\n\n",
-        track.track_id, track.bpm, track.downbeat_sec, track.lufs
-    );
+/// A new `track` and the one `play` of it that [`new_song_edits`] writes.
+struct NewPlay<'a> {
+    track_id: &'a str,
+    path: &'a str,
+    /// `track` block properties, one per line.
+    props: Vec<String>,
+    deck: &'a str,
+    start: f64,
+    cue_in: f64,
+    duration: f64,
+    pitch_mode: &'a str,
+}
+
+/// Edits adding a `track` declaration (before the timeline) and a `play` of it (at the
+/// timeline's end).
+fn new_song_edits(src: &str, ast: &MixScript, song: &NewPlay) -> [Edit; 2] {
+    let path = song.path.replace('\\', "\\\\").replace('"', "\\\"");
+    let props: String = song.props.iter().map(|p| format!("  {p}\n")).collect();
+    let decl = format!("track {} \"{path}\" {{\n{props}}}\n\n", song.track_id);
     let decl_at = ast
         .items
         .iter()
         .find(|item| matches!(item.node, TopItem::Timeline(_)))
         .map_or(src.len(), |item| item.span.start);
-    edits.push(Edit::insert(decl_at, decl));
-    edits.push(timeline_insert_edit(
+    [
+        Edit::insert(decl_at, decl),
+        timeline_insert_edit(
+            src,
+            ast,
+            &[
+                format!("play {} on deck {} at {} {{", song.track_id, song.deck, fmt_beats(song.start)),
+                format!("  cue_in = {}", fmt_signed_beats(song.cue_in)),
+                format!("  duration = {}", fmt_beats(song.duration)),
+                format!("  pitch_mode = {}", song.pitch_mode),
+                "}".to_string(),
+            ],
+        ),
+    ]
+}
+
+/// A song file from the library, to insert into the set or put in a song's place.
+#[derive(Debug, Clone)]
+pub struct NewSong<'a> {
+    pub track_id: &'a str,
+    /// The file's path as the script writes it.
+    pub path: &'a str,
+    pub bpm: f64,
+    /// Seconds from the file's start to its first downbeat.
+    pub downbeat_sec: f64,
+    /// Content fingerprint, so the library can find the file on another machine.
+    pub hash: Option<&'a str>,
+    /// Beats of audio from the first downbeat to the end of the file.
+    pub length_beats: f64,
+}
+
+impl NewSong<'_> {
+    fn track_props(&self) -> Vec<String> {
+        let mut props = vec![
+            format!("bpm = {:.2}", self.bpm),
+            format!("downbeat = {:.3}s", self.downbeat_sec),
+        ];
+        if let Some(h) = self.hash {
+            props.push(format!("hash = \"{h}\""));
+        }
+        props
+    }
+}
+
+/// Where an inserted song goes and what moves to make room (see [`plan_insert_after`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertPlan {
+    pub deck: String,
+    pub start: f64,
+    pub duration: f64,
+    /// Beats every later song moves by (0 when nothing comes after).
+    pub shift: f64,
+    pub moves: Vec<SongMove>,
+}
+
+fn song_end(p: &TrackPlacement) -> f64 {
+    p.set_start_beat + p.duration_beats
+}
+
+/// Plans inserting a song `length_beats` long (from its first downbeat) right after song
+/// `after`, with no overlap on either side: it starts where `after` ends, and the next song
+/// (the first to start after `after` and play on past its end) starts where it ends.
+///
+/// The next song and every later one move by the same number of beats, keeping their decks and
+/// their transitions with each other. The move is whole bars, so later songs stay on their bars;
+/// to make the inserted song end exactly where the next one starts, up to a bar of its tail is
+/// trimmed (it can be dragged back out). Songs that start and end within `after` (layers,
+/// stems) stay put. The new song goes on the first deck other than `after`'s that is free for
+/// its whole span, so it can later be dragged into an overlap with `after`.
+pub fn plan_insert_after(
+    mix: &CompiledMix,
+    after: u64,
+    length_beats: f64,
+) -> Result<InsertPlan, DslError> {
+    const EPS: f64 = 1e-6;
+    let prev = find_placement(mix, after)?;
+    let start = song_end(prev);
+    let length = length_beats.max(1.0);
+    let next = mix
+        .placements
+        .iter()
+        .filter(|p| {
+            p.id != prev.id
+                && p.set_start_beat > prev.set_start_beat + EPS
+                && song_end(p) > start + EPS
+        })
+        .min_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
+
+    let (shift, duration, moved): (f64, f64, Vec<&TrackPlacement>) = match next {
+        None => (0.0, length, Vec::new()),
+        Some(next) => {
+            let raw = start + length - next.set_start_beat;
+            let mut shift = ((raw / 4.0).floor() * 4.0).max(0.0);
+            if next.set_start_beat + shift - start < length.min(1.0) {
+                shift += 4.0;
+            }
+            let duration = (next.set_start_beat + shift - start).min(length);
+            let moved = mix
+                .placements
+                .iter()
+                .filter(|p| {
+                    p.id != prev.id
+                        && p.set_start_beat >= next.set_start_beat - EPS
+                        && song_end(p) > start + EPS
+                })
+                .collect();
+            (shift, duration, moved)
+        }
+    };
+    let end = start + duration;
+    let stays = |p: &&TrackPlacement| !moved.iter().any(|m| m.id == p.id);
+    let free = |deck: &str| {
+        !mix.placements.iter().filter(stays).any(|p| {
+            p.deck == deck && p.set_start_beat < end - EPS && song_end(p) > start + EPS
+        })
+    };
+    let deck = mix
+        .decks
+        .iter()
+        .find(|d| **d != prev.deck && free(d))
+        .or_else(|| free(&prev.deck).then_some(&prev.deck))
+        .or_else(|| mix.decks.iter().find(|d| **d != prev.deck))
+        .unwrap_or(&prev.deck)
+        .clone();
+
+    let moves = if shift > EPS {
+        moved
+            .iter()
+            .map(|p| SongMove {
+                placement_id: p.id,
+                new_deck: p.deck.clone(),
+                new_start: p.set_start_beat + shift,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(InsertPlan { deck, start, duration, shift, moves })
+}
+
+/// Inserts `song` right after song `after` (see [`plan_insert_after`]), starting at its first
+/// downbeat. Every song keeps its effects.
+pub fn insert_song_after(
+    src: &str,
+    mix: &CompiledMix,
+    after: u64,
+    song: &NewSong,
+) -> Result<String, DslError> {
+    let plan = plan_insert_after(mix, after, song.length_beats)?;
+    let moved = move_songs(src, mix, &plan.moves)?;
+    let ast = parse_script(&moved)?;
+    let edits = new_song_edits(
+        &moved,
+        &ast,
+        &NewPlay {
+            track_id: song.track_id,
+            path: song.path,
+            props: song.track_props(),
+            deck: &plan.deck,
+            start: plan.start,
+            cue_in: 0.0,
+            duration: plan.duration,
+            pitch_mode: "key_lock",
+        },
+    );
+    apply_edits(&moved, edits.into())
+}
+
+/// Puts `song` in song `placement_id`'s place: same deck, same start and end (or earlier, if the
+/// new song is shorter), and the old song's stretch mode. The old song's effects leave with it.
+/// When the old song showed its intro before its first downbeat, the new song's first downbeat
+/// goes on the same beat, so the slot stays on the bar grid.
+pub fn replace_song(
+    src: &str,
+    mix: &CompiledMix,
+    placement_id: u64,
+    song: &NewSong,
+) -> Result<String, DslError> {
+    let old = find_placement(mix, placement_id)?;
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let (play_stmt, _) = index.play_for(old)?;
+    let intro = (song.downbeat_sec * song.bpm / 60.0).max(0.0);
+    let (start, cue_in) = if old.track_cue_in_beat < 0.0 {
+        let downbeat_at = old.set_start_beat - old.track_cue_in_beat;
+        let lead = intro.min(downbeat_at - old.set_start_beat);
+        (downbeat_at - lead, -lead)
+    } else {
+        (old.set_start_beat, 0.0)
+    };
+    let duration = (song_end(old) - start).min(song.length_beats - cue_in).max(1.0);
+    let pitch_mode = match old.pitch_mode {
+        mix_types::PitchMode::KeyLock => "key_lock",
+        mix_types::PitchMode::VinylWarp => "vinyl_warp",
+    };
+    let mut edits = deletion_edits(src, &index, &[play_stmt.id])?;
+    edits.extend(new_song_edits(
         src,
         &ast,
-        &[
-            format!("play {} on deck {} at {} {{", track.track_id, track.deck, fmt_beats(track.start)),
-            format!("  cue_in = {}", fmt_signed_beats(track.cue_in)),
-            format!("  duration = {}", fmt_beats(track.duration)),
-            "  pitch_mode = key_lock".to_string(),
-            "}".to_string(),
-        ],
+        &NewPlay {
+            track_id: song.track_id,
+            path: song.path,
+            props: song.track_props(),
+            deck: &old.deck,
+            start,
+            cue_in,
+            duration,
+            pitch_mode,
+        },
     ));
     apply_edits(src, edits)
+}
+
+/// A copied song: what it takes to play it again, in this script or another one.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CopiedSong {
+    /// The track's id in the script it was copied from.
+    pub track_id: String,
+    /// The track's file as the mix resolved it (the caller makes it absolute, so the song
+    /// pastes into a script in any folder).
+    pub file: String,
+    /// The track declaration's properties (`bpm = 128.00`), one per entry.
+    pub track_props: Vec<String>,
+    pub deck: String,
+    /// Mix beats.
+    pub start: f64,
+    pub duration: f64,
+    /// The whole `play` statement with its effects (and old-style deck effects lying wholly
+    /// inside the song, rewritten as its own), without its first line's indentation.
+    pub play_text: String,
+}
+
+/// Copies songs, earliest first. Their effects come with them; nothing is changed.
+pub fn copy_songs(src: &str, mix: &CompiledMix, placement_ids: &[u64]) -> Result<Vec<CopiedSong>, DslError> {
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let mut copied = Vec::new();
+    for &id in placement_ids {
+        let placement = find_placement(mix, id)?;
+        let (play_stmt, _) = index.play_for(placement)?;
+        let (_, adopted) = adoptable_deck_effects(src, &index, mix, placement);
+        let play_text = if adopted.is_empty() {
+            dedent(src, play_stmt.span)
+        } else {
+            // The song as moving it would leave it: deck effects inside it in its block.
+            let scratch = apply_edits(src, vec![song_insert_edit(src, play_stmt, &adopted)])?;
+            let scratch_ast = parse_script(&scratch)?;
+            let span = StmtIndex::new(&scratch_ast)
+                .stmts
+                .values()
+                .find(|s| s.span.start == play_stmt.span.start && matches!(s.node, TimelineStmt::Play(_)))
+                .map(|s| s.span)
+                .ok_or_else(|| DslError::Patch("copied song not found after adopting its effects".into()))?;
+            dedent(&scratch, span)
+        };
+        let decl = track_decl(&ast, &placement.track_id).ok_or_else(|| {
+            DslError::Patch(format!("track '{}' is not declared", placement.track_id))
+        })?;
+        copied.push(CopiedSong {
+            track_id: placement.track_id.clone(),
+            file: mix
+                .tracks
+                .get(&placement.track_id)
+                .map_or_else(|| decl.path.clone(), |t| t.path.to_string_lossy().into_owned()),
+            track_props: decl.props.iter().map(|a| src[a.span.start..a.span.end].to_string()).collect(),
+            deck: placement.deck.clone(),
+            start: placement.set_start_beat,
+            duration: placement.duration_beats,
+            play_text,
+        });
+    }
+    copied.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(copied)
+}
+
+/// Pastes copied songs with the earliest at mix beat `at`, keeping their spacing in time,
+/// their decks relative to each other, their properties and their effects.
+///
+/// With `deck` given, the earliest song goes on that deck and the others keep their places
+/// relative to it (wrapping around the deck list). Otherwise the songs keep their own decks
+/// when those are free over the songs' spans, else the first rotation of the decks under which
+/// none of them lands on another song, else their own decks anyway.
+///
+/// A copied track is reused when this script declares the same file with the same properties;
+/// otherwise it is declared again under a free id, its path written by `script_path`.
+pub fn paste_songs(
+    src: &str,
+    mix: &CompiledMix,
+    songs: &[CopiedSong],
+    at: f64,
+    deck: Option<&str>,
+    script_path: &dyn Fn(&str) -> String,
+) -> Result<String, DslError> {
+    if songs.is_empty() {
+        return Err(DslError::Patch("nothing to paste".into()));
+    }
+    let ast = parse_script(src)?;
+    let mut songs: Vec<&CopiedSong> = songs.iter().collect();
+    songs.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let base = songs[0].start;
+    let at = at.max(0.0);
+
+    // Tracks: the same file with the same properties is reused; anything else is declared.
+    let declared: Vec<&TrackDecl> = ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.node {
+            TopItem::Track(decl) => Some(decl),
+            _ => None,
+        })
+        .collect();
+    let mut taken: HashSet<String> = declared.iter().map(|d| d.id.clone()).collect();
+    let mut track_ids: HashMap<&str, String> = HashMap::new();
+    let mut decls = String::new();
+    for song in &songs {
+        if track_ids.contains_key(song.track_id.as_str()) {
+            continue;
+        }
+        let wanted = normalized_props(song.track_props.iter().map(String::as_str));
+        let same = |d: &&&TrackDecl| {
+            mix.tracks
+                .get(&d.id)
+                .is_some_and(|t| t.path == std::path::Path::new(&song.file))
+                && normalized_props(d.props.iter().map(|a| &src[a.span.start..a.span.end])) == wanted
+        };
+        let reused = declared
+            .iter()
+            .filter(same)
+            .min_by_key(|d| d.id != song.track_id)
+            .map(|d| d.id.clone());
+        let id = match reused {
+            Some(id) => id,
+            None => {
+                let id = free_id(&taken, &song.track_id);
+                taken.insert(id.clone());
+                let path = script_path(&song.file).replace('\\', "\\\\").replace('"', "\\\"");
+                let props: String = song.track_props.iter().map(|p| format!("  {p}\n")).collect();
+                decls.push_str(&format!("track {id} \"{path}\" {{\n{props}}}\n\n"));
+                id
+            }
+        };
+        track_ids.insert(&song.track_id, id);
+    }
+
+    // Decks.
+    let decks = &mix.decks;
+    let n = decks.len().max(1) as i64;
+    let deck_index = |d: &str| decks.iter().position(|x| x == d).unwrap_or(0) as i64;
+    let deck_for = |song: &CopiedSong, offset: i64| -> String {
+        decks
+            .get((deck_index(&song.deck) + offset).rem_euclid(n) as usize)
+            .cloned()
+            .unwrap_or_else(|| song.deck.clone())
+    };
+    let lands_on_a_song = |offset: i64| {
+        songs.iter().any(|song| {
+            let deck = deck_for(song, offset);
+            let start = at + song.start - base;
+            let end = start + song.duration;
+            mix.placements.iter().any(|p| {
+                p.deck == deck
+                    && p.set_start_beat < end - EDGE_EPS_BEATS
+                    && song_end(p) > start + EDGE_EPS_BEATS
+            })
+        })
+    };
+    let offset = match deck {
+        Some(d) => deck_index(d) - deck_index(&songs[0].deck),
+        None => (0..n).find(|&o| !lands_on_a_song(o)).unwrap_or(0),
+    };
+
+    let mut lines = Vec::new();
+    for song in &songs {
+        let text = retarget_play(
+            &song.play_text,
+            &track_ids[song.track_id.as_str()],
+            &deck_for(song, offset),
+            at + song.start - base,
+        )?;
+        lines.extend(text.lines().map(str::to_string));
+    }
+
+    let mut edits = vec![timeline_insert_edit(src, &ast, &lines)];
+    if !decls.is_empty() {
+        let decl_at = ast
+            .items
+            .iter()
+            .find(|item| matches!(item.node, TopItem::Timeline(_)))
+            .map_or(src.len(), |item| item.span.start);
+        // Listed after the timeline edit so that, at the same position, it comes first.
+        edits.push(Edit::insert(decl_at, decls));
+    }
+    apply_edits(src, edits)
+}
+
+/// A copied `play` statement put on `deck` at mix beat `start`, playing track `track_id`.
+fn retarget_play(play_text: &str, track_id: &str, deck: &str, start: f64) -> Result<String, DslError> {
+    const HEAD: &str = "timeline {\n";
+    const TAIL: &str = "\n}\n";
+    let wrapped = format!("{HEAD}{play_text}{TAIL}");
+    let ast = parse_script(&wrapped)?;
+    let stmt = ast
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopItem::Timeline(stmts) if stmts.len() == 1 => stmts.first(),
+            _ => None,
+        })
+        .ok_or_else(|| DslError::Patch("copied song is not a single `play` statement".into()))?;
+    let TimelineStmt::Play(play) = &stmt.node else {
+        return Err(DslError::Patch("copied song is not a `play` statement".into()));
+    };
+    let keyword_end = stmt.span.start + "play".len();
+    let id_start = wrapped[keyword_end..]
+        .find(play.track_id.as_str())
+        .map(|i| keyword_end + i)
+        .ok_or_else(|| DslError::Patch("copied song names no track".into()))?;
+    let id_span = Span { start: id_start, end: id_start + play.track_id.len() };
+    let out = apply_edits(
+        &wrapped,
+        vec![
+            Edit::replace(id_span, track_id),
+            Edit::replace(play.deck_span, deck),
+            Edit::replace(play.at.span, &fmt_beats(start)),
+        ],
+    )?;
+    Ok(out[HEAD.len()..out.len() - TAIL.len()].to_string())
+}
+
+fn track_decl<'a>(ast: &'a MixScript, id: &str) -> Option<&'a TrackDecl> {
+    ast.items.iter().find_map(|item| match &item.node {
+        TopItem::Track(decl) if decl.id == id => Some(decl),
+        _ => None,
+    })
+}
+
+fn normalized_props<'a>(props: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = props.map(|p| p.split_whitespace().collect::<String>()).collect();
+    out.sort();
+    out
+}
+
+/// `base`, or `base_2`, `base_3`, ... whichever is not taken.
+fn free_id(taken: &HashSet<String>, base: &str) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base}_{n}")).find(|id| !taken.contains(id)).unwrap()
+}
+
+/// The statement's text, with its first line's indentation taken off every line.
+fn dedent(src: &str, span: Span) -> String {
+    let indent = line_indent(src, span.start);
+    src[span.start..span.end]
+        .lines()
+        .enumerate()
+        .map(|(i, line)| if i == 0 { line } else { line.strip_prefix(indent.as_str()).unwrap_or(line) })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The mix beat at which each of a song's effect statements starts (its earliest keyframe),
@@ -1776,5 +2256,144 @@ timeline {
             deck: "A", start: 0.0, cue_in: 0.0, duration: 4.0,
         })
         .is_err());
+    }
+
+    const SET: &str = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntrack two \"two.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntimeline {\n  play one on deck A at 0b {\n    duration = 64b\n  }\n  play two on deck B at 48b {\n    duration = 64b\n    ramp fader from 100% at 56b to 0% at 64b\n  }\n  play one on deck A at 70b {\n    duration = 20b\n  }\n  play two on deck A at 96b {\n    cue_in = -2b\n    duration = 64b\n    ramp eq.low from 0% at 0b to 100% at 8b\n  }\n  play one on deck B at 144b {\n    duration = 64b\n  }\n}\n";
+
+    fn new_song(length_beats: f64) -> NewSong<'static> {
+        NewSong {
+            track_id: "fresh",
+            path: "fresh.flac",
+            bpm: 120.0,
+            downbeat_sec: 0.5,
+            hash: Some("abc123"),
+            length_beats,
+        }
+    }
+
+    fn placement_at(mix: &CompiledMix, start: f64) -> &TrackPlacement {
+        mix.placements
+            .iter()
+            .find(|p| (p.set_start_beat - start).abs() < 1e-6)
+            .unwrap_or_else(|| panic!("no song at {start}: {:?}", mix.placements))
+    }
+
+    #[test]
+    fn inserting_a_song_pushes_later_songs_back_by_whole_bars_without_overlap() {
+        let mix = compile(SET);
+        // Songs: 1 A 0-64, 2 B 48-112, layer A 70-90 (inside song 2), 4 A 96-160, 5 B 144-208.
+        let plan = plan_insert_after(&mix, 2, 70.0).unwrap();
+        // Starts where song 2 ends; song 4 (the next to play past it) gets pushed to its end.
+        // 112 + 70 - 96 = 86 beats -> 84 (whole bars), trimming 2 beats off the new song's tail.
+        assert_eq!(plan.start, 112.0);
+        assert_eq!(plan.shift, 84.0);
+        assert_eq!(plan.duration, 68.0);
+        assert_eq!(plan.deck, "A", "a deck other than song 2's, free for its span");
+        let moved: Vec<u64> = plan.moves.iter().map(|m| m.placement_id).collect();
+        assert_eq!(moved, vec![4, 5], "the layer inside song 2 stays put");
+
+        let out = insert_song_after(SET, &mix, 2, &new_song(70.0)).unwrap();
+        let after = compile(&out);
+        let fresh = after.placements.iter().find(|p| p.track_id == "fresh").unwrap();
+        assert_eq!((fresh.deck.as_str(), fresh.set_start_beat, fresh.duration_beats), ("A", 112.0, 68.0));
+        assert_eq!(fresh.track_cue_in_beat, 0.0);
+        // Later songs moved by 84 with their decks, and their effects moved with them.
+        assert_eq!(placement_at(&after, 180.0).deck, "A");
+        assert_eq!(placement_at(&after, 228.0).deck, "B");
+        assert_eq!(placement_at(&after, 70.0).deck, "A");
+        assert_eq!(keyframes(&after, &low("A")), vec![(182.0, 0.0), (190.0, 1.0)]);
+        assert_eq!(
+            keyframes(&after, &ParamTarget::DeckFader { deck: "B".into() }),
+            vec![(104.0, 1.0), (112.0, 0.0)],
+            "song 2's fade-out stays where it was"
+        );
+        assert!(out.contains("track fresh \"fresh.flac\" {\n  bpm = 120.00\n  downbeat = 0.500s\n  hash = \"abc123\"\n}"), "{out}");
+
+        // After the last song: nothing moves and the whole song plays.
+        let last = plan_insert_after(&mix, 5, 70.0).unwrap();
+        assert_eq!((last.start, last.duration, last.shift), (208.0, 70.0, 0.0));
+        assert!(last.moves.is_empty());
+        assert_eq!(last.deck, "A");
+    }
+
+    #[test]
+    fn copied_songs_paste_with_their_effects_spacing_and_decks() {
+        let mix = compile(SET);
+        // Song 2 (B 48-112, fader ramp) and song 4 (A 96-160, cue -2b, eq ramp).
+        let copied = copy_songs(SET, &mix, &[4, 2]).unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!((copied[0].deck.as_str(), copied[0].start), ("B", 48.0), "earliest first");
+        assert_eq!(copied[0].track_props, vec!["bpm = 120.00", "downbeat = 0.000s"]);
+        assert!(copied[1].play_text.starts_with("play two on deck A at 96b {\n  cue_in = -2b"), "{}", copied[1].play_text);
+        assert!(copied[1].play_text.ends_with("\n}"), "{}", copied[1].play_text);
+
+        // At beat 400 nothing is in the way: same decks, same spacing, same effects.
+        let same_path = |f: &str| f.to_string();
+        let out = paste_songs(SET, &mix, &copied, 400.0, None, &same_path).unwrap();
+        let after = compile(&out);
+        assert_eq!(after.placements.len(), 7);
+        assert_eq!(placement_at(&after, 400.0).deck, "B");
+        let moved4 = placement_at(&after, 448.0);
+        assert_eq!((moved4.deck.as_str(), moved4.track_cue_in_beat, moved4.duration_beats), ("A", -2.0, 64.0));
+        assert_eq!(keyframes(&after, &low("A")), vec![(98.0, 0.0), (106.0, 1.0), (450.0, 0.0), (458.0, 1.0)]);
+        assert_eq!(
+            keyframes(&after, &ParamTarget::DeckFader { deck: "B".into() }),
+            vec![(104.0, 1.0), (112.0, 0.0), (456.0, 1.0), (464.0, 0.0)]
+        );
+        assert!(!out.contains("track two_2"), "the same track is reused: {out}");
+
+        // Where their own decks are taken, the decks swap round together.
+        let out = paste_songs(SET, &mix, &copied[..1], 164.0, None, &same_path).unwrap();
+        let pasted = compile(&out).placements.into_iter().find(|p| p.set_start_beat == 164.0).unwrap();
+        assert_eq!(pasted.deck, "A", "B is busy with song 5 until 208; A is free after 160");
+        // With every deck taken, they stay on their own.
+        let out = paste_songs(SET, &mix, &copied[..1], 150.0, None, &same_path).unwrap();
+        let pasted = compile(&out).placements.into_iter().find(|p| p.set_start_beat == 150.0).unwrap();
+        assert_eq!(pasted.deck, "B");
+        // An explicit deck wins; the rest keep their places relative to it.
+        let out = paste_songs(SET, &mix, &copied, 0.0, Some("A"), &same_path).unwrap();
+        let after = compile(&out);
+        let decks: Vec<&str> = after.placements[5..].iter().map(|p| p.deck.as_str()).collect();
+        assert_eq!(decks, vec!["A", "B"]);
+
+        // Into another script: the file is declared again under a free id.
+        let other = "track two \"elsewhere.flac\" {}\ntimeline {\n  play two on deck A at 0b {\n    duration = 8b\n  }\n}\n";
+        let out = paste_songs(other, &compile(other), &copied[..1], 16.0, None, &|f| format!("../{f}")).unwrap();
+        assert!(out.contains("track two_2 \"../two.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\n\ntimeline"), "{out}");
+        let pasted = compile(&out).placements.into_iter().find(|p| p.track_id == "two_2").unwrap();
+        assert_eq!((pasted.deck.as_str(), pasted.set_start_beat), ("B", 16.0));
+    }
+
+    #[test]
+    fn copying_a_song_takes_deck_effects_lying_inside_it() {
+        let src = with_template(SCRIPT);
+        let mix = compile(&src);
+        // Song two (B, 48-112) has deck[B] effects at 50b, bar 16.1+4b and 100-120b; only the
+        // first two lie wholly inside it.
+        let copied = copy_songs(&src, &mix, &[2]).unwrap();
+        let text = &copied[0].play_text;
+        assert_eq!(text.matches("fader").count(), 2, "{text}");
+        assert!(!text.contains("eq.low"), "{text}");
+        assert!(copy_songs(&src, &mix, &[99]).is_err());
+    }
+
+    #[test]
+    fn replacing_a_song_keeps_its_slot_but_not_its_effects() {
+        let mix = compile(SET);
+        // Song 4 shows 2 beats of intro: its first downbeat is on beat 98. The new song has a
+        // 1-beat intro (0.5 s at 120 BPM), so it starts on 97 with its downbeat on 98.
+        let out = replace_song(SET, &mix, 4, &new_song(40.0)).unwrap();
+        let after = compile(&out);
+        assert_eq!(after.placements.len(), 5);
+        let fresh = after.placements.iter().find(|p| p.track_id == "fresh").unwrap();
+        assert_eq!(fresh.deck, "A");
+        assert_eq!((fresh.set_start_beat, fresh.track_cue_in_beat), (97.0, -1.0));
+        assert_eq!(fresh.duration_beats, 41.0, "shorter than the slot: ends when its audio does");
+        assert!(keyframes(&after, &low("A")).is_empty(), "the old song's effects left with it");
+
+        // A song starting at its downbeat: same start, cut to the old end.
+        let out = replace_song(SET, &mix, 5, &new_song(400.0)).unwrap();
+        let fresh = compile(&out).placements.into_iter().find(|p| p.track_id == "fresh").unwrap();
+        assert_eq!((fresh.deck.as_str(), fresh.set_start_beat, fresh.track_cue_in_beat, fresh.duration_beats), ("B", 144.0, 0.0, 64.0));
     }
 }

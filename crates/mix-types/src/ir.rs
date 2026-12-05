@@ -263,6 +263,13 @@ pub struct FxDefaults {
     pub shimmer_beats: f64,
     pub shimmer_feedback: f64,
     pub riser_res: f64,
+    /// Riser sound, numbered as `mix_dsp::RiserStyle` (0 noise sweep, 1 snare roll, 2 synth
+    /// rise, 3 siren, 4 Shepard tone, 5 whoosh).
+    pub riser_style: f64,
+    /// Tonal riser styles' starting note, in semitones from A3.
+    pub riser_pitch: f64,
+    /// Semitones the tonal riser styles climb by the peak of the build.
+    pub riser_range: f64,
     pub lpf_res: f64,
     pub hpf_res: f64,
 }
@@ -294,6 +301,9 @@ impl Default for FxDefaults {
             shimmer_beats: 0.5,
             shimmer_feedback: 0.65,
             riser_res: 2.2,
+            riser_style: 0.0,
+            riser_pitch: 0.0,
+            riser_range: 24.0,
             lpf_res: 1.0,
             hpf_res: 1.0,
         }

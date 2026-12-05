@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 mix-types = { path = "../mix-types" }
+serde.workspace = true
 thiserror.workspace = true

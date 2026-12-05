@@ -33,7 +33,33 @@ export interface FxControl {
   step: number;
   format: (v: number) => string;
   presets?: { label: string; value: number }[];
+  /** A pick from `presets` (shown as buttons only), not a value on a slider. */
+  choices?: boolean;
+  /** Shown only when this holds for the mix's current settings. */
+  visible?: (fx: FxDefaults) => boolean;
 }
+
+/** The riser's sounds, numbered as the script writes them (`riser_style = 1`). */
+export const RISER_STYLES = [
+  { value: 0, label: 'Noise', name: 'Noise sweep' },
+  { value: 1, label: 'Snare', name: 'Snare roll' },
+  { value: 2, label: 'Synth', name: 'Synth rise' },
+  { value: 3, label: 'Siren', name: 'Siren' },
+  { value: 4, label: 'Shepard', name: 'Shepard tone' },
+  { value: 5, label: 'Whoosh', name: 'Whoosh' },
+];
+
+const NOTE_NAMES = ['A', 'A♯', 'B', 'C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯'];
+
+/** The note `semitones` above A3 (`-2` is G3, `3` is C4). */
+export function noteName(semitones: number): string {
+  const n = Math.round(semitones);
+  const octave = 3 + Math.floor((n + 9) / 12);
+  return `${NOTE_NAMES[((n % 12) + 12) % 12]}${octave}`;
+}
+
+const riserStyleIn = (...styles: number[]) => (fx: FxDefaults) =>
+  styles.includes(Math.round(fx.riser_style ?? 0));
 
 const beatLabel = (b: number): string => {
   const known: [number, string][] = [
@@ -117,7 +143,54 @@ export const EFFECT_CONTROLS: Partial<Record<ManipSpec['kind'], FxControl[]>> = 
     { key: 'shimmer_feedback', field: 'shimmer_feedback', label: 'Shimmer Feedback', min: 0, max: 0.95, step: 0.01, format: pct },
   ],
   'riser.mix': [
-    { key: 'riser_res', field: 'riser_res', label: 'Sweep Resonance Q', min: 0.5, max: 8, step: 0.1, format: (v) => v.toFixed(1) },
+    {
+      key: 'riser_style',
+      field: 'riser_style',
+      label: 'Sound',
+      min: 0,
+      max: RISER_STYLES.length - 1,
+      step: 1,
+      format: (v) => RISER_STYLES[Math.round(v)]?.name ?? 'Noise sweep',
+      presets: RISER_STYLES.map(({ value, label }) => ({ label, value })),
+      choices: true,
+    },
+    {
+      key: 'riser_pitch',
+      field: 'riser_pitch',
+      label: 'Start Note',
+      min: -12,
+      max: 12,
+      step: 1,
+      format: noteName,
+      visible: riserStyleIn(1, 2, 3, 4),
+    },
+    {
+      key: 'riser_range',
+      field: 'riser_range',
+      label: 'Rise',
+      min: 0,
+      max: 36,
+      step: 1,
+      format: (v) =>
+        v === 0 ? 'No rise' : v % 12 === 0 ? `${v / 12} octave${v === 12 ? '' : 's'}` : `${Math.round(v)} semitones`,
+      presets: [
+        { label: '5th', value: 7 },
+        { label: '1 oct', value: 12 },
+        { label: '2 oct', value: 24 },
+        { label: '3 oct', value: 36 },
+      ],
+      visible: riserStyleIn(1, 2, 3),
+    },
+    {
+      key: 'riser_res',
+      field: 'riser_res',
+      label: 'Resonance Q',
+      min: 0.5,
+      max: 8,
+      step: 0.1,
+      format: (v) => v.toFixed(1),
+      visible: riserStyleIn(0, 1, 2, 5),
+    },
   ],
   'lpf.mix': [
     { key: 'lpf_res', field: 'lpf_res', label: 'LPF Resonance Q', min: 0.5, max: 8, step: 0.1, format: (v) => `${v.toFixed(1)} Q` },
@@ -684,7 +757,7 @@ export const MANIP_SPECS: ManipSpec[] = [
   {
     kind: 'riser.mix',
     category: 'FX & Sends',
-    label: 'Noise Riser',
+    label: 'Riser',
     shortLabel: 'Riser',
     color: '#fde047',
     pointColor: '#fef08a',
