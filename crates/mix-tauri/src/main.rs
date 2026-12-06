@@ -17,6 +17,8 @@ use mix_types::{AstOrigin, CompiledMix, StemKind, TrackPlacement};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
+mod v2;
+
 struct LibraryWorker {
     cache_dir: PathBuf,
     index: Mutex<LibraryIndex>,
@@ -52,6 +54,15 @@ impl LibraryWorker {
         if let Ok(guard) = self.app.lock() {
             if let Some(app) = guard.as_ref() {
                 let _ = app.emit("library-updated", snap);
+            }
+        }
+    }
+
+    /// Tells the UI the engine's project changed without it asking (a playing setlist edited).
+    fn emit_project(&self, snap: &ProjectSnapshot) {
+        if let Ok(guard) = self.app.lock() {
+            if let Some(app) = guard.as_ref() {
+                let _ = app.emit("project-updated", snap);
             }
         }
     }
@@ -1799,6 +1810,7 @@ async fn play_range(
     start_sec: f64,
     end_sec: Option<f64>,
     loop_range: bool,
+    loop_start_sec: Option<f64>,
     options: RenderOptionsDto,
 ) -> Result<(), String> {
     let engine = Arc::clone(&state.engine);
@@ -1808,7 +1820,7 @@ async fn play_range(
     tauri::async_runtime::spawn_blocking(move || {
         let live_engine = {
             let mut eng = engine.lock().map_err(|e| e.to_string())?;
-            eng.create_live_engine(start_sec, end_sec, options.into())
+            eng.create_live_engine(start_sec, end_sec, loop_start_sec.filter(|_| loop_range), options.into())
                 .map_err(|e| e.to_string())?
         };
 
@@ -1818,7 +1830,9 @@ async fn play_range(
         }
         let tp = PreviewTransport::start_live(live_engine, loop_range).map_err(|e| e.to_string())?;
         *tp_guard = Some(tp);
-        *offset_lock.lock().map_err(|e| e.to_string())? = start_sec;
+        // The transport's cursor counts from the loop start.
+        let origin = loop_start_sec.filter(|_| loop_range).map_or(start_sec, |l| l.min(start_sec));
+        *offset_lock.lock().map_err(|e| e.to_string())? = origin;
         Ok(())
     })
     .await
@@ -1834,8 +1848,9 @@ fn pause_playback(state: State<'_, AppState>, paused: bool) -> Result<(), String
     Ok(())
 }
 
+/// Async so the UI thread never waits on the audio thread winding down.
 #[tauri::command]
-fn stop_playback(state: State<'_, AppState>) -> Result<(), String> {
+async fn stop_playback(state: State<'_, AppState>) -> Result<(), String> {
     let mut tp_guard = state.transport.lock().map_err(|e| e.to_string())?;
     if let Some(tp) = tp_guard.take() {
         tp.stop();
@@ -2012,7 +2027,27 @@ fn main() {
             playback_offset_sec: Arc::new(Mutex::new(0.0)),
             library,
         })
+        .manage(v2::V2State::new())
         .invoke_handler(tauri::generate_handler![
+            v2::setlist_new,
+            v2::song_art,
+            v2::setlist_open,
+            v2::setlist_import,
+            v2::setlist_current,
+            v2::setlist_edit,
+            v2::setlist_undo,
+            v2::setlist_redo,
+            v2::setlist_preview,
+            v2::transition_edit,
+            v2::transition_save,
+            v2::transition_cancel,
+            v2::reveal_path,
+            v2::setlist_export,
+            v2::setlist_fold_renders,
+            v2::transition_resize,
+            v2::transition_set_default,
+            v2::transition_rename,
+            v2::transition_delete,
             open_project,
             new_project,
             open_last_project,

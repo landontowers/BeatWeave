@@ -8,8 +8,10 @@ use mix_dsp::{
 use mix_stems::StemCache;
 use mix_types::{
     CompiledMix, EqBand, FilterMode, FilterParam, MixError, ParamTarget, PitchMode, PlacementId,
-    StemKind, SyncMode, TrackPlacement,
+    StemKind, SyncMode, TempoMap, TrackPlacement,
 };
+
+use crate::prefetch::Prefetcher;
 
 /// Aligned decoded stereo buffers for a track's 4 separated stems (`Vocals`, `Drums`, `Bass`, `Other`).
 pub type DecodedTrackStems = [Arc<DecodedFlac>; 4];
@@ -450,7 +452,7 @@ pub fn total_mix_beats(mix: &CompiledMix) -> f64 {
 /// Maximum number of full decoded track stereo buffers kept resident in memory per engine.
 pub const DEFAULT_MAX_CACHED_TRACKS: usize = 8;
 
-fn decode_and_resample_track(path: &std::path::Path, target_sr: u32) -> Result<DecodedFlac, MixError> {
+pub(crate) fn decode_and_resample_track(path: &std::path::Path, target_sr: u32) -> Result<DecodedFlac, MixError> {
     let mut decoded = decode_flac_stereo(path)?;
     if decoded.info.sample_rate != target_sr {
         let (rl, rr) = resample_stereo(
@@ -467,7 +469,7 @@ fn decode_and_resample_track(path: &std::path::Path, target_sr: u32) -> Result<D
     Ok(decoded)
 }
 
-fn decode_track_stems(
+pub(crate) fn decode_track_stems(
     asset_path: &std::path::Path,
     target_len: Option<usize>,
     target_sr: u32,
@@ -636,11 +638,17 @@ pub struct MixPlaybackEngine {
     scratch_l: Vec<f64>,
     scratch_r: Vec<f64>,
     start_sample: u64,
+    /// Where a loop goes back to (`start_sample` unless playback starts inside the loop).
+    loop_start_sample: u64,
     end_sample: u64,
     cursor_sample: u64,
     block_size: usize,
     opts: RenderOptions,
     prev_click_beat: i64,
+    prefetch: Option<Prefetcher>,
+    prefetch_lookahead_sec: f64,
+    /// When to next tell the prefetcher what is coming (0: on the next block).
+    next_prefetch_sample: u64,
 }
 
 impl MixPlaybackEngine {
@@ -680,11 +688,15 @@ impl MixPlaybackEngine {
             scratch_l: vec![0.0_f64; block_size],
             scratch_r: vec![0.0_f64; block_size],
             start_sample,
+            loop_start_sample: start_sample,
             end_sample,
             cursor_sample: start_sample,
             block_size,
             opts,
             prev_click_beat: -1,
+            prefetch: None,
+            prefetch_lookahead_sec: 0.0,
+            next_prefetch_sample: 0,
         })
     }
 
@@ -706,6 +718,49 @@ impl MixPlaybackEngine {
     pub fn with_stem_cache(mut self, stem_cache: StemCache) -> Self {
         self.stem_cache = Some(stem_cache);
         self
+    }
+
+    /// Decodes tracks that start within `lookahead_sec` of the playhead on a background thread.
+    /// Call after `with_stem_cache`, so stems are decoded there too.
+    pub fn with_prefetch(mut self, lookahead_sec: f64) -> Self {
+        self.prefetch = Some(Prefetcher::start(self.mix.sample_rate, self.stem_cache.clone()));
+        self.prefetch_lookahead_sec = lookahead_sec.max(1.0);
+        self
+    }
+
+    /// Whether the prefetcher has decoded `track_id` (tests and diagnostics).
+    pub fn is_prefetched(&self, track_id: &str) -> bool {
+        self.decoded_cache.contains_key(track_id)
+            || self.prefetch.as_ref().is_some_and(|p| p.is_ready(track_id))
+    }
+
+    /// Tells the prefetcher which tracks not yet resident start soon, nearest first.
+    fn update_prefetch(&mut self) {
+        let Some(prefetch) = self.prefetch.as_ref() else { return };
+        if self.cursor_sample < self.next_prefetch_sample {
+            return;
+        }
+        let sr = self.mix.sample_rate;
+        self.next_prefetch_sample = self.cursor_sample + sr as u64 / 2;
+        let horizon = self.cursor_sample + (self.prefetch_lookahead_sec * sr as f64) as u64;
+        let mut soon: Vec<(u64, String)> = Vec::new();
+        for p in &self.mix.placements {
+            let start = self.mix.tempo_map.beat_to_sample(p.set_start_beat, sr).round() as u64;
+            let end = self.mix.tempo_map.beat_to_sample(p.set_start_beat + p.duration_beats, sr).round() as u64;
+            if end <= self.cursor_sample || start > horizon || self.decoded_cache.contains_key(&p.track_id) {
+                continue;
+            }
+            match soon.iter_mut().find(|(_, id)| *id == p.track_id) {
+                Some(entry) => entry.0 = entry.0.min(start),
+                None => soon.push((start, p.track_id.clone())),
+            }
+        }
+        soon.sort();
+        let wanted = soon
+            .into_iter()
+            .filter_map(|(_, id)| self.mix.tracks.get(&id).map(|t| (id, t.path.clone())))
+            .collect();
+        prefetch.want(wanted);
     }
 
     pub fn with_max_cached_tracks(mut self, max: usize) -> Self {
@@ -758,6 +813,16 @@ impl MixPlaybackEngine {
             return Ok((src, self.stems_cache.get(track_id).cloned()));
         }
 
+        if let Some(got) = self.prefetch.as_ref().and_then(|p| p.take(track_id)) {
+            self.evict_lru_if_needed();
+            self.decoded_cache.insert(track_id.to_string(), Arc::clone(&got.source));
+            self.touch_lru(track_id);
+            if let Some(stems) = got.stems {
+                self.stems_cache.insert(track_id.to_string(), stems);
+            }
+            return Ok((got.source, self.stems_cache.get(track_id).cloned()));
+        }
+
         let asset_path = self
             .mix
             .tracks
@@ -801,12 +866,27 @@ impl MixPlaybackEngine {
         self.block_size
     }
 
+    /// Samples from the loop start (the playback start, unless `with_loop_start` set an earlier
+    /// one) to the end.
     pub fn total_samples(&self) -> usize {
-        self.end_sample.saturating_sub(self.start_sample) as usize
+        self.end_sample.saturating_sub(self.loop_start_sample) as usize
+    }
+
+    /// Plays from the start given to `new`, but loops back to `sec` (clamped to that start), so
+    /// playback can begin partway through a loop.
+    pub fn with_loop_start(mut self, sec: f64) -> Self {
+        let s = (sec.max(0.0) * self.mix.sample_rate as f64).round() as u64;
+        self.loop_start_sample = s.min(self.start_sample);
+        self
+    }
+
+    /// How far playback starts past the loop start, in samples.
+    pub fn start_offset_samples(&self) -> usize {
+        self.start_sample.saturating_sub(self.loop_start_sample) as usize
     }
 
     pub fn reset_to_start(&mut self) {
-        self.cursor_sample = self.start_sample;
+        self.cursor_sample = self.loop_start_sample;
         self.active.clear();
         self.prev_click_beat = -1;
         for deck in self.graph.decks.values_mut() {
@@ -821,28 +901,31 @@ impl MixPlaybackEngine {
                 if guard.0 != self.mix_rev && guard.1.sample_rate == self.mix.sample_rate {
                     self.mix_rev = guard.0;
                     let new_mix = &guard.1;
-                    if new_mix.tempo_map != self.mix.tempo_map {
+                    let sr = self.mix.sample_rate;
+                    if !tempo_continues(&self.mix.tempo_map, &new_mix.tempo_map, self.cursor_sample, sr) {
                         self.active.clear();
                     } else {
-                        self.active.retain(|id, _| {
-                            let Some(old_p) = self.mix.placements.iter().find(|p| p.id == *id) else {
-                                return false;
+                        // Keep each playing placement whose audio is unchanged, under its new id:
+                        // ids are given in script order, so an edit before it renumbers it.
+                        let mut kept: HashMap<u64, ActivePlacement> = HashMap::new();
+                        for (id, ap) in std::mem::take(&mut self.active) {
+                            let Some(old_p) = self.mix.placements.iter().find(|p| p.id == id) else {
+                                continue;
                             };
-                            let Some(new_p) = new_mix.placements.iter().find(|p| p.id == *id) else {
-                                return false;
-                            };
-                            let same_placement = old_p.track_id == new_p.track_id
-                                && (old_p.set_start_beat - new_p.set_start_beat).abs() <= 1e-6
-                                && (old_p.track_cue_in_beat - new_p.track_cue_in_beat).abs() <= 1e-6
-                                && (old_p.duration_beats - new_p.duration_beats).abs() <= 1e-6
-                                && old_p.pitch_mode == new_p.pitch_mode
-                                && old_p.sync_mode == new_p.sync_mode;
-                            let same_grid = self.mix.tracks.get(&old_p.track_id).map(|t| &t.beatgrid)
-                                == new_mix.tracks.get(&new_p.track_id).map(|t| &t.beatgrid);
-                            same_placement && same_grid
-                        });
+                            let old_grid = self.mix.tracks.get(&old_p.track_id).map(|t| &t.beatgrid);
+                            let same = new_mix.placements.iter().find(|p| {
+                                !kept.contains_key(&p.id)
+                                    && plays_the_same(old_p, p)
+                                    && new_mix.tracks.get(&p.track_id).map(|t| &t.beatgrid) == old_grid
+                            });
+                            if let Some(new_p) = same {
+                                kept.insert(new_p.id, ap);
+                            }
+                        }
+                        self.active = kept;
                     }
                     self.mix = new_mix.clone();
+                    self.next_prefetch_sample = 0;
                     if self.explicit_end_sec.is_none() {
                         let end_beat = total_mix_beats(&self.mix);
                         let full_end_sec = self.mix.tempo_map.beat_to_seconds(end_beat);
@@ -871,6 +954,7 @@ impl MixPlaybackEngine {
         if self.cursor_sample >= self.end_sample {
             return Ok(None);
         }
+        self.update_prefetch();
 
         let sr = self.mix.sample_rate;
         let block_end_sample = self.cursor_sample + self.block_size as u64;
@@ -1068,6 +1152,28 @@ impl MixPlaybackEngine {
     }
 }
 
+/// Whether a placement playing under `old` plays the same audio under `new`. Its length may
+/// differ: a changed transition out of a playing song moves only where it ends.
+fn plays_the_same(old: &TrackPlacement, new: &TrackPlacement) -> bool {
+    old.track_id == new.track_id
+        && (old.set_start_beat - new.set_start_beat).abs() <= 1e-6
+        && (old.track_cue_in_beat - new.track_cue_in_beat).abs() <= 1e-6
+        && (old.gain_trim_db - new.gain_trim_db).abs() <= 1e-9
+        && old.pitch_mode == new.pitch_mode
+        && old.sync_mode == new.sync_mode
+}
+
+/// Whether playback at `cursor` carries on unchanged from tempo map `old` into `new`: the same
+/// beat and tempo there. What changes later is picked up as it comes.
+fn tempo_continues(old: &TempoMap, new: &TempoMap, cursor: u64, sr: u32) -> bool {
+    if old == new {
+        return true;
+    }
+    let b_old = old.sample_to_beat(cursor as f64, sr);
+    let b_new = new.sample_to_beat(cursor as f64, sr);
+    (b_old - b_new).abs() <= 1e-6 && (old.bpm_at_beat(b_old) - new.bpm_at_beat(b_new)).abs() <= 1e-6
+}
+
 /// Renders a `[start_sec, end_sec]` window (or full mix if `end_sec` is `None`) to `RenderedAudio`.
 pub fn render_mix_range(
     mix: &CompiledMix,
@@ -1115,6 +1221,37 @@ pub fn render_mix_range_with_stems(
         sample_rate: engine.sample_rate(),
         left: out_l,
         right: out_r,
+    })
+}
+
+/// Renders the mix from `start_sec` (to `end_sec`, or its end) straight into a 24-bit FLAC
+/// file, block by block: the whole recording is never held in memory. `on_progress` gets the
+/// fraction done.
+pub fn render_mix_to_flac(
+    mix: &CompiledMix,
+    start_sec: f64,
+    end_sec: Option<f64>,
+    opts: &RenderOptions,
+    stem_cache: Option<&StemCache>,
+    output_flac: &std::path::Path,
+    mut on_progress: Option<&mut dyn FnMut(f64)>,
+) -> Result<(), MixError> {
+    let mut engine = MixPlaybackEngine::new(mix.clone(), HashMap::new(), start_sec, end_sec, opts.clone())?;
+    if let Some(sc) = stem_cache {
+        engine = engine.with_stem_cache(sc.clone());
+    }
+    let total = engine.total_samples().max(1);
+    let sample_rate = engine.sample_rate();
+    let mut done = 0usize;
+    mix_analysis::encode_flac_24bit_streaming(output_flac, sample_rate, Some(total as u64), |left, right| {
+        let Some((l, r, _)) = engine.next_block()? else { return Ok(false) };
+        left.extend_from_slice(l);
+        right.extend_from_slice(r);
+        done += l.len();
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb((done as f64 / total as f64).clamp(0.0, 1.0));
+        }
+        Ok(true)
     })
 }
 
@@ -2199,6 +2336,238 @@ mod tests {
             );
         }
         assert_eq!(frames, sr as usize * 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tone tracks `t0..t{n}` of `beats` beats at 120 BPM, written as FLACs in a fresh folder.
+    fn tone_mix(tag: &str, n: usize, beats: f64) -> (CompiledMix, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("djms_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sr = 44_100_u32;
+        let len = (beats * 0.5 * sr as f64) as usize;
+        let mut mix = CompiledMix::default();
+        mix.sample_rate = sr;
+        mix.tempo_map = mix_types::TempoMap::constant(120.0);
+        for idx in 0..n {
+            let id = format!("t{idx}");
+            let path = dir.join(format!("{id}.flac"));
+            let amp = 0.1 + 0.05 * idx as f64;
+            let tone: Vec<f64> = (0..len).map(|i| amp * (i as f64 * 0.03 * (idx + 1) as f64).sin()).collect();
+            mix_analysis::encode_flac_24bit(&path, sr, &tone, &tone).unwrap();
+            mix.tracks.insert(
+                id.clone(),
+                mix_types::TrackAsset {
+                    id: id.clone(),
+                    path,
+                    title: None,
+                    artist: None,
+                    duration_samples: len as u64,
+                    sample_rate: sr,
+                    integrated_lufs: -14.0,
+                    beatgrid: mix_types::BeatGrid {
+                        bpm: 120.0,
+                        first_downbeat_sec: 0.0,
+                        time_signature: (4, 4),
+                        key: None,
+                        custom_beats_sec: None,
+                    },
+                },
+            );
+        }
+        (mix, dir)
+    }
+
+    fn place(id: u64, track: &str, deck: &str, start: f64, dur: f64) -> TrackPlacement {
+        TrackPlacement {
+            id,
+            track_id: track.into(),
+            deck: deck.into(),
+            set_start_beat: start,
+            track_cue_in_beat: 0.0,
+            duration_beats: dur,
+            target_bpm: None,
+            pitch_mode: PitchMode::KeyLock,
+            sync_mode: SyncMode::Beatmatched,
+            gain_trim_db: 0.0,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn a_playing_song_keeps_playing_when_the_mix_changes_around_it() {
+        let (mut mix, dir) = tone_mix("live_keep", 3, 32.0);
+        mix.placements = vec![place(1, "t0", "A", 0.0, 32.0), place(2, "t1", "B", 24.0, 8.0)];
+        let live = Arc::new(std::sync::RwLock::new((1_u64, mix.clone())));
+        let mut eng = MixPlaybackEngine::new(mix.clone(), HashMap::new(), 0.0, None, RenderOptions::default())
+            .unwrap()
+            .with_live_mix(1, Arc::clone(&live));
+        for _ in 0..8 {
+            eng.next_block().unwrap();
+        }
+        // Mark the playing placement: a re-created one would not carry the mark.
+        eng.active.get_mut(&1).unwrap().lufs_gain = 0.123;
+
+        // A song added before it renumbers it, the next song is replaced and starts later, and
+        // the playing song now ends later.
+        let mut edited = mix.clone();
+        edited.placements = vec![
+            place(1, "t2", "B", 40.0, 8.0),
+            TrackPlacement { duration_beats: 40.0, ..place(2, "t0", "A", 0.0, 32.0) },
+        ];
+        *live.write().unwrap() = (2, edited.clone());
+        eng.next_block().unwrap();
+        assert_eq!(eng.active.get(&2).map(|ap| ap.lufs_gain), Some(0.123), "the playing song restarted");
+        assert!(!eng.active.contains_key(&1));
+
+        // A tempo change still ahead of the playhead keeps it too.
+        let mut later_tempo = edited.clone();
+        later_tempo.tempo_map = mix_types::TempoMap::from_segments(vec![
+            mix_types::TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(16.0),
+                start_bpm: 120.0,
+                end_bpm: 120.0,
+                curve: mix_types::TempoCurveKind::Linear,
+            },
+            mix_types::TempoSegment {
+                start_beat: 16.0,
+                end_beat: None,
+                start_bpm: 126.0,
+                end_bpm: 126.0,
+                curve: mix_types::TempoCurveKind::Linear,
+            },
+        ])
+        .unwrap();
+        *live.write().unwrap() = (3, later_tempo.clone());
+        eng.next_block().unwrap();
+        assert_eq!(eng.active.get(&2).map(|ap| ap.lufs_gain), Some(0.123), "a later tempo change restarted it");
+
+        // A tempo change at the playhead re-seeks it.
+        let mut now_tempo = later_tempo;
+        now_tempo.tempo_map = mix_types::TempoMap::constant(124.0);
+        *live.write().unwrap() = (4, now_tempo);
+        eng.next_block().unwrap();
+        assert_ne!(eng.active.get(&2).map(|ap| ap.lufs_gain), Some(0.123));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upcoming_songs_are_decoded_in_the_background() {
+        let (mut mix, dir) = tone_mix("prefetch", 2, 16.0);
+        mix.placements = vec![place(1, "t0", "A", 0.0, 16.0), place(2, "t1", "B", 12.0, 16.0)];
+        let render = |prefetch: bool| -> Vec<f64> {
+            let mut eng = MixPlaybackEngine::new(mix.clone(), HashMap::new(), 0.0, None, RenderOptions::default()).unwrap();
+            if prefetch {
+                eng = eng.with_prefetch(30.0);
+            }
+            let mut out = Vec::new();
+            let first = eng.next_block().unwrap().unwrap();
+            out.extend_from_slice(&first.0[..first.2]);
+            if prefetch {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !eng.is_prefetched("t1") {
+                    assert!(std::time::Instant::now() < deadline, "t1 was never prefetched");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(!eng.decoded_cache.contains_key("t1"), "decoded before it started");
+            }
+            while let Some((l, _, n)) = eng.next_block().unwrap() {
+                out.extend_from_slice(&l[..n]);
+            }
+            assert!(eng.decoded_cache.contains_key("t1"));
+            out
+        };
+        let plain = render(false);
+        let fetched = render(true);
+        assert_eq!(plain.len(), fetched.len());
+        assert!(plain.iter().zip(&fetched).all(|(a, b)| a == b), "prefetching changed the audio");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Edits to a setlist ahead of the playhead, compiled to v1 mixes, leave every placement
+    /// playing at the playhead matchable and the tempo continuous there.
+    #[test]
+    fn setlist_edits_ahead_keep_what_is_playing() {
+        use mix_set::{JointChoice, SongInfo, Setlist, TransitionStore, compile_setlist};
+        let songs: HashMap<String, SongInfo> = [("a", 120.0), ("b", 124.0), ("c", 126.0), ("d", 122.0), ("e", 128.0)]
+            .into_iter()
+            .map(|(h, bpm)| {
+                (h.to_string(), SongInfo {
+                    path: std::path::PathBuf::from(format!("/music/{h}.flac")),
+                    bpm,
+                    downbeat_sec: 0.0,
+                    duration_sec: 256.0 * 60.0 / bpm,
+                })
+            })
+            .collect();
+        let store = TransitionStore::in_memory(Vec::new());
+        let mut set = Setlist::new("t");
+        for h in ["a", "b", "c", "d"] {
+            set.insert(usize::MAX, h, &format!("{h}.flac"));
+        }
+        let mix_of = |set: &Setlist| -> CompiledMix {
+            let script = compile_setlist(set, &store, &songs).unwrap().script;
+            let ast = mix_dsl::parse_script(&script).unwrap();
+            mix_dsl::compile_script(&ast, &HashMap::new()).unwrap()
+        };
+        let sr = 44_100;
+        let old = mix_of(&set);
+        let uids: Vec<u64> = set.entries.iter().map(|e| e.uid).collect();
+
+        let mut edits: Vec<(&str, Setlist)> = Vec::new();
+        let mut replaced = set.clone();
+        replaced.replace(uids[3], "e", "e.flac").unwrap();
+        edits.push(("replace the last song", replaced));
+        let mut moved = set.clone();
+        moved.move_range(uids[3], uids[3], Some(uids[2])).unwrap();
+        edits.push(("swap the last two", moved));
+        let mut cut = set.clone();
+        cut.set_joint(uids[2], JointChoice::Auto).unwrap();
+        cut.entries[3].bpm = Some(130.0);
+        edits.push(("retempo the last song", cut));
+
+        // During song a, and during the a→b transition (both playing).
+        let b_start = old.placements[1].set_start_beat;
+        for playhead in [100.0, b_start + 4.0] {
+            let cursor = old.tempo_map.beat_to_sample(playhead, sr).round() as u64;
+            for (what, edited) in &edits {
+                let new = mix_of(edited);
+                assert!(tempo_continues(&old.tempo_map, &new.tempo_map, cursor, sr), "{what} at {playhead}: tempo jumps");
+                for p in old.placements.iter().filter(|p| p.set_start_beat <= playhead && playhead < p.set_start_beat + p.duration_beats) {
+                    assert!(
+                        new.placements.iter().any(|n| plays_the_same(p, n)),
+                        "{what} at {playhead}: {} would restart",
+                        p.track_id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_entered_partway_wraps_back_to_its_start() {
+        let (mut mix, dir) = tone_mix("loop_start", 1, 16.0);
+        mix.placements = vec![place(1, "t0", "A", 0.0, 16.0)];
+        // Loop 1 s – 3 s, starting playback at 2 s.
+        let mut eng = MixPlaybackEngine::new(mix.clone(), HashMap::new(), 2.0, Some(3.0), RenderOptions::default())
+            .unwrap()
+            .with_loop_start(1.0);
+        assert_eq!(eng.total_samples(), 88_200);
+        assert_eq!(eng.start_offset_samples(), 44_100);
+        let mut played = 0;
+        while let Some((_, _, n)) = eng.next_block().unwrap() {
+            played += n;
+        }
+        assert_eq!(played, 44_100, "plays from 2 s to the end");
+        eng.reset_to_start();
+        let mut fresh = MixPlaybackEngine::new(mix, HashMap::new(), 1.0, Some(3.0), RenderOptions::default()).unwrap();
+        let (a, _, _) = eng.next_block().unwrap().unwrap();
+        let a = a.to_vec();
+        let (b, _, _) = fresh.next_block().unwrap().unwrap();
+        // The limiter's 5 ms look-ahead still holds the end of the loop; after it, the same audio.
+        let skip = 300;
+        assert_eq!(a[skip..], b[skip..], "after the wrap it plays from 1 s");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

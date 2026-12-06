@@ -1,7 +1,9 @@
 import { backendIpc } from '../ipc/client';
 import { findCombinableChains, findPlacementsStraddlingBeat } from '../lib/clipSplitSeam';
+import { stemIsolationSteps } from '../lib/stemIsolation';
 import type {
   AstPatchPayload,
+  CompiledMix,
   CopiedSong,
   LibraryEntry,
   LibrarySnapshot,
@@ -57,6 +59,8 @@ class ProjectStore {
   cursorBeat = $state(0);
   currentBpm = $state(128.0);
   loopRange = $state(false);
+  /** The loop the engine is playing: what a change to the range or its timing is checked against. */
+  private playingLoop: { inSec: number; outSec: number } | null = null;
   clickTrack = $state(false);
   soloDeck = $state<string | null>(null);
   mutedDecks = $state<string[]>([]);
@@ -760,6 +764,8 @@ class ProjectStore {
 
   /** True while songs are being rendered into a combined file. */
   bouncing = $state(false);
+  /** Why rendering clips into a new file is not allowed here (set by the transition editor). */
+  bounceBlockedReason: () => string | null = () => null;
   /** Songs copied with Copy/Cut, kept across projects until the app closes. */
   clipboard = $state<CopiedSong[]>([]);
 
@@ -841,6 +847,11 @@ class ProjectStore {
   /** Renders the selected songs into one new file that takes their place (a mashup). */
   async bounceSelectedPlacements() {
     if (!this.snapshot || this.bouncing || this.selectedPlacementIds.length < 2) return;
+    const blocked = this.bounceBlockedReason();
+    if (blocked) {
+      this.error = blocked;
+      return;
+    }
     const ids = [...this.selectedPlacementIds];
     const prev = this.snapshot.script_text;
     const oldTracks = new Set(Object.keys(this.snapshot.compiled.tracks));
@@ -1006,13 +1017,16 @@ class ProjectStore {
   async patchAst(patch: AstPatchPayload) {
     this.error = null;
     const prev = this.snapshot?.script_text;
+    const before = this.snapshot?.compiled;
     try {
-      const snap = await backendIpc.applyAstPatch(patch);
+      let snap = await backendIpc.applyAstPatch(patch);
+      this.isolationNote = null;
+      if (before) snap = await this.isolateStems(before, snap);
       if (prev !== undefined && prev !== snap.script_text) {
         this.pushUndo(prev);
       }
       await this.applySnapshot(snap);
-      this.statusMessage = 'Updated mix timeline';
+      this.statusMessage = this.isolationNote ?? 'Updated mix timeline';
     } catch (e) {
       this.error = String(e);
     }
@@ -1029,21 +1043,54 @@ class ProjectStore {
     if (!this.snapshot) return;
     this.error = null;
     const prev = this.snapshot.script_text;
+    const before = this.snapshot.compiled;
     try {
-      const snap = await backendIpc.addEffectKeyframe(deck, beat, path, value, connected);
+      let snap = await backendIpc.addEffectKeyframe(deck, beat, path, value, connected);
+      this.isolationNote = null;
+      snap = await this.isolateStems(before, snap);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.statusMessage = `Added ${connected ? '' : 'unconnected '}${path} ${connected ? 'keyframe' : 'point'} @ ${beat.toFixed(2)}b`;
+      this.statusMessage = this.isolationNote ?? `Added ${connected ? '' : 'unconnected '}${path} ${connected ? 'keyframe' : 'point'} @ ${beat.toFixed(2)}b`;
     } catch (e) {
       this.error = String(e);
     }
+  }
+
+  /**
+   * After an effect edit, mutes the other stems of a song whose only stem effect is on one
+   * stem, or lifts those mutes once a second stem has one (see `lib/stemIsolation`). Part of
+   * the same undo step as the edit.
+   */
+  private async isolateStems(before: CompiledMix, snap: ProjectSnapshot): Promise<ProjectSnapshot> {
+    const steps = stemIsolationSteps(before, snap.compiled);
+    if (steps.length === 0) return snap;
+    // Delete first, in one patch: statement ids are renumbered after each edit.
+    const ids = steps.flatMap((s) => s.deleteIds);
+    if (ids.length > 0) snap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
+    let muted = 0;
+    for (const step of steps) {
+      if (!step.mute) continue;
+      for (const stem of step.mute.stems) {
+        for (const beat of [step.mute.from, step.mute.to]) {
+          snap = await backendIpc.addEffectKeyframe(step.deck, beat, `stem.${stem}`, '0%', true);
+        }
+        muted++;
+      }
+    }
+    this.isolationNote =
+      muted > 0
+        ? 'One stem has an effect: the other stems are muted under it'
+        : 'Stem mutes lifted: with effects on two stems, set each stem yourself';
+    return snap;
   }
 
   /** Deletes the script statements behind a range-clear selection. */
   async clearEffects(ids: number[], summary: string) {
     if (!this.snapshot || ids.length === 0) return;
     await this.patchAst({ kind: 'DeleteStatements', ids });
-    if (!this.error) this.statusMessage = summary;
+    if (!this.error) {
+      this.statusMessage = this.isolationNote ? `${summary} · ${this.isolationNote}` : summary;
+    }
   }
 
   /**
@@ -1088,18 +1135,30 @@ class ProjectStore {
     }
   }
 
+  /** What the last effect edit's automatic stem isolation did, for the status line. */
+  private isolationNote: string | null = null;
+
   private pushUndo(prevText: string) {
     this.undoStack = [...this.undoStack.slice(-99), prevText];
     this.redoStack = [];
   }
 
+  /**
+   * Plays from `startSec` (the cursor by default). With Loop on and an In–Out range, playback
+   * stays inside the range: from its start when the cursor is outside it, and back to its start
+   * at its end. With Loop on and no range, the whole mix loops. Passing `endSec` (even `null`)
+   * plays straight through instead.
+   */
   async play(startSec?: number, endSec?: number | null) {
     if (!this.snapshot) return;
     this.error = null;
     let from = startSec ?? this.cursorSec ?? 0;
-    let to: number | null = endSec !== undefined ? endSec : null;
+    let to: number | null = endSec ?? null;
+    const looping = this.loopRange && endSec === undefined;
+    let loopStart: number | null = looping ? 0 : null;
+    this.playingLoop = null;
 
-    if (startSec === undefined && this.loopRange && this.hasValidInOut) {
+    if (looping && this.hasValidInOut) {
       try {
         const pIn = await backendIpc.beatToSeconds(this.inBeat!);
         const pOut = await backendIpc.beatToSeconds(this.outBeat!);
@@ -1107,6 +1166,8 @@ class ProjectStore {
           from = pIn.sec;
         }
         to = pOut.sec;
+        loopStart = pIn.sec;
+        this.playingLoop = { inSec: pIn.sec, outSec: pOut.sec };
       } catch {
         // fallback to full range
       }
@@ -1114,14 +1175,42 @@ class ProjectStore {
 
     this.statusMessage = `Starting live playback from ${from.toFixed(1)}s...`;
     try {
-      await backendIpc.playRange(from, to, this.loopRange, this.renderOptions);
+      await backendIpc.playRange(from, to, looping, this.renderOptions, loopStart);
       this.isPlaying = true;
       this.isPaused = false;
-      this.statusMessage = 'Playing';
+      this.statusMessage = looping ? 'Looping' : 'Playing';
       this.startCursorPolling();
     } catch (e) {
       this.error = String(e);
       this.statusMessage = `Playback error: ${this.error}`;
+    }
+  }
+
+  /** Turns looping on or off; playing carries on, inside the range or past it. */
+  async setLoop(on: boolean) {
+    if (this.loopRange === on) return;
+    this.loopRange = on;
+    if (this.isPlaying) await this.play(this.cursorSec);
+  }
+
+  toggleLoop() {
+    void this.setLoop(!this.loopRange);
+  }
+
+  /**
+   * While looping, restarts playback when the range moved, or when an edit moved its timing
+   * (a tempo change before or inside it), so the loop always covers the beats it shows.
+   */
+  async refreshLoop() {
+    if (!this.isPlaying || !this.loopRange || !this.hasValidInOut) return;
+    try {
+      const pIn = await backendIpc.beatToSeconds(this.inBeat!);
+      const pOut = await backendIpc.beatToSeconds(this.outBeat!);
+      const was = this.playingLoop;
+      if (was && Math.abs(was.inSec - pIn.sec) < 1e-4 && Math.abs(was.outSec - pOut.sec) < 1e-4) return;
+      await this.play(this.cursorSec);
+    } catch {
+      // nothing playing to adjust
     }
   }
 
@@ -1134,7 +1223,7 @@ class ProjectStore {
       this.cursorSec = pos.sec;
       this.currentBpm = pos.bpm;
       if (this.isPlaying) {
-        await this.play(pos.sec, null);
+        await this.play(pos.sec);
       } else if (this.isPaused) {
         this.isPaused = false;
         await backendIpc.stopPlayback();
@@ -1305,8 +1394,15 @@ class ProjectStore {
     }
   }
 
+  /** Takes a snapshot the backend sent unasked (a playing setlist was edited), with waveforms
+   * for any songs it adds. */
+  async adoptSnapshot(snap: ProjectSnapshot) {
+    await this.applySnapshot(snap);
+  }
+
   private async applySnapshot(snap: ProjectSnapshot) {
     this.snapshot = snap;
+    void this.refreshLoop();
     if (this.selectedPlacementIds.length > 0) {
       const liveIds = new Set(snap.compiled.placements.map((p) => p.id));
       const pruned = this.selectedPlacementIds.filter((id) => liveIds.has(id));

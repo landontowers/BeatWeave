@@ -252,3 +252,118 @@ export interface LibrarySnapshot {
   stem_splitting?: string | null;
   stem_queued?: number;
 }
+
+// ---------------------------------------------------------------------------------------------
+// v2: setlists and saved transitions
+
+export interface SetlistSong {
+  uid: number;
+  hash: string;
+  file: string;
+  /** Where the file is, when the library knows it. */
+  path: string | null;
+  title: string;
+  artist: string | null;
+  /** False when the library cannot find the song. */
+  found: boolean;
+  /** Made with Combine into file: it belongs in a transition as a clip (see setlistFoldRenders). */
+  rendered: boolean;
+  /** The song's own tempo, and the tempo its body plays at. */
+  bpm: number | null;
+  body_bpm: number | null;
+  /** A tempo the setlist sets for this song. */
+  bpm_override: number | null;
+  deck: string;
+  start_beat: number;
+  start_sec: number;
+  duration_beats: number;
+  duration_sec: number;
+}
+
+export interface TransitionSummary {
+  id: string;
+  name: string;
+  length: number;
+  exit: number;
+  entry: number;
+  is_default: boolean;
+  revision: number;
+  effects: number;
+  /** Extra audio clips (on decks C and D in the editor). */
+  clips: number;
+}
+
+export type JointKind = 'saved' | 'auto' | 'fallback';
+
+export interface SetlistJoint {
+  from_uid: number;
+  to_uid: number;
+  kind: JointKind;
+  /** What the setlist asks for: the pair's default, auto, or a picked variant. */
+  choice: 'resolve' | 'auto' | 'pinned';
+  pinned_id: string | null;
+  transition: TransitionSummary;
+  at_beat: number;
+  at_sec: number;
+  variants: TransitionSummary[];
+}
+
+export interface EditingTransition {
+  setlist: string;
+  from_uid: number;
+  to_uid: number;
+  kind: JointKind;
+  name: string;
+  id: string;
+  workspace: string;
+}
+
+export interface SetlistView {
+  path: string;
+  name: string;
+  master_bpm: number | null;
+  total_beats: number;
+  total_sec: number;
+  songs: SetlistSong[];
+  joints: SetlistJoint[];
+  warnings: string[];
+  error: string | null;
+  can_undo: boolean;
+  can_redo: boolean;
+  editing: EditingTransition | null;
+}
+
+export type SetlistEdit =
+  | { kind: 'insert'; index: number; flac_paths: string[] }
+  | { kind: 'remove'; uid: number }
+  | { kind: 'replace'; uid: number; flac_path: string }
+  | { kind: 'move_range'; first: number; last: number; before: number | null }
+  | { kind: 'set_joint'; uid: number; choice: string }
+  | { kind: 'set_master_bpm'; bpm: number | null }
+  | { kind: 'set_song_bpm'; uid: number; bpm: number | null }
+  | { kind: 'rename'; name: string };
+
+export interface TransitionSaved {
+  view: SetlistView;
+  notes: string[];
+}
+
+export interface SetlistExported {
+  /** The folder the files were written to. */
+  dir: string;
+  files: string[];
+  warnings: string[];
+}
+
+export interface RendersFolded {
+  view: SetlistView;
+  notes: string[];
+}
+
+export interface SetlistImported {
+  view: SetlistView;
+  saved: number;
+  reused: number;
+  grids_set: number;
+  notes: string[];
+}

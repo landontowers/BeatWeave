@@ -874,3 +874,136 @@ test('riser settings show the style picker and only the settings each style uses
   assert.deepEqual(shown(2), ['riser_style', 'riser_pitch', 'riser_range', 'riser_res']);
   assert.deepEqual(shown(4), ['riser_style', 'riser_pitch']);
 });
+
+import { liveZones, lockBeats, moveTarget, runAround } from '../src/lib/setlistMoves.ts';
+
+test('a run follows saved transitions on both sides of a joint', () => {
+  const joints = ['saved', 'auto', 'saved', 'saved', 'fallback'].map((kind) => ({ kind }));
+  // songs 0..5; joint 2 (songs 2→3) is chained to 3 (3→4) but not to 1 (auto)
+  assert.deepEqual(runAround(joints, 2), [2, 4]);
+  assert.deepEqual(runAround(joints, 0), [0, 1]);
+  assert.deepEqual(runAround(joints, 4), [2, 5], 'the songs around a joint bring their saved neighbours');
+});
+
+test('moving songs into a gap names the song they go before', () => {
+  const uids = [10, 11, 12, 13, 14];
+  assert.equal(moveTarget(uids, 1, 2, 5), null, 'to the end');
+  assert.equal(moveTarget(uids, 1, 2, 0), 10, 'to the start');
+  assert.equal(moveTarget(uids, 3, 4, 1), 11);
+  assert.equal(moveTarget(uids, 1, 2, 1), undefined, 'onto itself: no move');
+  assert.equal(moveTarget(uids, 1, 2, 3), undefined, 'just after itself: no move');
+});
+
+test('a playing set is split into played, playing, armed and future', () => {
+  // a 0–208, b 192–400, c 384–600; transitions at 192 and 384, 16 beats each.
+  const songs = [
+    { start_beat: 0, duration_beats: 208 },
+    { start_beat: 192, duration_beats: 208 },
+    { start_beat: 384, duration_beats: 216 },
+  ];
+  const joints = [
+    { at_beat: 192, transition: { length: 16 } },
+    { at_beat: 384, transition: { length: 16 } },
+  ];
+  assert.equal(lockBeats(120), 16);
+  assert.equal(lockBeats(150), 20);
+  let z = liveZones(songs, joints, 100, 120);
+  assert.deepEqual(z.songs, ['playing', 'future', 'future']);
+  assert.deepEqual(z.joints, ['future', 'future']);
+  assert.equal(z.current, 0);
+  z = liveZones(songs, joints, 180, 120);
+  assert.deepEqual(z.songs, ['playing', 'armed', 'future'], 'the next song is armed inside the lock margin');
+  assert.deepEqual(z.joints, ['armed', 'future']);
+  z = liveZones(songs, joints, 200, 120);
+  assert.deepEqual(z.songs, ['playing', 'playing', 'future']);
+  assert.deepEqual(z.joints, ['playing', 'future']);
+  assert.equal(z.current, 1, 'during a transition the incoming song is current');
+  z = liveZones(songs, joints, 300, 120);
+  assert.deepEqual(z.songs, ['played', 'playing', 'future']);
+  assert.deepEqual(z.joints, ['played', 'future']);
+});
+
+import { autoMutedStems, stemIsolationSteps } from '../src/lib/stemIsolation.ts';
+
+/** A one-song mix (placement 7 on deck A, beats 0–256) with stem keyframes. */
+function stemMix(keys: Record<string, [beat: number, value: number, stmt: number][]>) {
+  let node = 0;
+  return {
+    placements: [{ id: 7, deck: 'A', set_start_beat: 0, duration_beats: 256 }],
+    automations: Object.entries(keys).map(([stem, kfs]) => ({
+      target: { DeckStem: { deck: 'A', stem } },
+      default_value: 1,
+      keyframes: kfs.map(([beat, value, stmt]) => ({
+        time: { beat, sample: 0 },
+        value,
+        curve: 'Linear',
+        origin: { node_id: node++, byte_start: 0, byte_end: 0, template_call_id: null, stmt_id: stmt, song: 7 },
+      })),
+    })),
+  } as never;
+}
+
+test('one stem with an effect mutes the others over its span', () => {
+  const none = stemMix({});
+  const point = stemMix({ vocals: [[32, 0.5, 1]] });
+  const vocals = stemMix({ vocals: [[32, 0, 1], [64, 1, 1]] });
+  assert.deepEqual(stemIsolationSteps(none, point), [], 'a single point has no span yet');
+  assert.deepEqual(stemIsolationSteps(point, vocals), [
+    { placementId: 7, deck: 'A', deleteIds: [], mute: { stems: ['drums', 'bass', 'other'], from: 32, to: 64 } },
+  ]);
+  // Done again with nothing changed: nothing to do.
+  const isolated = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1]],
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(autoMutedStems(isolated, 7), ['drums', 'bass', 'other']);
+  assert.deepEqual(stemIsolationSteps(vocals, isolated), []);
+  // A stem the user already set is left alone.
+  const drumsSet = stemMix({ drums: [[0, 0.3, 9], [256, 0.3, 9]] });
+  const withVocals = stemMix({ drums: [[0, 0.3, 9], [256, 0.3, 9]], vocals: [[32, 0, 1], [64, 1, 1]] });
+  assert.deepEqual(stemIsolationSteps(drumsSet, withVocals), [], 'two stems shaped: no mutes');
+  const drumsMuted = stemMix({ drums: [[0, 0, 9], [256, 0, 9]] });
+  const muteAndVocals = stemMix({ drums: [[0, 0, 9], [256, 0, 9]], vocals: [[32, 0, 1], [64, 1, 1]] });
+  assert.deepEqual(stemIsolationSteps(drumsMuted, muteAndVocals)[0].mute?.stems, ['bass', 'other']);
+});
+
+test('the automatic mutes follow the effect and go when a second stem gets one', () => {
+  const isolated = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1]],
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  // The vocals effect grows to beat 96: the mutes are rewritten over the new span.
+  const longer = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1], [96, 1, 1]],
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(stemIsolationSteps(isolated, longer), [
+    { placementId: 7, deck: 'A', deleteIds: [2, 3, 4, 5, 6, 7], mute: { stems: ['drums', 'bass', 'other'], from: 32, to: 96 } },
+  ]);
+  // Drums get an effect of their own: the remaining automatic mutes are lifted.
+  const twoStems = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1]],
+    drums: [[32, 0, 2], [48, 1, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(stemIsolationSteps(isolated, twoStems), [
+    { placementId: 7, deck: 'A', deleteIds: [4, 5, 6, 7], mute: null },
+  ]);
+  // The vocals effect is deleted: its mutes go with it.
+  const gone = stemMix({
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(stemIsolationSteps(isolated, gone)[0].deleteIds, [2, 3, 4, 5, 6, 7]);
+  // A mute the user made by hand over the whole song is not automatic and stays.
+  const handMuted = stemMix({ vocals: [[32, 0, 1], [64, 1, 1]], drums: [[0, 0, 2], [256, 0, 3]] });
+  assert.deepEqual(autoMutedStems(handMuted, 7), []);
+});

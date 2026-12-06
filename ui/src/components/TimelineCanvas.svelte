@@ -84,9 +84,18 @@
     wasCustom: boolean;
   } | null>(null);
 
+  /** The top of the ruler where the loop (cycle) range sits: drag it to move the range. */
+  const CYCLE_BAND_H = 10;
+  /** How near an edge of the loop range counts as grabbing it, in pixels. */
+  const CYCLE_EDGE_PX = 5;
+
   let draggingRuler = $state<
     | { mode: 'scrub' }
+    // Pressed on the ruler: a click moves the playhead, a drag makes a loop range.
+    | { mode: 'press'; anchorBeat: number; x0: number }
     | { mode: 'inout'; anchorBeat: number }
+    | { mode: 'cycle-edge'; edge: 'in' | 'out' }
+    | { mode: 'cycle-move'; grabBeat: number; in0: number; out0: number; x0: number; moved: boolean }
     | null
   >(null);
 
@@ -415,15 +424,17 @@
     const viewEnd = viewStart + visBeats;
     const maxBeats = uiStore.totalBeats();
 
-    // [In .. Out] range bracket on Ruler
+    // [In .. Out] loop range on the ruler: amber while looping, grey when not.
     if (projectStore.hasValidInOut) {
       const ix0 = Math.max(0, beatToX(projectStore.inBeat!, pxPerBeat));
       const ix1 = Math.min(width, beatToX(projectStore.outBeat!, pxPerBeat));
       if (ix1 > ix0) {
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+        const on = projectStore.loopRange;
+        ctx.fillStyle = on ? 'rgba(245, 158, 11, 0.18)' : 'rgba(161, 161, 170, 0.12)';
         ctx.fillRect(ix0, 0, ix1 - ix0, RULER_H);
-        ctx.fillStyle = '#f59e0b';
-        ctx.fillRect(ix0, 0, ix1 - ix0, 3);
+        ctx.fillStyle = on ? 'rgba(245, 158, 11, 0.85)' : 'rgba(161, 161, 170, 0.45)';
+        ctx.fillRect(ix0, 0, ix1 - ix0, CYCLE_BAND_H);
+        ctx.fillStyle = on ? '#f59e0b' : '#71717a';
         ctx.fillRect(ix0, 0, 2, RULER_H);
         ctx.fillRect(ix1 - 2, 0, 2, RULER_H);
       }
@@ -1259,6 +1270,16 @@
     ctx.clearRect(0, 0, pxW, pxH);
     ctx.scale(dpr, dpr);
 
+    // Loop range boundaries down the lanes while looping.
+    if (projectStore.loopRange && projectStore.hasValidInOut) {
+      const ppb = width / uiStore.visibleBeats;
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.55)';
+      for (const b of [projectStore.inBeat!, projectStore.outBeat!]) {
+        const x = beatToX(b, ppb);
+        if (x >= -1 && x <= width + 1) ctx.fillRect(Math.round(x) - 0.5, 0, 1, height);
+      }
+    }
+
     const pxPerBeat = width / uiStore.visibleBeats;
     const clearSel = clearSelection();
 
@@ -1557,6 +1578,7 @@
     void projectStore.loopCount;
     void projectStore.inBeat;
     void projectStore.outBeat;
+    void projectStore.loopRange;
     void uiStore.viewStartBeat;
     void uiStore.visibleBeats;
     void uiStore.laneHeight;
@@ -1653,34 +1675,63 @@
   }
 
   // Ruler & Master Tempo Strip Pointer Handlers
+  //
+  // Ruler: click moves the playhead; drag makes a loop range and turns looping on (like a
+  // cycle range in a DAW). On an existing range, drag an edge to resize it or its top band to
+  // move it; click the band to turn looping on or off. Double-click clears the range.
+  // Tempo strip: click or drag scrubs.
+
+  function rulerBeat(x: number, pxPerBeat: number, altKey: boolean): number {
+    return Math.max(0, Math.min(uiStore.totalBeats(), uiStore.snapBeat(xToBeat(x, pxPerBeat), altKey)));
+  }
+
+  /** What pressing the ruler at (x, y) would grab of the loop range, if anything. */
+  function cycleHit(x: number, y: number, pxPerBeat: number): 'in' | 'out' | 'body' | null {
+    if (!projectStore.hasValidInOut) return null;
+    const ix0 = beatToX(projectStore.inBeat!, pxPerBeat);
+    const ix1 = beatToX(projectStore.outBeat!, pxPerBeat);
+    if (Math.abs(x - ix0) <= CYCLE_EDGE_PX) return 'in';
+    if (Math.abs(x - ix1) <= CYCLE_EDGE_PX) return 'out';
+    if (x > ix0 && x < ix1 && y <= CYCLE_BAND_H) return 'body';
+    return null;
+  }
+
+  let rulerCursor = $state('pointer');
+
   async function handleHeaderPointerDown(e: PointerEvent) {
     if (!headerCanvasEl || !projectStore.snapshot || e.button !== 0) return;
     const rect = headerCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const pxPerBeat = rect.width / uiStore.visibleBeats;
+    const beat = rulerBeat(x, pxPerBeat, e.altKey);
+    headerCanvasEl.setPointerCapture(e.pointerId);
 
     if (y > RULER_H) {
       // Master Tempo Strip visualizes auto/song BPM transitions; allow seeking along the beat.
-      const beat = Math.max(
-        0,
-        Math.min(uiStore.totalBeats(), uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
-      );
       draggingRuler = { mode: 'scrub' };
-      headerCanvasEl.setPointerCapture(e.pointerId);
       await projectStore.seekToBeat(beat);
       return;
     }
 
-    headerCanvasEl.setPointerCapture(e.pointerId);
-    const beat = Math.max(0, Math.min(uiStore.totalBeats(), uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
-    if (e.shiftKey) {
+    const hit = cycleHit(x, y, pxPerBeat);
+    if (hit === 'in' || hit === 'out') {
+      draggingRuler = { mode: 'cycle-edge', edge: hit };
+    } else if (hit === 'body') {
+      draggingRuler = {
+        mode: 'cycle-move',
+        grabBeat: xToBeat(x, pxPerBeat),
+        in0: projectStore.inBeat!,
+        out0: projectStore.outBeat!,
+        x0: x,
+        moved: false,
+      };
+    } else if (e.shiftKey) {
       draggingRuler = { mode: 'inout', anchorBeat: beat };
       projectStore.inBeat = beat;
       projectStore.outBeat = beat + uiStore.currentSnapStep();
     } else {
-      draggingRuler = { mode: 'scrub' };
-      await projectStore.seekToBeat(beat);
+      draggingRuler = { mode: 'press', anchorBeat: beat, x0: x };
     }
   }
 
@@ -1688,18 +1739,43 @@
     if (!headerCanvasEl) return;
     const rect = headerCanvasEl.getBoundingClientRect();
     const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
     const pxPerBeat = rect.width / uiStore.visibleBeats;
     const raw = Math.max(0, Math.min(uiStore.totalBeats(), xToBeat(x, pxPerBeat)));
     uiStore.hoverBeat = raw;
 
-    if (!draggingRuler) return;
+    if (!draggingRuler) {
+      const hit = y <= RULER_H ? cycleHit(x, y, pxPerBeat) : null;
+      rulerCursor = hit === 'in' || hit === 'out' ? 'ew-resize' : hit === 'body' ? 'grab' : 'pointer';
+      return;
+    }
     const snapped = uiStore.snapBeat(raw, e.altKey);
-    if (draggingRuler.mode === 'scrub') {
+    const step = uiStore.currentSnapStep() || 0.25;
+    const drag = draggingRuler;
+    if (drag.mode === 'scrub') {
       projectStore.cursorBeat = snapped;
       projectStore.cursorSec = (snapped * 60) / (projectStore.currentBpm || 128);
+    } else if (drag.mode === 'press') {
+      if (Math.abs(x - drag.x0) > 4) {
+        draggingRuler = { mode: 'inout', anchorBeat: drag.anchorBeat };
+        projectStore.inBeat = Math.min(drag.anchorBeat, snapped);
+        projectStore.outBeat = Math.max(drag.anchorBeat, snapped);
+      }
+    } else if (drag.mode === 'inout') {
+      projectStore.inBeat = Math.min(drag.anchorBeat, snapped);
+      projectStore.outBeat = Math.max(drag.anchorBeat, snapped);
+    } else if (drag.mode === 'cycle-edge') {
+      const other = drag.edge === 'in' ? projectStore.outBeat! : projectStore.inBeat!;
+      if (drag.edge === 'in') projectStore.inBeat = Math.min(snapped, other - step);
+      else projectStore.outBeat = Math.max(snapped, other + step);
     } else {
-      projectStore.inBeat = Math.min(draggingRuler.anchorBeat, snapped);
-      projectStore.outBeat = Math.max(draggingRuler.anchorBeat, snapped);
+      if (Math.abs(x - drag.x0) > 3) drag.moved = true;
+      if (!drag.moved) return;
+      const len = drag.out0 - drag.in0;
+      const shift = uiStore.snapBeat(drag.in0 + (raw - drag.grabBeat), e.altKey);
+      const start = Math.max(0, Math.min(uiStore.totalBeats() - len, shift));
+      projectStore.inBeat = start;
+      projectStore.outBeat = start + len;
     }
   }
 
@@ -1708,10 +1784,21 @@
     if (headerCanvasEl.hasPointerCapture(e.pointerId)) {
       headerCanvasEl.releasePointerCapture(e.pointerId);
     }
-    const mode = draggingRuler.mode;
+    const drag = draggingRuler;
     draggingRuler = null;
-    if (mode === 'scrub') {
+    if (drag.mode === 'scrub') {
       await projectStore.seekToBeat(projectStore.cursorBeat);
+    } else if (drag.mode === 'press') {
+      await projectStore.seekToBeat(drag.anchorBeat);
+    } else if (drag.mode === 'cycle-move' && !drag.moved) {
+      projectStore.toggleLoop();
+    } else if (drag.mode === 'inout') {
+      if (!projectStore.hasValidInOut) return;
+      // A new range is made to be looped.
+      if (!projectStore.loopRange) await projectStore.setLoop(true);
+      else await projectStore.refreshLoop();
+    } else {
+      await projectStore.refreshLoop();
     }
   }
 
@@ -3061,7 +3148,8 @@
       bind:this={headerCanvasEl}
       class="header-canvas"
       height={HEADER_H}
-      title="Drag ruler to scrub playhead; Shift+Drag to set In–Out range; Double-click to clear"
+      style:cursor={rulerCursor}
+      title="Click to move the playhead. Drag to set a loop range. Drag its edges to resize it, its top band to move it; click the band to turn looping on or off. Double-click to clear."
       onpointerdown={handleHeaderPointerDown}
       onpointermove={handleHeaderPointerMove}
       onpointerup={handleHeaderPointerUp}

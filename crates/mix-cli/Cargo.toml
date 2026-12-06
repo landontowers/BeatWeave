@@ -12,6 +12,7 @@ path = "src/main.rs"
 mix-types = { path = "../mix-types" }
 mix-analysis = { path = "../mix-analysis" }
 mix-dsl = { path = "../mix-dsl" }
+mix-set = { path = "../mix-set" }
 mix-engine = { path = "../mix-engine" }
 clap.workspace = true
 serde_json.workspace = true

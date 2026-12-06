@@ -9,13 +9,16 @@ Developed on both **macOS** and **Linux**; keep both working.
 
 Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.md),
 [GUI](docs/GUI_DESIGN.md), [design language](docs/DESIGN_LANGUAGE.md),
-[v2: transitions, setlists & live playback](docs/V2_DESIGN.md) (proposed).
+[v2: transitions, setlists & live playback](docs/V2_DESIGN.md) (in progress on the `v2` branch).
 
 ## Prerequisites
 
 Both platforms need **Rust 1.85+** (via [rustup](https://rustup.rs)) and **Node.js 20+**.
 Rubber Band (v4.0.0) is compiled statically from `crates/mix-dsp/vendor/rubberband` by default
 (set `DJMIX_SYSTEM_RUBBERBAND=1` to link system `librubberband >= 3.0.0` via `pkg-config` instead).
+FLAC files are written with libFLAC, the reference encoder, compiled from source by the
+`libflac-sys` crate: building needs **CMake** (`brew install cmake`, `apt install cmake`,
+`dnf install cmake`, or without root `pip install --user cmake`).
 
 rustup installs `cargo` into `~/.cargo/bin`. If a new shell can't find it, run
 `source "$HOME/.cargo/env"` (or add that line to your shell profile).
@@ -24,7 +27,7 @@ rustup installs `cargo` into `~/.cargo/bin`. If a new shell can't find it, run
 
 ```sh
 xcode-select --install          # C toolchain, if not already installed
-brew install node
+brew install node cmake
 ```
 
 ### Linux
@@ -37,14 +40,14 @@ distributions.
 Debian / Ubuntu (22.04+):
 
 ```sh
-sudo apt install build-essential pkg-config libasound2-dev \
+sudo apt install build-essential cmake pkg-config libasound2-dev \
   libwebkit2gtk-4.1-dev libxdo-dev libappindicator3-dev librsvg2-dev patchelf
 ```
 
 Fedora:
 
 ```sh
-sudo dnf install alsa-lib-devel pkgconf-pkg-config \
+sudo dnf install alsa-lib-devel cmake pkgconf-pkg-config \
   webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel libxdo-dev patchelf
 sudo dnf group install c-development
 ```
@@ -52,7 +55,7 @@ sudo dnf group install c-development
 Arch:
 
 ```sh
-sudo pacman -S --needed base-devel pkgconf alsa-lib \
+sudo pacman -S --needed base-devel cmake pkgconf alsa-lib \
   webkit2gtk-4.1 appmenu-gtk-module libappindicator-gtk3 librsvg xdotool patchelf
 ```
 
@@ -77,6 +80,75 @@ they need nothing in `examples/` or `songs/`.
 ---
 
 ## User Guide
+
+### 0. Setlists and saved transitions (v2, in progress)
+
+The **Setlist | Timeline** switch at the left of the top bar picks the screen. The setlist
+screen is where a set is put together: the songs in order, and between each pair, a
+transition.
+
+- **Start:** **New setlist**, **Open setlist**, or **Import a v1 mix…**. Importing saves each
+  overlap between two songs in the mix as a transition, and keeps a gap (the first song
+  stopping before the next comes in) as a transition with a gap. Files made with **Combine into
+  file** (`combined/combined_….flac`) become clips of the transition they play in, not songs.
+  It lists anything it could not carry over (effects in a song's body, loops).
+- **Rendered files listed as songs:** a setlist imported before rendered files became clips
+  lists them as songs, which splits one transition into several. The setlist marks them
+  *Rendered file* and offers **Move into transitions**: the songs either side get one saved
+  transition that plays the renders as clips, and the set sounds as it did. One step to undo.
+- Each song shows its album art (embedded in the FLAC, else a `cover.jpg` or `folder.jpg`
+  beside it), with the title and artist beside the art. A small letter on the art is its deck.
+  The transition into the next song sits between the two, with its picker, **Edit** and **⋯**.
+- **Add songs:** drag them from the library panel on the right, or double-click them.
+  **⇄** beside a song's art, then a click on a library song, swaps it. **×** removes it. Its
+  transitions stay in the library.
+- **Reorder:** drag a song. Drag a **transition** to move it together with its two songs; hold
+  **Alt** while dragging to move its whole run of saved transitions.
+- **Transitions:** each one is marked *Saved*, *Auto* (generated: a 16-bar blend with a bass
+  swap), or *Does not fit*. That last one is a saved transition that clashes with its
+  neighbours, so the auto transition plays instead. The menu on each transition picks the pair's
+  default, another saved variant, or auto. **⋯** makes a variant the default, renames it, or
+  deletes it.
+- **Edit a transition:** **Edit** opens the two songs in the timeline, with a few bars of each
+  around the overlap. Move the incoming song to change where the transition starts and how long
+  it lasts, and draw effects inside the overlap as usual. **Save** updates the transition in
+  every setlist that uses it. **Save as variant…** keeps the original and adds a new version.
+  **Discard** leaves it unchanged. **Save & next →** saves and opens the next transition in the
+  setlist. The editor opens with the overlap set as the loop range and Loop on, so **Space**
+  repeats the transition while you work. Drag on the ruler to loop just part of it.
+- **Add extra audio to a transition:** in the editor, use **+ Add Deck** and put audio on deck
+  C or D. It can be another song from the library, or one of its stems: solo it with **S**, or
+  an effect on just one stem mutes the others. It can also be an acapella or sample, or a file
+  you made with **Combine into file**. It's saved as one of the transition's **clips** and
+  plays wherever the transition is used. The setlist shows **+N clips** on that transition.
+  Clips can start before the overlap or run past it. Files that aren't library songs are copied
+  into the app's data folder (`transitions/media`) when you save. Decks A and B always hold the
+  transition's two songs.
+- **Change a transition's length:** in the editor's bar, **Length** shows the overlap in bars
+  (negative for a gap, shown as *N bars gap* in the setlist).
+  Use **−**/**+** (4 bars at a time) or type a number and press Enter. The effects and tempo
+  change inside stretch or shrink to fit. **end moves** lets the first song play on longer, and
+  the rest of the setlist keeps its timing. **start moves** brings the next song in sooner, and
+  the songs after it move earlier with it. The next song always comes in at the same beat of its
+  own. A length a song has no audio for, or that would run into the transition before or after,
+  is refused, and the message gives the longest that fits. A gap can be made shorter, longer,
+  or into an overlap; an overlap stays at least a beat. It's one undo step, and nothing is kept
+  until you **Save**. The loop covers the whole transition: its overlap or gap, and its clips.
+- **Play set** (or **Space**) plays the set right on the setlist screen. Click a song's album
+  art to start from that song. Keep editing while it plays. Changes after the
+  next song are heard when the set gets there. The song playing and the next one are locked
+  (marked *Playing now* and *Up next*), but the transition into the next song can still be
+  switched until it starts. **Edit** on a transition needs the set stopped.
+- **Timeline** opens the whole set in the timeline, to look at it.
+- **Export…** renders the set as it plays now to a 24-bit FLAC in `exports/<name>/` beside the
+  setlist file. With **CUE sheet and tracklist** on (the default), it also writes a `.cue` and a
+  `tracklist.txt`, timing each song from where its transition starts. Rendering uses its own
+  engine, so you can keep listening and editing while it runs. A long set takes a few minutes,
+  with progress shown, and **Show in Finder** opens the folder when it's done.
+- Transitions and song grid fixes are saved in the library data folder
+  (macOS `~/Library/Application Support/DjMixScripter`, Linux `~/.local/share/djmixscripter`;
+  `DJMIX_DATA_DIR` overrides it), so every setlist can use them. Setlists are `.set` files kept
+  wherever you like. See [the v2 design](docs/V2_DESIGN.md).
 
 ### 1. Projects & Track Library
 
@@ -162,12 +234,19 @@ DjMixScripter integrates local 4-stem separation (**Vocals**, **Drums**, **Bass*
 - **Ways to split & mix stems:**
   - Click the **Stems** split button on any track in the **Library**, or click **Split Stems** inside the **Clip Inspector**.
   - Once split, toggle per-clip stem **S** (Solo) / **M** (Mute) buttons or draw per-stem automation curves (`stem.vocals`, `stem.drums`, `stem.bass`, `stem.other`).
+  - **One stem, others out:** when a song's only stem effect is on one stem (say a vocals curve), the other three are muted automatically over that effect's span. Their **M** buttons show dashed. Give a second stem an effect and those mutes are lifted, so you set each stem yourself. Deleting the lone effect lifts them too. The mutes are ordinary `0%` stem keyframes in the script, part of the same undo step, and **M** still unmutes any stem by hand.
   - Click **Extract → A–D** in the Clip Inspector to replace a clip with 4 aligned stem clips across Decks A–D, or expand a track's **Stems** drawer in the Library to drag individual stem files onto decks.
 
 ### 7. Playback, In–Out Markers & Exporting
 
 - **Live preview playback:** Uses `cpal` (CoreAudio on macOS, ALSA/PipeWire on Linux) and hot-reloads timeline/FX edits seamlessly while playing. Enable **Click** in the top bar for a beat/bar metronome, or **Loop** (`L`) to loop playback across the full mix or active In–Out range.
-- **In–Out markers:** Press **`I`** and **`O`** at the playhead (or `Shift+Drag` on the top beat ruler) to mark a transition or export slice; clear it in the **Settings** popover (`⚙`).
+- **Loop range (cycle):** drag across the top beat ruler to mark a range. Looping turns on, and
+  playback repeats that range while you keep editing. Edits are heard on the next pass, and if an
+  edit moves the range's timing (a tempo change), the loop follows. Drag the range's edges to
+  resize it, or its top band to move it. Click the band to turn looping on or off (amber = on,
+  grey = off), and double-click the ruler to clear it. A plain click on the ruler moves the
+  playhead; dragging along the tempo strip below it scrubs. **`I`** and **`O`** set the range's
+  ends at the playhead. The same range is the **In–Out Range** for exports.
 - **Exporting (`Ctrl/Cmd+E`):** Opens the **Render & Export** popover:
   - Choose **Full Mix** or **In–Out Range**, and toggle `.cue` sheet + `.json`/`.txt` tracklist generation.
   - Renders a 24-bit FLAC mix to `<script_folder>/exports/<bundle_name>/` (or `~/Music/DjMixScripter/exports/<bundle_name>/` if the project folder isn't writable).
@@ -202,6 +281,7 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 - `render <script.mix> [--from SEC] [--to SEC] [-o OUT.flac] [--name NAME] [--cue OUT.cue] [--solo DECK] [--click-track]` — render offline 24-bit FLAC.
 - `preview <script.mix> [--from SEC] [--to SEC] [--solo DECK] [--click-track]` — render and play a slice through the system audio output.
 - `export-meta <script.mix> --audio-name <FILE.flac> [--cue ...] [--json ...] [--txt ...]` — generate `.cue`, JSON, or TXT tracklists.
+- `set new | import | check | script | render | grid` — v2 setlists: start one from FLAC files, import a v1 mix (`set import old.mix new.set`), list its songs and transitions, print the `.mix` it plays as, render it (`--joint N` renders one transition), or fix a song's BPM and downbeat for every setlist (`set grid song.flac --bpm 125`). `--data <dir>` uses another library data folder.
 
 ### 9. Keyboard & Mouse Shortcuts
 
@@ -211,7 +291,7 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 | Stop Playback | `Shift+Space` |
 | Skip to Start / End of Mix | `Home` / `End` |
 | Previous / Next Song Boundary | `[` or `PageUp` / `]` or `PageDown` |
-| Set In / Out Point at Playhead | `I` / `O` (or `Shift+Drag` on ruler) |
+| Set In / Out Point at Playhead | `I` / `O` (or drag on the ruler) |
 | Toggle Loop Playback | `L` |
 | Toggle Playhead Follow | `F` |
 | Zoom to Fit Mix | `Z` |

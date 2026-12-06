@@ -3,6 +3,7 @@
   import { formatBarBeat, formatTimecode } from '../lib/manipSpecs';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
+  import { setlistStore } from '../stores/setlist.svelte';
 
   let exportName = $state('mix_export');
   let exportScope = $state<'full' | 'range'>('full');
@@ -119,6 +120,24 @@
 <header class="topbar" role="toolbar" aria-label="Mix transport and project actions">
   <!-- Left Cluster: Project & Undo/Redo -->
   <div class="cluster" role="group" aria-label="Project and history">
+    <div class="seg-group view-switch" role="group" aria-label="View">
+      <button
+        type="button"
+        class="seg-btn"
+        aria-pressed={setlistStore.view === 'setlist'}
+        title="Setlist: songs in order and the transitions between them"
+        onclick={() => setlistStore.setView('setlist')}>Setlist</button
+      >
+      <button
+        type="button"
+        class="seg-btn"
+        aria-pressed={setlistStore.view === 'timeline'}
+        title="Timeline: play the set, edit a transition, or work on a .mix"
+        onclick={() => setlistStore.setView('timeline')}>Timeline</button
+      >
+    </div>
+    {#if setlistStore.view === 'timeline'}
+    <span class="sep" role="separator" aria-orientation="vertical"></span>
     <button type="button" class="ui-btn" title="New .mix project (Ctrl+N)" onclick={handleNew}>
       New
     </button>
@@ -162,8 +181,10 @@
         <path d="M9.5 3.5L12 6 9.5 8.5" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </button>
+    {/if}
   </div>
 
+  {#if setlistStore.view === 'timeline'}
   <!-- Center Cluster: 6-Button SVG Transport + Master LCD -->
   <div class="cluster" role="group" aria-label="Playback transport">
     <button
@@ -361,7 +382,7 @@
       class="ui-btn"
       aria-pressed={projectStore.loopRange}
       title="Loop playback across In–Out range or full mix (L)"
-      onclick={() => (projectStore.loopRange = !projectStore.loopRange)}
+      onclick={() => projectStore.toggleLoop()}
     >
       Loop
     </button>
@@ -411,6 +432,7 @@
       {projectStore.isExporting ? 'Exporting…' : 'Export…'}
     </button>
   </div>
+  {/if}
 </header>
 
 <!-- Anchored Settings & Cache Popover -->
@@ -773,6 +795,14 @@
     border: 1px solid var(--border-subtle);
     border-radius: 3px;
     color: var(--text-primary);
+  }
+
+  .view-switch {
+    flex: 0 0 auto;
+  }
+
+  .view-switch .seg-btn {
+    padding: 0 10px;
   }
 
   .seg-group {

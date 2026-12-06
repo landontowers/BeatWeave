@@ -37,6 +37,9 @@ pub struct MissingTrack {
     pub path: String,
 }
 
+/// How far ahead of the playhead live playback decodes songs in the background.
+pub const PREFETCH_LOOKAHEAD_SEC: f64 = 90.0;
+
 /// Transport-agnostic backend service API used by `mix-cli` and the future Tauri GUI.
 pub struct EngineService {
     cache: AnalysisCache,
@@ -120,6 +123,11 @@ impl EngineService {
         Ok(snap)
     }
 
+    /// The script file loaded, if any.
+    pub fn script_path(&self) -> Option<&Path> {
+        self.script_path.as_deref()
+    }
+
     pub fn compiled(&self) -> Result<&CompiledMix, MixError> {
         self.compiled
             .as_ref()
@@ -143,10 +151,9 @@ impl EngineService {
         opts: &RenderOptions,
         on_progress: Option<&mut dyn FnMut(f64)>,
     ) -> Result<(), MixError> {
+        // Straight into the file, block by block: a long set is never held whole in memory.
         let mix = self.compiled()?;
-        let audio =
-            render_mix_range_with_stems(mix, 0.0, None, opts, Some(&self.stem_cache), on_progress)?;
-        encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
+        crate::renderer::render_mix_to_flac(mix, 0.0, None, opts, Some(&self.stem_cache), output_flac, on_progress)
     }
 
     pub fn render_range(
@@ -195,13 +202,14 @@ impl EngineService {
         &mut self,
         start_sec: f64,
         end_sec: Option<f64>,
+        loop_start_sec: Option<f64>,
         opts: RenderOptions,
     ) -> Result<MixPlaybackEngine, MixError> {
         let mix = self.compiled()?.clone();
         let lookahead_end = end_sec.unwrap_or(start_sec + 30.0).min(start_sec + 30.0);
         ensure_window_tracks_decoded(
             &mix,
-            (start_sec - 2.0).max(0.0),
+            (loop_start_sec.unwrap_or(start_sec).min(start_sec) - 2.0).max(0.0),
             lookahead_end,
             DEFAULT_MAX_CACHED_TRACKS,
             &mut self.decoded_tracks,
@@ -212,12 +220,16 @@ impl EngineService {
         if let Ok(mut sg) = self.live_stems.write() {
             sg.1 = self.stems_decoded.clone();
         }
-        let engine =
+        let mut engine =
             MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)?
                 .with_live_mix(rev, Arc::clone(&self.live_mix))
                 .with_stems(self.stems_decoded.clone())
                 .with_stem_cache(self.stem_cache.clone())
+                .with_prefetch(PREFETCH_LOOKAHEAD_SEC)
                 .with_live_stems(stems_rev, Arc::clone(&self.live_stems));
+        if let Some(sec) = loop_start_sec {
+            engine = engine.with_loop_start(sec);
+        }
         Ok(engine)
     }
 

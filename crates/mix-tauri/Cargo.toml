@@ -13,6 +13,7 @@ mix-analysis = { path = "../mix-analysis" }
 mix-stems = { path = "../mix-stems" }
 mix-dsl = { path = "../mix-dsl" }
 mix-engine = { path = "../mix-engine" }
+mix-set = { path = "../mix-set" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }

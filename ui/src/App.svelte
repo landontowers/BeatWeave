@@ -13,6 +13,9 @@
   import ConsoleDock from './components/ConsoleDock.svelte';
   import TimelineCanvas from './components/TimelineCanvas.svelte';
   import StatusFooter from './components/StatusFooter.svelte';
+  import SetlistView from './components/SetlistView.svelte';
+  import SetlistBar from './components/SetlistBar.svelte';
+  import { setlistStore } from './stores/setlist.svelte';
 
   let topBarRef = $state<ReturnType<typeof TopTransportBar> | null>(null);
 
@@ -71,9 +74,34 @@
     }
   }
 
+  /** Keys on the setlist screen: its own undo and redo, and Esc to cancel a replace. */
+  function handleSetlistKeyDown(e: KeyboardEvent) {
+    const t = e.target as HTMLElement | null;
+    const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (e.key === 'Escape' && setlistStore.replacingUid !== null) {
+      setlistStore.replacingUid = null;
+    } else if (!typing && mod && (key === 'y' || (key === 'z' && e.shiftKey))) {
+      e.preventDefault();
+      void setlistStore.redo();
+    } else if (!typing && mod && key === 'z') {
+      e.preventDefault();
+      void setlistStore.undo();
+    } else if (!typing && e.key === ' ' && !mod && setlistStore.setlist && !setlistStore.setlist.error) {
+      if (t?.tagName === 'BUTTON') return;
+      e.preventDefault();
+      void (setlistStore.live && projectStore.isPlaying ? setlistStore.pause() : setlistStore.playOrResume());
+    }
+  }
+
   function handleKeyDown(e: KeyboardEvent) {
     uiStore.altHeld = e.altKey;
     uiStore.ctrlHeld = e.ctrlKey || e.metaKey;
+    if (setlistStore.view === 'setlist') {
+      handleSetlistKeyDown(e);
+      return;
+    }
 
     if (e.key === 'Escape') {
       // Cancels the most specific thing first; with nothing else to cancel, it deselects the
@@ -194,7 +222,7 @@
       void projectStore.skipNextSong();
     } else if (keyLower === 'l') {
       e.preventDefault();
-      projectStore.loopRange = !projectStore.loopRange;
+      projectStore.toggleLoop();
     } else if (keyLower === 'f') {
       e.preventDefault();
       uiStore.followPlayhead = !uiStore.followPlayhead;
@@ -247,11 +275,12 @@
     window.addEventListener('blur', handleWindowBlur);
     void projectStore.openLastProject();
     void projectStore.initLibrary();
+    void setlistStore.init();
 
     let unlisten: (() => void) | undefined;
     backendIpc
       .onProjectUpdated((snap) => {
-        projectStore.snapshot = snap;
+        void projectStore.adoptSnapshot(snap);
       })
       .then((fn) => {
         unlisten = fn;
@@ -272,6 +301,10 @@
 
 <div class="app-shell">
   <TopTransportBar bind:this={topBarRef} />
+  {#if setlistStore.view === 'setlist'}
+    <SetlistView />
+  {:else}
+  <SetlistBar />
   <div class="workspace">
     <ConsoleDock />
     {#if !uiStore.dockCollapsed}
@@ -300,6 +333,7 @@
     {/if}
     <TimelineCanvas />
   </div>
+  {/if}
   <StatusFooter />
 </div>
 

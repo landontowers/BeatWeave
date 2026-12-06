@@ -9,9 +9,107 @@ import type {
   PlaybackCursor,
   ProjectSnapshot,
   RenderOptions,
+  SetlistEdit,
+  SetlistImported,
+  SetlistView,
+  TransitionSaved,
+  RendersFolded,
+  SetlistExported,
 } from './types';
 
 export const backendIpc = {
+  // v2: setlists and saved transitions
+
+  setlistNew(path: string, name: string): Promise<SetlistView> {
+    return invoke('setlist_new', { path, name });
+  },
+
+  setlistOpen(path: string): Promise<SetlistView> {
+    return invoke('setlist_open', { path });
+  },
+
+  /** Imports a v1 mix as a new setlist, saving its transitions to the library. */
+  setlistImport(mixPath: string, setlistPath: string): Promise<SetlistImported> {
+    return invoke('setlist_import', { mixPath, setlistPath });
+  },
+
+  /** The open setlist, else the last one opened. */
+  setlistCurrent(): Promise<SetlistView | null> {
+    return invoke('setlist_current');
+  },
+
+  setlistEdit(edit: SetlistEdit): Promise<SetlistView> {
+    return invoke('setlist_edit', { edit });
+  },
+
+  setlistUndo(): Promise<SetlistView> {
+    return invoke('setlist_undo');
+  },
+
+  setlistRedo(): Promise<SetlistView> {
+    return invoke('setlist_redo');
+  },
+
+  /** Writes the setlist's generated mix; returns its path for `openProject`. */
+  /** A song's album art as a small JPEG data URL, or null when it has none. */
+  songArt(hash: string, path: string): Promise<string | null> {
+    return invoke('song_art', { hash, path });
+  },
+
+  setlistPreview(): Promise<string> {
+    return invoke('setlist_preview');
+  },
+
+  /** Opens transition `joint` (0 = first song into the second) as a working mix; returns its path. */
+  transitionEdit(joint: number): Promise<string> {
+    return invoke('transition_edit', { joint });
+  },
+
+  /** Saves the transition being edited, over itself or (with a name) as a new variant. */
+  transitionSave(variantName: string | null): Promise<TransitionSaved> {
+    return invoke('transition_save', { variantName });
+  },
+
+  /** Turns the setlist's rendered songs into clips of the transitions around them (one undo step). */
+  setlistFoldRenders(): Promise<RendersFolded> {
+    return invoke('setlist_fold_renders');
+  },
+
+  /** Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with `cueSheet`. */
+  setlistExport(name: string, cueSheet: boolean): Promise<SetlistExported> {
+    return invoke('setlist_export', { name, cueSheet });
+  },
+
+  /** The export's progress, 0 to 1. */
+  onSetlistExportProgress(cb: (fraction: number) => void): Promise<UnlistenFn> {
+    return listen<number>('setlist-export-progress', (e) => cb(e.payload));
+  },
+
+  /** Shows a file or folder in Finder (or the system's file manager). */
+  revealPath(path: string): Promise<void> {
+    return invoke('reveal_path', { path });
+  },
+
+  transitionResize(script: string, length: number, keepEnd: boolean): Promise<string> {
+    return invoke('transition_resize', { script, length, keepEnd });
+  },
+
+  transitionCancel(): Promise<void> {
+    return invoke('transition_cancel');
+  },
+
+  transitionSetDefault(id: string): Promise<SetlistView> {
+    return invoke('transition_set_default', { id });
+  },
+
+  transitionRename(id: string, name: string): Promise<SetlistView> {
+    return invoke('transition_rename', { id, name });
+  },
+
+  transitionDelete(id: string): Promise<SetlistView> {
+    return invoke('transition_delete', { id });
+  },
+
   openProject(path: string): Promise<ProjectSnapshot> {
     return invoke('open_project', { path });
   },
@@ -210,8 +308,10 @@ export const backendIpc = {
     endSec: number | null,
     loopRange: boolean,
     options: RenderOptions,
+    /** Where a loop goes back to, when playback starts partway through it. */
+    loopStartSec: number | null = null,
   ): Promise<void> {
-    return invoke('play_range', { startSec, endSec, loopRange, options });
+    return invoke('play_range', { startSec, endSec, loopRange, loopStartSec, options });
   },
 
   pausePlayback(paused: boolean): Promise<void> {

@@ -97,7 +97,8 @@ impl PreviewTransport {
         const RING_CAP: usize = 16_384; // ~370 ms buffer at 44.1 kHz
         let ring = Arc::new(SpscStereoRing::new(RING_CAP));
 
-        let cursor = Arc::new(AtomicUsize::new(0));
+        // Mix samples since the loop start (playback may begin partway into the loop).
+        let cursor = Arc::new(AtomicUsize::new(engine.start_offset_samples()));
         let paused = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let loop_flag = Arc::new(AtomicBool::new(loop_range));
@@ -223,6 +224,11 @@ impl PreviewTransport {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Paused, not stopped: playing resumes where it left off.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed) && !self.stopped.load(Ordering::Relaxed)
     }
 
     pub fn cursor_sample(&self) -> usize {

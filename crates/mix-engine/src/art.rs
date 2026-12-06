@@ -1,0 +1,122 @@
+//! Album art thumbnails for the setlist and library.
+//!
+//! Art comes from the FLAC's embedded picture (the front cover first), else from a cover image
+//! beside the file (`cover.jpg`, `folder.jpg` …). Embedded art is often a few megabytes, so it
+//! is scaled down once to a small JPEG and kept in `<cache>/art/<fingerprint>.jpg`; songs with
+//! no art get an empty `<fingerprint>.none` file, so they are not searched again.
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use image::ImageFormat;
+use mix_analysis::{read_flac_picture, write_atomic};
+use mix_types::MixError;
+
+/// Thumbnails are this many pixels on their longer side (sharp at 48 px on a 2× display).
+pub const THUMB_PX: u32 = 128;
+
+/// Cover image names looked for beside a song file, in order (case ignored).
+const FOLDER_ART: [&str; 8] =
+    ["cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "albumart.jpg"];
+
+fn art_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("art")
+}
+
+/// The song's thumbnail as JPEG bytes, made and cached on first use. `hash` is the song's
+/// content fingerprint (the cache key).
+pub fn song_thumbnail(cache_dir: &Path, hash: &str, song: &Path) -> Result<Option<Vec<u8>>, MixError> {
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(MixError::DspProcess(format!("unusable song fingerprint `{hash}`")));
+    }
+    let dir = art_dir(cache_dir);
+    let thumb = dir.join(format!("{hash}.jpg"));
+    let none = dir.join(format!("{hash}.none"));
+    if let Ok(bytes) = std::fs::read(&thumb) {
+        return Ok(Some(bytes));
+    }
+    if none.exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let Some(source) = find_art(song) else {
+        write_atomic(&none, b"")?;
+        return Ok(None);
+    };
+    match make_thumbnail(&source) {
+        Some(bytes) => {
+            write_atomic(&thumb, &bytes)?;
+            Ok(Some(bytes))
+        }
+        None => {
+            write_atomic(&none, b"")?;
+            Ok(None)
+        }
+    }
+}
+
+/// The thumbnail as a `data:` URL, for an `<img>`.
+pub fn song_thumbnail_url(cache_dir: &Path, hash: &str, song: &Path) -> Result<Option<String>, MixError> {
+    Ok(song_thumbnail(cache_dir, hash, song)?
+        .map(|b| format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(b))))
+}
+
+/// The full-size art for `song`: embedded, else beside it.
+fn find_art(song: &Path) -> Option<Vec<u8>> {
+    if let Ok(Some(pic)) = read_flac_picture(song) {
+        return Some(pic.data);
+    }
+    let dir = song.parent()?;
+    let names: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| (e.file_name().to_string_lossy().to_lowercase(), e.path()))
+        .collect();
+    FOLDER_ART
+        .iter()
+        .find_map(|want| names.iter().find(|(n, _)| n == want))
+        .and_then(|(_, p)| std::fs::read(p).ok())
+}
+
+/// Scales `source` (JPEG or PNG) to fit `THUMB_PX` and encodes it as JPEG.
+fn make_thumbnail(source: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(source).ok()?;
+    let small = img.thumbnail(THUMB_PX, THUMB_PX).to_rgb8();
+    let mut out = Cursor::new(Vec::new());
+    small.write_to(&mut out, ImageFormat::Jpeg).ok()?;
+    Some(out.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_art_is_scaled_down_and_cached() {
+        let dir = std::env::temp_dir().join(format!("djms_thumb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let song = music.join("song.flac");
+        let tone = vec![0.1_f64; 4410];
+        mix_analysis::encode_flac_24bit(&song, 44_100, &tone, &tone).unwrap();
+        let cache = dir.join("cache");
+
+        // No art yet: remembered as none.
+        assert_eq!(song_thumbnail(&cache, "h1", &song).unwrap(), None);
+        assert!(cache.join("art/h1.none").exists());
+
+        // A big cover beside the file becomes a small JPEG.
+        let big = image::RgbImage::from_fn(600, 400, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90]));
+        big.save(music.join("Cover.PNG")).unwrap();
+        let bytes = song_thumbnail(&cache, "h2", &song).unwrap().unwrap();
+        let thumb = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (128, 85));
+        assert!(cache.join("art/h2.jpg").exists());
+        let url = song_thumbnail_url(&cache, "h2", &song).unwrap().unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,/9j/"), "{}", &url[..40]);
+        assert!(song_thumbnail(&cache, "../x", &song).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

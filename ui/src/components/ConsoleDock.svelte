@@ -8,6 +8,7 @@
     type ManipSpec,
   } from '../lib/manipSpecs';
   import { clampBeatToSong } from '../lib/effectPlacement';
+  import { autoMutedStems } from '../lib/stemIsolation';
   import {
     selectEffectsForSongs,
     type EffectSelection,
@@ -1193,9 +1194,13 @@
               {:else if selectedStemEntry?.stem_status === 'Failed' && selectedStemEntry.stem_error}
                 <div class="badge status-err">{selectedStemEntry.stem_error}</div>
               {:else if selectedStemEntry?.stem_status === 'Ready'}
+                {@const autoMuted = projectStore.snapshot
+                  ? autoMutedStems(projectStore.snapshot.compiled, selectedPlacement.id)
+                  : []}
                 <div class="stem-mixer">
                   {#each STEM_META as sm}
                     {@const isMuted = projectStore.clipStemMuted(selectedPlacement.id, sm.kind)}
+                    {@const isAuto = autoMuted.includes(sm.kind)}
                     {@const isSoloed =
                       !isMuted &&
                       STEM_META.filter((o) => o.kind !== sm.kind).every((o) =>
@@ -1221,7 +1226,12 @@
                           type="button"
                           class="stem-ms-btn mute"
                           aria-pressed={isMuted}
-                          title={isMuted ? `Unmute ${sm.label}` : `Mute ${sm.label}`}
+                          class:auto={isAuto}
+                          title={isAuto
+                            ? `${sm.label} is muted automatically under the one stem effect. Click to unmute`
+                            : isMuted
+                              ? `Unmute ${sm.label}`
+                              : `Mute ${sm.label}`}
                           onclick={() =>
                             void projectStore.setClipStemMute(
                               selectedPlacement.id,
@@ -1244,6 +1254,11 @@
                       </div>
                     </div>
                   {/each}
+                </div>
+                <div class="muted stem-hint">
+                  {autoMuted.length > 0
+                    ? 'Muted while the one stem effect plays. Give another stem an effect to bring them back.'
+                    : 'An effect on just one stem mutes the others under it.'}
                 </div>
               {/if}
             </div>
@@ -2549,6 +2564,17 @@
     background: rgba(239, 68, 68, 0.25);
     border-color: #f87171;
     color: #fecaca;
+  }
+
+  /* Muted by the one-stem rule: dashed, so it reads as automatic. */
+  .stem-ms-btn.mute.auto[aria-pressed='true'] {
+    border-style: dashed;
+    background: rgba(239, 68, 68, 0.12);
+  }
+
+  .stem-hint {
+    margin-top: 4px;
+    font-size: 10px;
   }
 
   .stem-ms-btn.solo[aria-pressed='true'] {

@@ -1,10 +1,14 @@
+pub mod art;
 pub mod library;
 pub mod locate;
 pub mod metadata;
 pub mod player;
+pub mod prefetch;
 pub mod renderer;
 pub mod service;
+pub mod set_songs;
 
+pub use art::{song_thumbnail, song_thumbnail_url};
 pub use library::{
     LibraryEntry, LibraryIndex, LibrarySnapshot, LibraryTrackStatus, StemStatus, collect_flac_files,
 };
@@ -15,7 +19,8 @@ pub use metadata::{
 pub use player::{PreviewTransport, play_audio_blocking};
 pub use renderer::{
     DecodedTrackStems, MixPlaybackEngine, RenderOptions, RenderedAudio, decode_mix_tracks,
-    render_mix_range, render_mix_range_with_stems, render_placements_aligned, total_mix_beats,
+    render_mix_range, render_mix_range_with_stems, render_mix_to_flac, render_placements_aligned, total_mix_beats,
 };
 pub use locate::TrackLocator;
+pub use set_songs::{ImportInto, LibrarySongs, MixImport, import_mix_file};
 pub use service::{EngineService, MissingTrack, ProjectSnapshot, path_for_script};

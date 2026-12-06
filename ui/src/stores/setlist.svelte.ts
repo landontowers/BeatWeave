@@ -1,0 +1,463 @@
+import { backendIpc } from '../ipc/client';
+import type { SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
+import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
+import { projectStore } from './project.svelte';
+
+/** The setlist (v2 home) or the timeline editor (v1, also used to play and edit transitions). */
+export type AppView = 'setlist' | 'timeline';
+
+const VIEW_KEY = 'djmix.view';
+
+class SetlistStore {
+  view = $state<AppView>(
+    (globalThis.localStorage?.getItem(VIEW_KEY) as AppView | null) === 'timeline' ? 'timeline' : 'setlist',
+  );
+  setlist = $state<SetlistView | null>(null);
+  /** What is in progress, in words (null when idle). */
+  busy = $state<string | null>(null);
+  error = $state<string | null>(null);
+  /** What an import or a transition save could not keep, under a heading. */
+  notes = $state<string[]>([]);
+  notesTitle = $state('');
+  /** The path of the setlist mix the timeline is playing, when it is. */
+  previewPath = $state<string | null>(null);
+  /** The song waiting for a library pick to replace it. */
+  replacingUid = $state<number | null>(null);
+  /** Album art thumbnails by song fingerprint: a data URL, or null for none. */
+  art = $state<Record<string, string | null>>({});
+  private artAsked = new Set<string>();
+
+  /** Fetches a song's art once; it lands in `art`. */
+  requestArt(song: { hash: string; path: string | null }) {
+    if (!song.path || this.artAsked.has(song.hash)) return;
+    this.artAsked.add(song.hash);
+    backendIpc
+      .songArt(song.hash, song.path)
+      .then((url) => (this.art[song.hash] = url))
+      .catch(() => (this.art[song.hash] = null));
+  }
+
+  setView(view: AppView) {
+    // Leaving the editor stops the transition playing there (a playing setlist plays on).
+    if (this.view === 'timeline' && view === 'setlist') {
+      void this.stopTransition();
+      if (this.editingInTimeline) this.restoreLoop();
+    }
+    this.view = view;
+    globalThis.localStorage?.setItem(VIEW_KEY, view);
+  }
+
+  /** Whether the timeline shows the transition being edited. */
+  get editingInTimeline(): boolean {
+    const editing = this.setlist?.editing;
+    return Boolean(editing && projectStore.snapshot?.script_path === editing.workspace);
+  }
+
+  get previewingInTimeline(): boolean {
+    return Boolean(this.previewPath && projectStore.snapshot?.script_path === this.previewPath);
+  }
+
+  /** Whether this setlist's mix is loaded and playing or paused: edits then reach the audio. */
+  get live(): boolean {
+    return this.previewingInTimeline && (projectStore.isPlaying || projectStore.isPaused);
+  }
+
+  /** Where the playhead leaves each song and transition, while live. */
+  get zones(): LiveZones | null {
+    const set = this.setlist;
+    if (!set || !this.live) return null;
+    return liveZones(set.songs, set.joints, projectStore.cursorBeat, projectStore.currentBpm);
+  }
+
+  private async run<T>(label: string, task: () => Promise<T>): Promise<T | undefined> {
+    this.busy = label;
+    this.error = null;
+    try {
+      return await task();
+    } catch (e) {
+      this.error = String(e);
+      return undefined;
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async init() {
+    try {
+      this.setlist = await backendIpc.setlistCurrent();
+    } catch (e) {
+      // Outside Tauri, or the last setlist no longer reads.
+      if (String(e).includes('invoke')) return;
+      this.error = String(e);
+    }
+  }
+
+  async create(path: string) {
+    const name = path.split(/[\\/]/).pop()?.replace(/\.set$/i, '') ?? 'Setlist';
+    const view = await this.run('Creating setlist', () => backendIpc.setlistNew(path, name));
+    if (view) this.opened(view);
+  }
+
+  async open(path: string) {
+    const view = await this.run('Opening setlist', () => backendIpc.setlistOpen(path));
+    if (view) this.opened(view);
+  }
+
+  private opened(view: SetlistView) {
+    this.setlist = view;
+    this.notes = [];
+    this.replacingUid = null;
+    this.setView('setlist');
+  }
+
+  async importMix(mixPath: string, setlistPath: string) {
+    const done = await this.run('Importing the mix (songs the library has not analysed are analysed now)', () =>
+      backendIpc.setlistImport(mixPath, setlistPath),
+    );
+    if (!done) return;
+    this.opened(done.view);
+    const grids = done.grids_set > 0 ? `, ${done.grids_set} song grid(s) set` : '';
+    this.notesTitle = `Imported: ${done.saved} transition(s) saved, ${done.reused} already in the library${grids}.${done.notes.length > 0 ? ' Not carried over:' : ''}`;
+    this.notes = done.notes.length > 0 ? done.notes : [];
+    if (done.notes.length === 0) this.notes = ['Everything was carried over.'];
+  }
+
+  /** While the set renders to a file: how far along it is (0 to 1). */
+  exportProgress = $state<number | null>(null);
+  /** The last export, to show where it went. */
+  exported = $state<SetlistExported | null>(null);
+
+  /**
+   * Renders the set as it plays now to `exports/<name>/` beside the setlist file. Playback and
+   * editing carry on meanwhile; an edit made during the export is not in the file.
+   */
+  async exportSet(name: string, cueSheet: boolean) {
+    if (this.exportProgress !== null) return;
+    this.error = null;
+    this.exported = null;
+    this.exportProgress = 0;
+    const unlisten = await backendIpc.onSetlistExportProgress((f) => {
+      if (this.exportProgress !== null) this.exportProgress = f;
+    });
+    try {
+      this.exported = await backendIpc.setlistExport(name, cueSheet);
+      projectStore.statusMessage = `Exported to ${this.exported.dir}`;
+    } catch (e) {
+      this.error = `Export failed: ${String(e)}`;
+    } finally {
+      unlisten();
+      this.exportProgress = null;
+    }
+  }
+
+  /** Shows `path` in Finder. */
+  async reveal(path: string) {
+    try {
+      await backendIpc.revealPath(path);
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  /** Turns the setlist's rendered songs (Combine into file) into clips of the transitions around them. */
+  async foldRenders() {
+    const done = await this.run('Moving rendered files into their transitions', () => backendIpc.setlistFoldRenders());
+    if (!done) return;
+    this.setlist = done.view;
+    this.notesTitle = 'Rendered files are now clips of the transitions around them (Undo puts them back):';
+    this.notes = done.notes.length > 0 ? done.notes : ['Done.'];
+  }
+
+  async refresh() {
+    if (!this.setlist) return;
+    const view = await this.run('Loading', () => backendIpc.setlistCurrent());
+    if (view) this.setlist = view;
+  }
+
+  async edit(edit: SetlistEdit, label = 'Updating setlist') {
+    const view = await this.run(label, () => backendIpc.setlistEdit(edit));
+    if (view) this.setlist = view;
+  }
+
+  async undo() {
+    if (!this.setlist?.can_undo) return;
+    const view = await this.run('Undoing', () => backendIpc.setlistUndo());
+    if (view) this.setlist = view;
+  }
+
+  async redo() {
+    if (!this.setlist?.can_redo) return;
+    const view = await this.run('Redoing', () => backendIpc.setlistRedo());
+    if (view) this.setlist = view;
+  }
+
+  addSongs(paths: string[], index?: number) {
+    if (!this.setlist || paths.length === 0) return;
+    const at = index ?? this.setlist.songs.length;
+    const label = paths.length === 1 ? 'Adding song' : `Adding ${paths.length} songs`;
+    void this.edit({ kind: 'insert', index: at, flac_paths: paths }, label);
+  }
+
+  /** Replaces the song waiting for a pick, if any; returns whether it did. */
+  pickReplacement(path: string): boolean {
+    const uid = this.replacingUid;
+    if (uid === null) return false;
+    this.replacingUid = null;
+    void this.edit({ kind: 'replace', uid, flac_path: path }, 'Replacing song');
+    return true;
+  }
+
+  /** Moves songs `first..=last` (indices) to gap `gap`. */
+  moveSongs(first: number, last: number, gap: number) {
+    const songs = this.setlist?.songs;
+    if (!songs) return;
+    const uids = songs.map((s) => s.uid);
+    const before = moveTarget(uids, first, last, gap);
+    if (before === undefined) return;
+    void this.edit({ kind: 'move_range', first: uids[first], last: uids[last], before }, 'Moving');
+  }
+
+  /** Builds the setlist's mix and loads it into the engine; returns whether it did. */
+  private async load(): Promise<boolean> {
+    const path = await this.run('Building the set', () => backendIpc.setlistPreview());
+    if (!path) return false;
+    await projectStore.openProject(path);
+    this.previewPath = path;
+    return projectStore.snapshot?.script_path === path;
+  }
+
+  /** Plays the set from `sec` (the start by default), staying on the setlist. Edits made while
+   * it plays reach the audio, except to what is playing or about to. */
+  async playFrom(sec = 0) {
+    if (!(await this.load())) return;
+    // A set plays straight through, even if Loop was left on in the timeline.
+    projectStore.loopRange = false;
+    await projectStore.play(sec, null);
+    if (projectStore.error) this.error = projectStore.error;
+  }
+
+  /** Resumes when paused, else plays from the start. */
+  async playOrResume() {
+    if (this.previewingInTimeline && projectStore.isPaused) {
+      await projectStore.togglePlayPause();
+      return;
+    }
+    await this.playFrom(0);
+  }
+
+  async pause() {
+    if (this.live && projectStore.isPlaying) await projectStore.togglePlayPause();
+  }
+
+  async stop() {
+    if (this.previewingInTimeline) await projectStore.stop();
+  }
+
+  /** Opens the setlist's mix in the timeline (playing on if it is playing). */
+  async openInTimeline() {
+    if (!this.live && !(await this.load())) return;
+    this.setView('timeline');
+  }
+
+  /** Opens transition `joint` in the timeline editor. */
+  /** Loop as it was before the editor turned it on, to put back on leaving. */
+  private loopBeforeEdit: boolean | null = null;
+
+  /** The index of the joint open in the editor, in the setlist shown. */
+  get editingJoint(): number | null {
+    const e = this.setlist?.editing;
+    if (!e) return null;
+    const j = this.setlist!.joints.findIndex((x) => x.from_uid === e.from_uid && x.to_uid === e.to_uid);
+    return j >= 0 ? j : null;
+  }
+
+  /** Whether there is a transition after the one being edited. */
+  get hasNextTransition(): boolean {
+    const j = this.editingJoint;
+    return j !== null && j + 1 < (this.setlist?.joints.length ?? 0);
+  }
+
+  /** Opens transition `joint` in the timeline editor, with its reach set as the loop range. */
+  async editTransition(joint: number) {
+    const path = await this.run('Opening transition', () => backendIpc.transitionEdit(joint));
+    if (!path) return;
+    await this.refresh();
+    await projectStore.openProject(path);
+    this.loopOverlap();
+    this.notes = [];
+    this.setView('timeline');
+  }
+
+  /**
+   * The transition being edited, from the timeline: its signed length in beats (how long decks
+   * A and B overlap; negative for a gap, A stopping before B comes in), and its reach in
+   * timeline beats (the overlap or gap, and its clips on the other decks).
+   */
+  private get shape(): { length: number; start: number; end: number } | null {
+    const placements = projectStore.snapshot?.compiled.placements ?? [];
+    const a = placements.filter((p) => p.deck === 'A');
+    const b = placements.filter((p) => p.deck === 'B');
+    if (!a.length || !b.length) return null;
+    const bStart = Math.min(...b.map((p) => p.set_start_beat));
+    const end = (ps: typeof placements) => Math.max(...ps.map((p) => p.set_start_beat + p.duration_beats));
+    const length = Math.min(end(a), end(b)) - bStart;
+    let start = bStart + Math.min(0, length);
+    let stop = bStart + Math.max(0, length);
+    for (const c of placements) {
+      if (c.deck === 'A' || c.deck === 'B') continue;
+      start = Math.min(start, c.set_start_beat);
+      stop = Math.max(stop, c.set_start_beat + c.duration_beats);
+    }
+    return { length, start, end: stop };
+  }
+
+  /** The transition being edited: how many beats its two songs overlap (negative: a gap). */
+  get transitionLength(): number | null {
+    return this.shape?.length ?? null;
+  }
+
+  /** Where the transition being edited reaches, in timeline beats: its overlap or gap, and its clips. */
+  get reach(): { start: number; end: number } | null {
+    const s = this.shape;
+    return s && s.end - s.start >= 0.25 ? { start: s.start, end: s.end } : null;
+  }
+
+  /**
+   * Makes the transition being edited `beats` long (negative: a gap), its effects stretched to
+   * fit. Its end moves (A plays on longer), or with `keepEnd` its start (B comes in sooner). One
+   * undo step in the timeline; a loop over the whole transition follows it.
+   */
+  async resizeTransition(beats: number, keepEnd: boolean) {
+    const script = projectStore.snapshot?.script_text;
+    const before = this.reach;
+    if (!script || !before || !this.editingInTimeline) return;
+    this.error = null;
+    const { inBeat, outBeat } = projectStore;
+    const loopedWhole =
+      inBeat === null ||
+      outBeat === null ||
+      (Math.abs(inBeat - before.start) < 1e-6 && Math.abs(outBeat - before.end) < 1e-6);
+    let next: string;
+    try {
+      next = await backendIpc.transitionResize(script, beats, keepEnd);
+    } catch (e) {
+      this.error = `Can't change the length: ${String(e)}`;
+      return;
+    }
+    await projectStore.updateScript(next, true);
+    if (projectStore.error) {
+      this.error = projectStore.error;
+      return;
+    }
+    projectStore.statusMessage =
+      beats < 0 ? `Transition is now a ${fmtBars(-beats)} gap` : `Transition is now ${fmtBars(beats)} long`;
+    if (loopedWhole) {
+      this.loopOverlap();
+      await projectStore.refreshLoop();
+    }
+  }
+
+  /** Sets the loop range to the transition's reach (overlap or gap, and clips), and turns looping on. */
+  private loopOverlap() {
+    const o = this.reach;
+    if (!o) return;
+    const { start, end } = o;
+    projectStore.inBeat = start;
+    projectStore.outBeat = end;
+    if (this.loopBeforeEdit === null) this.loopBeforeEdit = projectStore.loopRange;
+    projectStore.loopRange = true;
+  }
+
+  /** Puts Loop back as it was before the editor. */
+  private restoreLoop() {
+    if (this.loopBeforeEdit === null) return;
+    projectStore.loopRange = this.loopBeforeEdit;
+    this.loopBeforeEdit = null;
+  }
+
+  /** Stops playback when it is the transition being edited that plays. */
+  private async stopTransition(force = false) {
+    if ((force || this.editingInTimeline) && (projectStore.isPlaying || projectStore.isPaused)) {
+      await projectStore.stop();
+    }
+  }
+
+  private async save(variantName: string | null) {
+    const wasPlayingIt = this.editingInTimeline;
+    const saved = await this.run('Saving transition', () => backendIpc.transitionSave(variantName));
+    if (!saved) return undefined;
+    await this.stopTransition(wasPlayingIt);
+    this.setlist = saved.view;
+    this.notes = saved.notes;
+    this.notesTitle = 'Saved. Not kept in the transition:';
+    return saved;
+  }
+
+  async saveTransition(variantName: string | null) {
+    if (!(await this.save(variantName))) return;
+    this.restoreLoop();
+    this.setView('setlist');
+  }
+
+  /** Saves, then opens the next transition in the setlist (looping it if this one was playing). */
+  async saveAndNext(variantName: string | null = null) {
+    const joint = this.editingJoint;
+    const wasPlaying = this.editingInTimeline && projectStore.isPlaying;
+    const saved = await this.save(variantName);
+    if (!saved || joint === null) return;
+    const next = joint + 1;
+    if (next >= saved.view.joints.length) {
+      this.restoreLoop();
+      this.setView('setlist');
+      return;
+    }
+    const notes = this.notes;
+    await this.editTransition(next);
+    if (notes.length > 0) this.notes = notes;
+    if (wasPlaying && this.editingInTimeline) await projectStore.play();
+  }
+
+  async discardTransition() {
+    await this.stopTransition();
+    await this.run('Closing transition', () => backendIpc.transitionCancel());
+    await this.refresh();
+    this.restoreLoop();
+    this.setView('setlist');
+  }
+
+  async setDefault(id: string) {
+    const view = await this.run('Updating', () => backendIpc.transitionSetDefault(id));
+    if (view) this.setlist = view;
+  }
+
+  async rename(id: string, name: string) {
+    const view = await this.run('Renaming', () => backendIpc.transitionRename(id, name));
+    if (view) this.setlist = view;
+  }
+
+  async deleteTransition(id: string) {
+    const view = await this.run('Deleting', () => backendIpc.transitionDelete(id));
+    if (view) this.setlist = view;
+  }
+}
+
+/** `16 bars`, `1 bar`, `4.5 bars`. */
+export function fmtBars(beats: number): string {
+  const bars = Math.round((beats / 4) * 100) / 100;
+  return `${bars} ${bars === 1 ? 'bar' : 'bars'}`;
+}
+
+export const setlistStore = new SetlistStore();
+
+// Decks A and B hold the transition's two library songs, so they can't become a rendered file;
+// clips on decks C and D can.
+projectStore.bounceBlockedReason = () => {
+  if (!setlistStore.editingInTimeline) return null;
+  const placements = projectStore.snapshot?.compiled.placements ?? [];
+  const onSongDecks = placements.some(
+    (p) => projectStore.selectedPlacementIds.includes(p.id) && (p.deck === 'A' || p.deck === 'B'),
+  );
+  return onSongDecks
+    ? "Can't combine the transition's songs (decks A and B) into a file: they must stay the two library songs. Copy them to deck C or D first to make a clip from them, or put split parts back end to end."
+    : null;
+};

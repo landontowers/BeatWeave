@@ -1,0 +1,10 @@
+[package]
+name = "mix-set"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mix-types = { path = "../mix-types" }
+mix-dsl = { path = "../mix-dsl" }
+thiserror.workspace = true

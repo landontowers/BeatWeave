@@ -6,6 +6,7 @@ members = [
     "crates/mix-analysis",
     "crates/mix-stems",
     "crates/mix-dsl",
+    "crates/mix-set",
     "crates/mix-engine",
     "crates/mix-cli",
     "crates/mix-tauri",
@@ -24,7 +25,7 @@ pkg-config = "0.3"
 rubato = "0.16"
 ebur128 = "0.1"
 claxon = "0.4"
-flacenc = "0.5"
+libflac-sys = { version = "0.3", default-features = false, features = ["build-flac"] }
 stratum-dsp = "1.4"
 blake3 = "1.8"
 cpal = "0.18"

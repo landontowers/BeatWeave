@@ -1,0 +1,541 @@
+//! Importing a v1 `.mix` as a setlist plus saved transitions.
+//!
+//! Songs are taken in order of start time, after joining back the parts of a song that was split
+//! (the same song on the same deck, each part starting where the last one ended). Each overlap
+//! between consecutive songs becomes a transition: `exit` is the outgoing song's beat where the
+//! next song starts, `entry` the next song's cue, and `length` the overlap. Effects lying inside
+//! an overlap move onto that transition, timed from its start; a negative overlap is a gap (the
+//! outgoing song stops before the next comes in). Files made with Combine into file
+//! (`combined/combined_….flac`) are not songs of the set: each becomes a clip of the transition
+//! it plays in. Whatever has no v2 home (effects in song bodies, loops, three songs at once,
+//! effects outside every song) is listed in the notes, never dropped silently.
+
+use std::collections::HashMap;
+
+use mix_dsl::ast::{TimelineStmt, TopItem};
+use mix_dsl::song_edit::copy_songs;
+use mix_dsl::{compile_script, parse_script};
+use mix_types::{CompiledMix, PitchMode, SyncMode, TrackPlacement};
+
+use crate::SetError;
+use crate::compile::SongInfo;
+use crate::grids::GridOverride;
+use crate::setlist::{JointChoice, OUTPUT_KEYS, SetEntry, Setlist};
+use crate::text;
+use crate::transition::{Clip, SongRef, TempoChange, TempoCurve, Transition, new_transition_id};
+
+/// A song the caller found for a track declaration: its fingerprint and the library's facts
+/// (the analysed grid, the real path and the duration).
+#[derive(Debug, Clone)]
+pub struct FoundSong {
+    pub hash: String,
+    pub info: SongInfo,
+}
+
+#[derive(Debug, Clone)]
+pub struct Imported {
+    /// Each joint with a transition pins it by id.
+    pub setlist: Setlist,
+    /// The transitions, in setlist order, with fresh ids, not yet saved.
+    pub transitions: Vec<Transition>,
+    /// Songs whose grid in the `.mix` differs from the library's: `(hash, the .mix's grid)`.
+    pub grids: Vec<(String, GridOverride)>,
+    /// What could not be carried over, in words.
+    pub notes: Vec<String>,
+}
+
+/// Where effects may sit: inside a transition, give or take this many beats.
+const SLACK: f64 = 0.25;
+const EPS: f64 = 0.01;
+/// How far apart (in beats) a part may start from where the last part of the same song ended
+/// and still be joined to it: v1 split points are not always exact.
+const JOIN: f64 = 0.5;
+
+/// Settings in a v1 `set { }` block that the setlist compiler sets itself.
+const COMPILER_KEYS: &[&str] = &["initial_bpm", "tempo_mode", "default_pitch_mode", "deck_count"];
+
+/// One song of the v1 set: its parts, in order.
+struct Song<'a> {
+    parts: Vec<&'a TrackPlacement>,
+}
+
+impl Song<'_> {
+    fn first(&self) -> &TrackPlacement {
+        self.parts[0]
+    }
+    fn start(&self) -> f64 {
+        self.first().set_start_beat
+    }
+    fn cue(&self) -> f64 {
+        self.first().track_cue_in_beat
+    }
+    fn end(&self) -> f64 {
+        let last = self.parts[self.parts.len() - 1];
+        last.set_start_beat + last.duration_beats
+    }
+    /// The song's beat at mix beat `m`, playing straight through from its first part.
+    fn beat_at(&self, m: f64) -> f64 {
+        self.cue() + (m - self.start())
+    }
+    /// Whether a part jumps within the song (a loop or a repeat) instead of carrying on.
+    fn jumps(&self) -> bool {
+        self.parts.windows(2).any(|w| {
+            let carry_on = w[0].track_cue_in_beat + (w[1].set_start_beat - w[0].set_start_beat);
+            (w[1].track_cue_in_beat - carry_on).abs() > EPS
+        })
+    }
+}
+
+fn file_name(info: &SongInfo) -> String {
+    info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn title(file: &str) -> &str {
+    file.rsplit_once('.').map_or(file, |(s, _)| s)
+}
+
+/// Whether a track's file was made with Combine into file (`combined/combined_….flac`): extra
+/// audio in a transition (a clip), not a song of the set.
+pub fn is_rendered(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "combined")
+        && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("combined_"))
+}
+
+/// The clip a placement plays, with `t = 0` at mix beat `zero`: its effects (those in its block
+/// and deck effects lying inside it) moved onto `t`, and its `play` settings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clip_from_placement(
+    src: &str,
+    mix: &CompiledMix,
+    p: &TrackPlacement,
+    zero: f64,
+    file: String,
+    hash: String,
+    bpm: f64,
+    downbeat_sec: f64,
+) -> Result<Clip, SetError> {
+    let start = p.set_start_beat - zero;
+    let copied = copy_songs(src, mix, &[p.id]).map_err(|e| SetError::from_dsl(src, 0, e))?;
+    let effects = match copied.first() {
+        Some(c) => text::play_effects(&c.play_text)?
+            .iter()
+            .map(|e| text::shift_effect(e, start - p.track_cue_in_beat))
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    let mut props = vec![(
+        "pitch_mode".to_string(),
+        if p.pitch_mode == PitchMode::VinylWarp { "vinyl_warp" } else { "key_lock" }.to_string(),
+    )];
+    if p.sync_mode == SyncMode::FreeRun {
+        props.push(("sync_mode".into(), "free_run".into()));
+    }
+    if p.gain_trim_db.abs() > 1e-9 {
+        props.push(("gain_trim".into(), format!("{:.2}", p.gain_trim_db)));
+    }
+    if let Some(bpm) = p.target_bpm {
+        props.push(("target_bpm".into(), format!("{bpm:.3}")));
+    }
+    Ok(Clip { file, hash, bpm, downbeat_sec, start, cue: p.track_cue_in_beat, duration: p.duration_beats, props, effects })
+}
+
+/// Looks up a track by its declared path and hash: see [`import_mix`].
+pub type FindSong<'a> = dyn FnMut(&str, Option<&str>) -> Result<FoundSong, String> + 'a;
+
+/// Converts a v1 script. `find` looks up each track by the path the script declares (relative
+/// paths as written) and the `hash` it declares, if any.
+pub fn import_mix(src: &str, name: &str, find: &mut FindSong) -> Result<Imported, SetError> {
+    import_with_clips(src, name, find, Vec::new())
+}
+
+/// [`import_mix`], with `given` clips (timed from where the second song comes in) put in the
+/// first transition before its effects are gathered, so effects over them are kept.
+pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, given: Vec<Clip>) -> Result<Imported, SetError> {
+    let ast = parse_script(src).map_err(|e| SetError::from_dsl(src, 0, e))?;
+    let mix = compile_script(&ast, &HashMap::new()).map_err(|e| SetError::from_dsl(src, 0, e))?;
+    let mut notes = Vec::new();
+
+    // Track declarations: the grid the mix plays each song on.
+    let mut decls = HashMap::new();
+    let mut fx = Vec::new();
+    let mut output = Vec::new();
+    for item in &ast.items {
+        match &item.node {
+            TopItem::Track(d) => {
+                let num = |key: &str| text::prop(&d.props, key).and_then(|a| text::number(&a.value.node)).map(|(n, _)| n);
+                let hash = text::prop(&d.props, "hash").and_then(|a| match &a.value.node {
+                    mix_dsl::ast::Expr::StringLit(s) => Some(s.clone()),
+                    _ => None,
+                });
+                decls.insert(d.id.clone(), (d.path.clone(), hash, num("bpm"), num("downbeat")));
+            }
+            TopItem::Set(props) => {
+                for a in props.iter().filter(|a| !COMPILER_KEYS.contains(&a.key.as_str())) {
+                    let value = src[a.value.span.start..a.value.span.end].to_string();
+                    if OUTPUT_KEYS.contains(&a.key.as_str()) {
+                        output.push((a.key.clone(), value));
+                    } else {
+                        fx.push((a.key.clone(), value));
+                    }
+                }
+            }
+            TopItem::Timeline(stmts) => {
+                for s in stmts {
+                    if !matches!(s.node, TimelineStmt::Play(_)) && !adopted_by_a_song(&src[s.span.start..s.span.end], &mix.placements) {
+                        notes.push(format!("not imported (outside every song): `{}`", one_line(&src[s.span.start..s.span.end])));
+                    }
+                }
+            }
+            TopItem::Preset(_) | TopItem::Template(_) => {}
+        }
+    }
+
+    // Songs: split parts joined back together. Rendered files are clips, placed later.
+    let rendered = |p: &TrackPlacement| decls.get(&p.track_id).is_some_and(|(path, ..)| is_rendered(path));
+    let mut placements: Vec<&TrackPlacement> = mix.placements.iter().collect();
+    placements.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat).then(a.id.cmp(&b.id)));
+    let (clip_parts, placements): (Vec<&TrackPlacement>, Vec<&TrackPlacement>) = placements.into_iter().partition(|p| rendered(p));
+    let mut songs: Vec<Song> = Vec::new();
+    for p in placements {
+        let joins = songs
+            .iter_mut()
+            .rev()
+            .find(|s| s.first().track_id == p.track_id && s.first().deck == p.deck && (s.end() - p.set_start_beat).abs() < JOIN);
+        match joins {
+            Some(song) => song.parts.push(p),
+            None => songs.push(Song { parts: vec![p] }),
+        }
+    }
+    if songs.is_empty() {
+        return Err(SetError::Invalid("the mix plays no songs".into()));
+    }
+
+    // Find every song, and the grid the mix uses for it.
+    let mut found: HashMap<String, (FoundSong, f64, f64)> = HashMap::new();
+    let mut grids = Vec::new();
+    for s in &songs {
+        let id = &s.first().track_id;
+        if found.contains_key(id) {
+            continue;
+        }
+        let (path, hash, bpm, downbeat) =
+            decls.get(id).cloned().ok_or_else(|| SetError::Invalid(format!("track `{id}` is not declared")))?;
+        let song = find(&path, hash.as_deref()).map_err(|e| SetError::Invalid(format!("track `{id}` (\"{path}\"): {e}")))?;
+        let bpm = bpm.unwrap_or(song.info.bpm);
+        let downbeat = downbeat.unwrap_or(song.info.downbeat_sec);
+        if (bpm - song.info.bpm).abs() > 0.01 || (downbeat - song.info.downbeat_sec).abs() > 0.005 {
+            grids.push((song.hash.clone(), GridOverride { file: file_name(&song.info), bpm, downbeat_sec: downbeat }));
+        }
+        found.insert(id.clone(), (song, bpm, downbeat));
+    }
+    let song_of = |s: &Song| &found[&s.first().track_id];
+    let file_of = |s: &Song| file_name(&song_of(s).0.info);
+
+    for s in &songs {
+        if s.jumps() {
+            notes.push(format!("{}: loops and jumps inside the song are not kept; it plays straight through", file_of(s)));
+        }
+    }
+
+    // The joints.
+    let n = songs.len();
+    let mut transitions = Vec::new();
+    for i in 0..n - 1 {
+        let (a, b) = (&songs[i], &songs[i + 1]);
+        let at = b.start();
+        // The overlap; negative when A stops before B comes in (a gap, kept as it is).
+        let length = a.end().min(b.end()) - at;
+        if let Some(c) = songs.get(i + 2)
+            && c.start() < a.end() - EPS
+        {
+            notes.push(format!("{}, {} and {} play at once: only pairs are kept", file_of(a), file_of(b), file_of(c)));
+        }
+        let tempo = tempo_change(&mix.tempo_map, at, length.max(0.0));
+        let song_ref = |s: &Song| {
+            let (song, bpm, downbeat) = song_of(s);
+            SongRef { hash: song.hash.clone(), file: file_name(&song.info), bpm: *bpm, downbeat_sec: *downbeat }
+        };
+        transitions.push(Transition {
+            id: new_transition_id(),
+            name: format!("{} into {}", title(&file_of(a)), title(&file_of(b))),
+            revision: 1,
+            is_default: false,
+            from: song_ref(a),
+            to: song_ref(b),
+            exit: a.beat_at(at),
+            entry: b.cue(),
+            length,
+            tempo,
+            fx: Vec::new(),
+            from_effects: Vec::new(),
+            to_effects: Vec::new(),
+            stems: Vec::new(),
+            clips: Vec::new(),
+        });
+    }
+
+    // Clips the caller found (the transition editor's decks C and D) go to the first joint.
+    if let Some(t) = transitions.first_mut() {
+        t.clips = given;
+    }
+    // Each rendered file goes to the transition it plays in (or nearest to).
+    for p in clip_parts {
+        let (path, hash, bpm, downbeat) = decls[&p.track_id].clone();
+        let file = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        let window = |j: usize| {
+            let at = songs[j + 1].start();
+            (at + transitions[j].length.min(0.0), at + transitions[j].length.max(0.0))
+        };
+        let (from, to) = (p.set_start_beat, p.set_start_beat + p.duration_beats);
+        let gap = |j: usize| {
+            let (lo, hi) = window(j);
+            (lo - to).max(from - hi).max(0.0)
+        };
+        let Some(j) = (0..transitions.len()).min_by(|&x, &y| gap(x).total_cmp(&gap(y))) else {
+            notes.push(format!("{file}: not imported (a set of one song has no transition to put it in)"));
+            continue;
+        };
+        let song = match find(&path, hash.as_deref()) {
+            Ok(song) => song,
+            Err(e) => {
+                notes.push(format!("{file}: not imported: {e}"));
+                continue;
+            }
+        };
+        let bpm = bpm.unwrap_or(song.info.bpm);
+        let downbeat = downbeat.unwrap_or(song.info.downbeat_sec);
+        let zero = songs[j + 1].start();
+        transitions[j].clips.push(clip_from_placement(src, &mix, p, zero, file, song.hash, bpm, downbeat)?);
+    }
+
+    // Each song's effects go to the transition they lie in.
+    for (i, s) in songs.iter().enumerate() {
+        let ids: Vec<u64> = s.parts.iter().map(|p| p.id).collect();
+        let mut effects = Vec::new();
+        for copied in copy_songs(src, &mix, &ids).map_err(|e| SetError::from_dsl(src, 0, e))? {
+            for e in text::play_effects(&copied.play_text)? {
+                if !effects.contains(&e) {
+                    effects.push(e);
+                }
+            }
+        }
+        for e in effects {
+            let range = match text::effect_range(&e) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    notes.push(format!("{}: not imported (no time): `{e}`", file_of(s)));
+                    continue;
+                }
+                Err(err) => {
+                    notes.push(format!("{}: not imported: {err}", file_of(s)));
+                    continue;
+                }
+            };
+            if e.starts_with("use ") {
+                notes.push(format!("{}: presets are not carried into transitions yet: `{e}`", file_of(s)));
+                continue;
+            }
+            // A transition's window: its overlap (or gap) and its clips.
+            let inside = |base: f64, t: &Transition| {
+                let (lo, hi) = t.reach();
+                range.0 >= base + lo - SLACK && range.1 <= base + hi + SLACK
+            };
+            let incoming = i.checked_sub(1).filter(|&j| inside(transitions[j].entry, &transitions[j]));
+            let outgoing = (i + 1 < n).then_some(i).filter(|&j| inside(transitions[j].exit, &transitions[j]));
+            if let Some(j) = incoming {
+                let shifted = text::shift_effect(&e, -transitions[j].entry)?;
+                transitions[j].to_effects.push(shifted);
+            } else if let Some(j) = outgoing {
+                let shifted = text::shift_effect(&e, -transitions[j].exit)?;
+                transitions[j].from_effects.push(shifted);
+            } else {
+                notes.push(format!("{}: effect in the song's body not imported (songs play straight through): `{e}`", file_of(s)));
+            }
+        }
+    }
+
+    // Body tempos: the tempo midway through each song's body.
+    let bodies: Vec<f64> = (0..n)
+        .map(|i| {
+            let from = if i == 0 { songs[0].start() } else { songs[i].start() + transitions[i - 1].length.max(0.0) };
+            let to = if i + 1 < n { songs[i + 1].start() } else { songs[i].end() };
+            mix.tempo_map.bpm_at_beat((from + to.max(from)) / 2.0)
+        })
+        .collect();
+    let one_tempo = bodies.iter().all(|b| (b - bodies[0]).abs() < 0.01);
+
+    let mut setlist = Setlist::new(name);
+    setlist.master_bpm = one_tempo.then_some(bodies[0]);
+    setlist.start = Some(songs[0].cue()).filter(|c| c.abs() > 1e-4);
+    setlist.fx = fx;
+    setlist.output = output;
+    for (i, s) in songs.iter().enumerate() {
+        setlist.entries.push(SetEntry {
+            uid: i as u64 + 1,
+            hash: song_of(s).0.hash.clone(),
+            file: file_of(s),
+            bpm: (!one_tempo).then_some(bodies[i]),
+            out: transitions.get(i).map_or(JointChoice::Resolve, |t| JointChoice::Transition(t.id.clone())),
+        });
+    }
+    Ok(Imported { setlist, transitions, grids, notes })
+}
+
+/// When, within `[at, at + length]`, the tempo moves: the span of the tempo map's ramps there
+/// (the whole transition if there are none).
+fn tempo_change(map: &mix_types::TempoMap, at: f64, length: f64) -> TempoChange {
+    let mut span: Option<(f64, f64, TempoCurve)> = None;
+    for seg in map.segments() {
+        let seg_end = seg.end_beat.unwrap_or(f64::INFINITY);
+        let ramps = (seg.start_bpm - seg.end_bpm).abs() > 1e-6;
+        if !ramps || seg_end <= at + 1e-6 || seg.start_beat >= at + length - 1e-6 {
+            continue;
+        }
+        let curve = match seg.curve {
+            mix_types::TempoCurveKind::Linear => TempoCurve::Linear,
+            _ => TempoCurve::SCurve,
+        };
+        let (lo, hi) = ((seg.start_beat - at).max(0.0), (seg_end - at).min(length));
+        span = Some(match span {
+            None => (lo, hi, curve),
+            Some((l, h, c)) => (l.min(lo), h.max(hi), c),
+        });
+    }
+    let (start, end, curve) = span.unwrap_or((0.0, length, TempoCurve::SCurve));
+    TempoChange { start, end, curve }
+}
+
+/// Whether `copy_songs` takes this top-level statement into a song: a deck effect lying wholly
+/// inside a song on that deck.
+fn adopted_by_a_song(stmt: &str, placements: &[TrackPlacement]) -> bool {
+    let Some(deck) = stmt.split("deck[").nth(1).and_then(|r| r.split(']').next()) else { return false };
+    let Ok(Some((lo, hi))) = text::effect_range(&one_line(stmt)) else { return false };
+    placements
+        .iter()
+        .any(|p| p.deck == deck && lo >= p.set_start_beat - 1e-6 && hi <= p.set_start_beat + p.duration_beats + 1e-6)
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const MIX: &str = r#"
+set {
+  sample_rate = 44100
+  initial_bpm = 124
+  tempo_mode = auto_crossfade
+  riser_style = 2
+}
+track a "music/a.flac" { bpm = 124 downbeat = 0.5s }
+track b "music/b.flac" { bpm = 126 downbeat = 0.2s }
+track c "music/c.flac" { bpm = 128 }
+timeline {
+  play a on deck A at 0b {
+    cue_in = 0b
+    duration = 96b
+    set eq.high = 50% at 8b
+    ramp fader from 100% at 80b to 0% at 96b curve s_curve
+  }
+  play b on deck B at 64b {
+    cue_in = -4b
+    duration = 60b
+    target_bpm = 126
+    ramp fader from 0% at -4b to 100% at 12b
+  }
+  play b on deck B at 124b {
+    cue_in = 56b
+    duration = 100b
+    target_bpm = 126
+  }
+  play c on deck A at 240b {
+    cue_in = 0b
+    duration = 64b
+  }
+  set crossfader = 50% at 10b
+}
+"#;
+
+    fn find(path: &str, _hash: Option<&str>) -> Result<FoundSong, String> {
+        let h = path.trim_start_matches("music/").trim_end_matches(".flac").to_string();
+        Ok(FoundSong {
+            hash: h.clone(),
+            info: SongInfo { path: PathBuf::from(format!("/lib/{h}.flac")), bpm: 124.0, downbeat_sec: 0.5, duration_sec: 120.0 },
+        })
+    }
+
+    #[test]
+    fn a_combined_file_becomes_a_clip_of_the_transition_it_plays_in() {
+        let src = r#"
+track a "music/a.flac" { bpm = 124 downbeat = 0.5s }
+track r "combined/combined_a_b.flac" { bpm = 124 downbeat = 0s lufs = -14.00 }
+track b "music/b.flac" { bpm = 124 downbeat = 0.5s }
+timeline {
+  play a on deck A at 0b {
+    cue_in = 0b
+    duration = 96b
+    ramp fader from 100% at 80b to 0% at 96b
+  }
+  play r on deck B at 80b {
+    cue_in = 0b
+    duration = 24b
+    set eq.low = 0% at 4b
+  }
+  play b on deck A at 104b { cue_in = 0b duration = 64b }
+}
+"#;
+        let imported = import_mix(src, "imported", &mut find).unwrap();
+        let order: Vec<&str> = imported.setlist.entries.iter().map(|e| e.hash.as_str()).collect();
+        assert_eq!(order, vec!["a", "b"], "the rendered file is not a song of the set");
+        let t = &imported.transitions[0];
+        assert_eq!(t.length, -8.0, "a stops 8 beats before b comes in");
+        assert_eq!(t.clips.len(), 1);
+        let c = &t.clips[0];
+        assert_eq!((c.file.as_str(), c.start, c.cue, c.duration), ("combined_a_b.flac", -24.0, 0.0, 24.0));
+        assert_eq!(c.effects, vec!["set eq.low = 0% at -20b"]);
+        // a's fade lies over the clip, before the gap: it is part of the transition.
+        assert_eq!(t.from_effects, vec!["ramp fader from 100% at -24b to 0% at -8b"]);
+        assert!(imported.notes.is_empty(), "{:?}", imported.notes);
+        assert!(t.problems().is_empty(), "{:?}", t.problems());
+    }
+
+    #[test]
+    fn overlaps_become_transitions_and_the_rest_is_reported() {
+        let imported = import_mix(MIX, "imported", &mut find).unwrap();
+        let set = &imported.setlist;
+        let order: Vec<&str> = set.entries.iter().map(|e| e.hash.as_str()).collect();
+        assert_eq!(order, vec!["a", "b", "c"], "b's two parts are one song");
+        assert_eq!(set.fx, vec![("riser_style".to_string(), "2".to_string())]);
+        assert_eq!(set.output, vec![("sample_rate".to_string(), "44100".to_string())]);
+        // The tempo ramps across the whole overlap, as v1's automatic ramp did.
+        let tempo = &imported.transitions[0].tempo;
+        assert_eq!((tempo.start, tempo.end), (0.0, 32.0));
+
+        let ab = &imported.transitions[0];
+        assert_eq!((ab.exit, ab.entry, ab.length), (64.0, -4.0, 32.0));
+        assert_eq!(ab.from_effects, vec!["ramp fader from 100% at 16b to 0% at 32b curve s_curve"]);
+        assert_eq!(ab.to_effects, vec!["ramp fader from 0% at 0b to 100% at 16b"]);
+        // b stops at mix beat 224, c comes in at 240: a 16-beat gap, kept.
+        let bc = &imported.transitions[1];
+        assert_eq!((bc.exit, bc.length), (172.0, -16.0));
+        assert_eq!(set.entries[0].out, JointChoice::Transition(ab.id.clone()));
+
+        let notes = imported.notes.join("\n");
+        assert!(notes.contains("set eq.high = 50% at 8b"), "{notes}");
+        assert!(notes.contains("set crossfader = 50% at 10b"), "{notes}");
+        // b's grid differs from the library's; c declared only its bpm.
+        let fixed: Vec<(&str, f64, f64)> = imported.grids.iter().map(|(h, g)| (h.as_str(), g.bpm, g.downbeat_sec)).collect();
+        assert_eq!(fixed, vec![("b", 126.0, 0.2), ("c", 128.0, 0.5)]);
+        // Tempo: 124 for a, 126 for b (target_bpm), 124 for c (initial).
+        let bpms: Vec<Option<f64>> = set.entries.iter().map(|e| e.bpm.map(|b| (b * 100.0).round() / 100.0)).collect();
+        assert_eq!(bpms, vec![Some(124.0), Some(126.0), Some(124.0)]);
+        for t in &imported.transitions {
+            assert!(t.problems().is_empty(), "{:?}", t.problems());
+        }
+    }
+}
