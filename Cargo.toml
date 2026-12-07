@@ -33,6 +33,7 @@ blake3 = "1.8"
 cpal = "0.18"
 clap = { version = "4.6", features = ["derive"] }
 tempfile = "3"
+proptest = "1"
 
 # block 0.1.6 (reached via stem splitting's wgpu → metal) has code a future Rust will reject;
 # this copy fixes it. See vendor/block/PATCHED.md, and remove it once wgpu no longer uses metal.

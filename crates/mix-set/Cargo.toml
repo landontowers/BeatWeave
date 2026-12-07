@@ -11,4 +11,5 @@ mix-dsl = { path = "../mix-dsl" }
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true

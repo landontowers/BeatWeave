@@ -1,0 +1,286 @@
+import { afterEach, describe, expect, test } from 'vitest';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+
+import type { ProjectSnapshot, SetlistEdit, SetlistView } from '../src/ipc/types';
+import { projectStore } from '../src/stores/project.svelte';
+import { setlistStore } from '../src/stores/setlist.svelte';
+
+function makeSnapshot(scriptPath: string, scriptText = 'initial script'): ProjectSnapshot {
+  return {
+    script_path: scriptPath,
+    script_text: scriptText,
+    compiled: {
+      sample_rate: 48000,
+      target_lufs: -14,
+      true_peak_ceiling_db: -1,
+      tempo_mode: 'AutoCrossfade',
+      initial_bpm: 120,
+      default_echo_beats: 1,
+      fx_defaults: {
+        gate_rate_beats: 0.5,
+        gate_duty: 0.5,
+        roll_beats: 0.25,
+        crush_bits: 8,
+        crush_downsample: 2,
+        drive_amount: 0.5,
+        flanger_rate_hz: 0.4,
+        flanger_feedback: 0.5,
+        phaser_rate_hz: 0.4,
+        phaser_feedback: 0.5,
+        chorus_rate_hz: 0.8,
+        chorus_depth_ms: 6,
+        duck_rate_beats: 1,
+        duck_release: 0.5,
+        autopan_rate_beats: 2,
+        tremolo_rate_beats: 0.5,
+        echo_beats: 1,
+        echo_feedback: 0.5,
+        echo_damping: 0.4,
+        reverb_size: 0.7,
+        reverb_damping: 0.5,
+        shimmer_beats: 4,
+        shimmer_feedback: 0.6,
+        riser_res: 2,
+        riser_style: 0,
+        riser_pitch: 0,
+        riser_range: 12,
+        lpf_res: 0.7,
+        hpf_res: 0.7,
+      },
+      decks: ['A', 'B'],
+      fx_buses: ['F1'],
+      tracks: {},
+      placements: [],
+      automations: [],
+      markers: [],
+    },
+  };
+}
+
+function makeSetlist(overrides: Partial<SetlistView> = {}): SetlistView {
+  return {
+    path: '/sets/s.set',
+    name: 'Friday Set',
+    master_bpm: null,
+    total_beats: 512,
+    total_sec: 256,
+    songs: [
+      {
+        uid: 1,
+        hash: 'aa',
+        file: 'aa.flac',
+        path: '/music/aa.flac',
+        title: 'Song A',
+        artist: null,
+        found: true,
+        rendered: false,
+        bpm: 120,
+        body_bpm: 120,
+        bpm_override: null,
+        deck: 'A',
+        start_beat: 0,
+        start_sec: 0,
+        duration_beats: 256,
+        duration_sec: 128,
+      },
+      {
+        uid: 2,
+        hash: 'bb',
+        file: 'bb.flac',
+        path: '/music/bb.flac',
+        title: 'Song B',
+        artist: null,
+        found: true,
+        rendered: false,
+        bpm: 120,
+        body_bpm: 120,
+        bpm_override: null,
+        deck: 'B',
+        start_beat: 240,
+        start_sec: 120,
+        duration_beats: 256,
+        duration_sec: 128,
+      },
+    ],
+    joints: [
+      {
+        from_uid: 1,
+        to_uid: 2,
+        kind: 'auto',
+        choice: 'resolve',
+        pinned_id: null,
+        transition: {
+          id: 't1',
+          name: 'Auto',
+          length: 16,
+          exit: 240,
+          entry: 0,
+          is_default: false,
+          revision: 1,
+          effects: 0,
+          clips: 0,
+        },
+        at_beat: 240,
+        at_sec: 120,
+        variants: [],
+      },
+    ],
+    warnings: [],
+    error: null,
+    can_undo: false,
+    can_redo: false,
+    editing: null,
+    ...overrides,
+  };
+}
+
+function resetStores() {
+  setlistStore.setlist = null;
+  setlistStore.notes = [];
+  setlistStore.error = null;
+  setlistStore.busy = null;
+  setlistStore.replacingUid = null;
+  setlistStore.view = 'setlist';
+  projectStore.snapshot = null;
+  projectStore.undoStack = [];
+  projectStore.redoStack = [];
+  projectStore.isPlaying = false;
+  projectStore.isPaused = false;
+  projectStore.error = null;
+}
+
+describe('setlistStore', () => {
+  afterEach(() => {
+    clearMocks();
+    resetStores();
+  });
+
+  test('switching between transition editor and set view stops playback and restores undo/redo history', async () => {
+    resetStores();
+    const editing = {
+      setlist: '/sets/s.set',
+      from_uid: 1,
+      to_uid: 2,
+      kind: 'auto' as const,
+      name: 'Auto',
+      id: 't1',
+      workspace: '/ws/tr.mix',
+    };
+    const calls: string[] = [];
+    let currentWsScript = 'initial script';
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      calls.push(cmd);
+      if (cmd === 'setlist_open') return makeSetlist({ editing });
+      if (cmd === 'setlist_preview') return '/sets/preview.mix';
+      if (cmd === 'open_project') {
+        const path = String(a.path);
+        return makeSnapshot(path, path === '/ws/tr.mix' ? currentWsScript : 'preview script');
+      }
+      if (cmd === 'update_script_text') {
+        currentWsScript = String(a.text);
+        return makeSnapshot('/ws/tr.mix', currentWsScript);
+      }
+      if (cmd === 'stop_playback') return undefined;
+      return null;
+    });
+
+    await setlistStore.open('/sets/s.set');
+    expect(setlistStore.view).toBe('setlist');
+
+    // Enter transition editor and record an edit on the undo stack.
+    await setlistStore.show('transition');
+    expect(setlistStore.view).toBe('transition');
+    expect(projectStore.snapshot?.script_path).toBe('/ws/tr.mix');
+
+    await projectStore.updateScript('edited v2', true);
+    expect(projectStore.undoStack).toEqual(['initial script']);
+    expect(projectStore.redoStack).toEqual([]);
+
+    // Simulate active transition playback, then leave editor to inspect the whole set.
+    projectStore.isPlaying = true;
+    await setlistStore.show('set');
+    expect(calls).toContain('stop_playback');
+    expect(setlistStore.view).toBe('set');
+    expect(projectStore.snapshot?.script_path).toBe('/sets/preview.mix');
+    expect(projectStore.isPlaying).toBe(false);
+
+    // Return to the transition editor: workspace script and undo stack are restored.
+    await setlistStore.show('transition');
+    expect(setlistStore.view).toBe('transition');
+    expect(projectStore.snapshot?.script_path).toBe('/ws/tr.mix');
+    expect(projectStore.snapshot?.script_text).toBe('edited v2');
+    expect(projectStore.undoStack).toEqual(['initial script']);
+    expect(projectStore.redoStack).toEqual([]);
+  });
+
+  test('edits execute sequentially through the store queue so older calls never overwrite newer ones', async () => {
+    resetStores();
+    const seenNames: string[] = [];
+    let releaseFirst: ((v: SetlistView) => void) | null = null;
+
+    mockIPC((cmd, args) => {
+      if (cmd !== 'setlist_edit') return null;
+      const edit = (args as { edit: SetlistEdit }).edit;
+      if (edit.kind === 'rename') {
+        seenNames.push(edit.name);
+        if (edit.name === 'First') {
+          return new Promise<SetlistView>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return makeSetlist({ name: edit.name });
+      }
+      return makeSetlist();
+    });
+
+    const firstDone = setlistStore.edit({ kind: 'rename', name: 'First' });
+    const secondDone = setlistStore.edit({ kind: 'rename', name: 'Second' });
+
+    // Give microtasks time to schedule: the queue must hold the second edit until the first settles.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(seenNames).toEqual(['First']);
+    expect(releaseFirst).not.toBeNull();
+    expect(setlistStore.busy).not.toBeNull();
+
+    releaseFirst!(makeSetlist({ name: 'First' }));
+    await Promise.all([firstDone, secondDone]);
+
+    expect(seenNames).toEqual(['First', 'Second']);
+    expect(setlistStore.setlist?.name).toBe('Second');
+    expect(setlistStore.busy).toBeNull();
+  });
+
+  test('failed edits record error and clear busy, while open clears stale notes and replacingUid', async () => {
+    resetStores();
+    setlistStore.notes = ['Stale note'];
+    setlistStore.replacingUid = 99;
+
+    mockIPC((cmd, args) => {
+      if (cmd === 'setlist_open') return makeSetlist();
+      if (cmd === 'setlist_edit') {
+        const edit = (args as { edit: SetlistEdit }).edit;
+        if (edit.kind === 'rename' && edit.name === 'Bad') {
+          throw 'disk full';
+        }
+        return makeSetlist({ name: edit.kind === 'rename' ? edit.name : 'Recovered' });
+      }
+      return null;
+    });
+
+    await setlistStore.open('/sets/s.set');
+    expect(setlistStore.notes).toEqual([]);
+    expect(setlistStore.replacingUid).toBeNull();
+
+    await setlistStore.edit({ kind: 'rename', name: 'Bad' });
+    expect(setlistStore.error).toContain('disk full');
+    expect(setlistStore.busy).toBeNull();
+
+    // Queue remains healthy for subsequent edits.
+    await setlistStore.edit({ kind: 'rename', name: 'Recovered' });
+    expect(setlistStore.error).toBeNull();
+    expect(setlistStore.setlist?.name).toBe('Recovered');
+  });
+});

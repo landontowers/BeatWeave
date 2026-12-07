@@ -1302,7 +1302,7 @@ pub(crate) fn transition_delete_impl(v2: &V2State, app: &dyn AppAccess, id: Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct FakeLibrary {
@@ -1692,5 +1692,16 @@ mod tests {
         lib.play("/elsewhere/other.mix", 100.0);
         setlist_edit_impl(&v2, &lib, SetlistEdit::Remove { uid: 1 }).unwrap();
         assert_eq!(lib.published(), 2);
+    }
+
+    pub(crate) fn sample_setlist_view_with_editing() -> serde_json::Value {
+        let (tmp, v2, lib) = setup("contract-view");
+        let path = tmp.path().join("t.set").to_string_lossy().into_owned();
+        setlist_open_impl(&v2, &lib, path.clone()).unwrap();
+        transition_edit_impl(&v2, &lib, 0).unwrap();
+        transition_save_impl(&v2, &lib, Some("Alt".into())).unwrap();
+        transition_edit_impl(&v2, &lib, 0).unwrap();
+        let view = setlist_open_impl(&v2, &lib, path).unwrap();
+        serde_json::to_value(view).unwrap()
     }
 }

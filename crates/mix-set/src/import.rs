@@ -614,4 +614,137 @@ timeline {
             assert!(t.problems().is_empty(), "{:?}", t.problems());
         }
     }
+
+    #[test]
+    fn an_imported_mix_places_its_songs_and_tempo_where_the_mix_did() {
+        let tech_house = include_str!("../../../examples/TechHouseSpotifyMix.mix");
+        let first_mix = include_str!("../../../examples/first.mix");
+        let combined = r#"
+track a "music/a.flac" { bpm = 124 downbeat = 0.5s }
+track r "combined/combined_a_b.flac" { bpm = 124 downbeat = 0s lufs = -14.00 }
+track b "music/b.flac" { bpm = 124 downbeat = 0.5s }
+timeline {
+  play a on deck A at 0b {
+    cue_in = 0b
+    duration = 96b
+    ramp fader from 100% at 80b to 0% at 96b
+  }
+  play r on deck B at 80b {
+    cue_in = 0b
+    duration = 24b
+    set eq.low = 0% at 4b
+  }
+  play b on deck A at 104b { cue_in = 0b duration = 64b }
+}
+"#;
+
+        for (label, src) in [("MIX", MIX), ("COMBINED", combined), ("first.mix", first_mix), ("TechHouse", tech_house)]
+        {
+            let v1 = mix_dsl::compile_script(&mix_dsl::parse_script(src).unwrap(), &HashMap::new()).unwrap();
+            let mut finder = |path: &str, _hash: Option<&str>| -> Result<FoundSong, String> {
+                let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                let hash = name.trim_end_matches(".flac").to_string();
+                let track = v1.tracks.values().find(|t| t.path.to_string_lossy() == path);
+                Ok(FoundSong {
+                    hash,
+                    info: SongInfo {
+                        path: PathBuf::from(path),
+                        bpm: track.map_or(124.0, |t| t.beatgrid.bpm),
+                        downbeat_sec: track.map_or(0.0, |t| t.beatgrid.first_downbeat_sec),
+                        duration_sec: 600.0,
+                    },
+                })
+            };
+            let imported = import_mix(src, label, &mut finder).unwrap();
+            let mut songs = HashMap::new();
+            for entry in &imported.setlist.entries {
+                let grid = imported.grids.iter().find(|(h, _)| h == &entry.hash).map(|(_, g)| g);
+                let matching_track = v1
+                    .tracks
+                    .values()
+                    .find(|t| t.path.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == entry.file));
+                songs.insert(
+                    entry.hash.clone(),
+                    SongInfo {
+                        path: PathBuf::from(&entry.file),
+                        bpm: grid.map(|g| g.bpm).or_else(|| matching_track.map(|t| t.beatgrid.bpm)).unwrap_or(124.0),
+                        downbeat_sec: grid
+                            .map(|g| g.downbeat_sec)
+                            .or_else(|| matching_track.map(|t| t.beatgrid.first_downbeat_sec))
+                            .unwrap_or(0.0),
+                        duration_sec: 600.0,
+                    },
+                );
+            }
+            let store = crate::store::TransitionStore::in_memory(imported.transitions.clone());
+            let compiled = crate::compile::compile_setlist(&imported.setlist, &store, &songs).unwrap();
+            let v2 =
+                mix_dsl::compile_script(&mix_dsl::parse_script(&compiled.script).unwrap(), &HashMap::new()).unwrap();
+
+            let strict_timings = label != "TechHouse";
+            let v1_t0 = v1
+                .placements
+                .iter()
+                .map(|p| v1.tempo_map.beat_to_seconds(p.set_start_beat))
+                .fold(f64::INFINITY, f64::min);
+            for p in v1.placements.iter().filter(|p| {
+                v1.tracks.get(&p.track_id).is_some_and(|t| {
+                    let s = t.path.to_string_lossy();
+                    !s.contains("combined/combined_") && !s.contains("bounce_")
+                })
+            }) {
+                let p_file =
+                    v1.tracks.get(&p.track_id).and_then(|t| t.path.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+                let p_start_sec = v1.tempo_map.beat_to_seconds(p.set_start_beat);
+                let p_end_sec = v1.tempo_map.beat_to_seconds(p.set_start_beat + p.duration_beats);
+                let rel_start = p_start_sec - v1_t0;
+                let rel_end = p_end_sec - v1_t0;
+                let match_v2 = v2.placements.iter().find(|q| {
+                    let q_file = v2
+                        .tracks
+                        .get(&q.track_id)
+                        .and_then(|t| t.path.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let q_start_sec = v2.tempo_map.beat_to_seconds(q.set_start_beat);
+                    let q_end_sec = v2.tempo_map.beat_to_seconds(q.set_start_beat + q.duration_beats);
+                    if q_file != p_file {
+                        return false;
+                    }
+                    if strict_timings {
+                        q_start_sec <= rel_start + 0.05 && q_end_sec >= rel_end - 0.05
+                    } else {
+                        q_start_sec < rel_end && rel_start < q_end_sec
+                    }
+                });
+                let Some(q) = match_v2 else {
+                    // Repeated loop slices dropped on import must be surfaced in `imported.notes`.
+                    assert!(
+                        !strict_timings && !imported.notes.is_empty(),
+                        "{label}: placement '{}' [{rel_start:.3}s..{rel_end:.3}s] missing from imported setlist",
+                        p.track_id,
+                    );
+                    continue;
+                };
+                if strict_timings {
+                    let mid_v1_beat = p.set_start_beat + p.duration_beats * 0.5;
+                    let overlapped = v1.placements.iter().any(|o| {
+                        o.id != p.id
+                            && mid_v1_beat >= o.set_start_beat
+                            && mid_v1_beat <= o.set_start_beat + o.duration_beats
+                    });
+                    if !overlapped {
+                        let bpm_v1 = v1.tempo_map.bpm_at_beat(mid_v1_beat);
+                        let mid_v2_beat = q.set_start_beat + q.duration_beats * 0.5;
+                        let bpm_v2 = v2.tempo_map.bpm_at_beat(mid_v2_beat);
+                        assert!(
+                            (bpm_v1 - bpm_v2).abs() < 0.2,
+                            "{label}: body tempo mismatch for '{}': v1={bpm_v1} vs v2={bpm_v2}",
+                            p.track_id
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

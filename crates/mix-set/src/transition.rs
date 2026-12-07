@@ -552,4 +552,75 @@ pub(crate) mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 15);
     }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn safe_text() -> impl Strategy<Value = String> {
+            "[A-Za-z0-9 _\\-#]{1,16}".prop_map(|s| s.trim().to_string()).prop_filter("nonempty", |s| !s.is_empty())
+        }
+
+        fn transition_strat() -> impl Strategy<Value = Transition> {
+            (
+                safe_text(),
+                1_u32..=10,
+                proptest::bool::ANY,
+                100_u16..=150,
+                100_u16..=150,
+                16_u16..=128,
+                -8_i16..=8,
+                8_u16..=32,
+                proptest::bool::ANY,
+                proptest::bool::ANY,
+            )
+                .prop_map(|(name, rev, is_default, b_from, b_to, exit, entry, len, scurve, has_stem)| {
+                    let mid = len / 2;
+                    Transition {
+                        id: "tr_prop01".into(),
+                        name,
+                        revision: rev,
+                        is_default,
+                        from: song("aaa", "a.flac", f64::from(b_from)),
+                        to: song("bbb", "b.flac", f64::from(b_to)),
+                        exit: f64::from(exit),
+                        entry: f64::from(entry),
+                        length: f64::from(len),
+                        tempo: TempoChange {
+                            start: 0.0,
+                            end: f64::from(len),
+                            curve: if scurve { TempoCurve::SCurve } else { TempoCurve::Linear },
+                        },
+                        fx: vec![("riser_style".into(), "1".into())],
+                        from_effects: vec![format!("ramp fader from 100% at {mid}b to 0% at {len}b")],
+                        to_effects: vec![format!("ramp fader from 0% at 0b to 100% at {mid}b")],
+                        stems: if has_stem {
+                            vec![Lane {
+                                side: Side::To,
+                                stem: StemKind::Vocals,
+                                effects: vec!["set fader = 0% at 0b".into()],
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        clips: Vec::new(),
+                    }
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn generated_transitions_round_trip(t in transition_strat()) {
+                let text = t.to_text();
+                let back = Transition::parse(&text).unwrap();
+                prop_assert!(back.same_as(&t), "drift:\n{}\n---\n{}", back.to_text(), text);
+            }
+        }
+    }
 }

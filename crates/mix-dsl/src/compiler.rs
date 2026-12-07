@@ -1816,4 +1816,177 @@ mod tests {
         assert!(crate::song_edit::add_effect_keyframe(ramp_only, &mix, "A", 16.0, "tempo", "124").is_err());
         assert!(crate::song_edit::add_effect_keyframe(ramp_only, &mix, "A", 40.0, "tempo", "130").is_ok());
     }
+
+    #[test]
+    fn compiler_rejects_deep_nesting_recursion_and_template_blowup_quickly() {
+        // CORE-1: self-recursive and deep template chains fail cleanly instead of overflowing stack.
+        let recursive = r#"
+template loop_a() {
+  apply loop_a()
+}
+timeline {
+  at 0b { apply loop_a() }
+}
+"#;
+        assert!(compile_script(&parse_script(recursive).unwrap(), &HashMap::new()).is_err());
+
+        // Deep call chain (> 16 template depth).
+        let mut chain = String::new();
+        for i in 0..20 {
+            if i == 19 {
+                chain.push_str(&format!("template t{i}() {{ set deck[A].fader = 100% at +0b }}\n"));
+            } else {
+                chain.push_str(&format!("template t{i}() {{ apply t{}() }}\n", i + 1));
+            }
+        }
+        chain.push_str("timeline { at 0b { apply t0() } }\n");
+        assert!(compile_script(&parse_script(&chain).unwrap(), &HashMap::new()).is_err());
+
+        // SEC-2: deeply nested parenthesized expressions (> 64 levels) fail cleanly in parser.
+        let deep_expr = format!("set {{ initial_bpm = {}120{} }}", "(".repeat(80), ")".repeat(80));
+        assert!(parse_script(&deep_expr).is_err());
+
+        // SEC-4: exponential template fanout is bounded cleanly well under a second.
+        let mut exp = String::from("template e0() { set deck[A].fader = 100% at +0b }\n");
+        for i in 1..=22 {
+            exp.push_str(&format!("template e{i}() {{ apply e{}()\n  apply e{}() }}\n", i - 1, i - 1));
+        }
+        exp.push_str("timeline { at 0b { apply e22() } }\n");
+        let start = std::time::Instant::now();
+        let res = compile_script(&parse_script(&exp).unwrap(), &HashMap::new());
+        assert!(res.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "fanout took {:?}", start.elapsed());
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum TempoStmt {
+            Set { beat: f64, bpm: f64 },
+            Ramp { b0: f64, b1: f64, bpm0: f64, bpm1: f64, scurve: bool },
+        }
+
+        fn tempo_stmt() -> impl Strategy<Value = TempoStmt> {
+            prop_oneof![
+                (0_u16..=64, 40_u16..=200).prop_map(|(b, bpm)| TempoStmt::Set { beat: b as f64, bpm: bpm as f64 }),
+                (0_u16..=56, 1_u16..=16, 40_u16..=200, 40_u16..=200, proptest::bool::ANY).prop_map(
+                    |(b0, len, bpm0, bpm1, scurve)| TempoStmt::Ramp {
+                        b0: b0 as f64,
+                        b1: (b0 + len) as f64,
+                        bpm0: bpm0 as f64,
+                        bpm1: bpm1 as f64,
+                        scurve,
+                    }
+                ),
+            ]
+        }
+
+        #[derive(Clone, Debug)]
+        enum ScriptPiece {
+            Fade { at: u16, end: u16, scurve: bool },
+            EqCut { at: u16, pct: u16 },
+            UseTpl { at: u16, level: u16 },
+            BadRef { at: u16 },
+        }
+
+        fn grammar_script() -> impl Strategy<Value = String> {
+            (
+                100_u16..=150,
+                proptest::collection::vec(
+                    prop_oneof![
+                        (0_u16..=12, 1_u16..=8, proptest::bool::ANY)
+                            .prop_map(|(a, d, s)| ScriptPiece::Fade { at: a, end: a + d, scurve: s }),
+                        (0_u16..=16, 0_u16..=100).prop_map(|(a, p)| ScriptPiece::EqCut { at: a, pct: p }),
+                        (0_u16..=16, 0_u16..=100).prop_map(|(a, l)| ScriptPiece::UseTpl { at: a, level: l }),
+                        (0_u16..=16).prop_map(|a| ScriptPiece::BadRef { at: a }),
+                    ],
+                    0..=8,
+                ),
+            )
+                .prop_map(|(bpm, pieces)| {
+                    let mut out = format!(
+                        "set {{\n  initial_bpm = {bpm}\n}}\n\
+                         track t \"t.flac\" {{ bpm = {bpm} }}\n\
+                         template inner(v = 50) {{ set deck[A].eq.mid = v% at +0b }}\n\
+                         template outer(d = A, x = 50) {{ apply inner(v = x)\n  ramp deck[d].fader from 0% at +0b to (100 - 0)% at +(2 * 2)b }}\n\
+                         timeline {{\n  play t on deck A at 0b {{\n    duration = 32b\n"
+                    );
+                    for p in &pieces {
+                        match p {
+                            ScriptPiece::Fade { at, end, scurve } => {
+                                let c = if *scurve { " curve s_curve" } else { "" };
+                                out.push_str(&format!("    ramp fader from 0% at {at}b to 100% at {end}b{c}\n"));
+                            }
+                            ScriptPiece::EqCut { at, pct } => {
+                                out.push_str(&format!("    set eq.low = {pct}% at {at}b\n"));
+                            }
+                            ScriptPiece::UseTpl { .. } | ScriptPiece::BadRef { .. } => {}
+                        }
+                    }
+                    out.push_str("  }\n");
+                    for p in &pieces {
+                        match p {
+                            ScriptPiece::UseTpl { at, level } => {
+                                out.push_str(&format!("  at {at}b {{ apply outer(d = A, x = {level}) }}\n"));
+                            }
+                            ScriptPiece::BadRef { at } => {
+                                out.push_str(&format!("  at {at}b {{ set deck[Z].eq.low = 50% at +0b }}\n"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push_str("}\n");
+                    out
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 48,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn tempo_statements_compile_to_strictly_increasing_time(
+                stmts in proptest::collection::vec(tempo_stmt(), 1..=6),
+            ) {
+                let mut src = String::from("set { initial_bpm = 120.0 }\ntimeline {\n");
+                for st in stmts {
+                    match st {
+                        TempoStmt::Set { beat, bpm } => src.push_str(&format!("  set tempo = {bpm} at {beat}b\n")),
+                        TempoStmt::Ramp { b0, b1, bpm0, bpm1, scurve } => {
+                            let c = if scurve { " curve s_curve" } else { "" };
+                            src.push_str(&format!("  ramp tempo from {bpm0} at {b0}b to {bpm1} at {b1}b{c}\n"));
+                        }
+                    }
+                }
+                src.push_str("}\n");
+                let Ok(ast) = parse_script(&src) else {
+                    prop_assert!(false, "generated script failed to parse:\n{src}");
+                    unreachable!();
+                };
+                if let Ok(mix) = compile_script(&ast, &HashMap::new()) {
+                    let mut prev = -1.0_f64;
+                    for step in 0..=256 {
+                        let beat = step as f64 * 0.25;
+                        let sec = mix.tempo_map.beat_to_seconds(beat);
+                        prop_assert!(sec > prev, "non-monotonic tempo map at beat {beat} in:\n{src}");
+                        prev = sec;
+                    }
+                }
+            }
+
+            #[test]
+            fn generated_grammar_scripts_never_panic_or_hang(src in grammar_script()) {
+                let t0 = std::time::Instant::now();
+                if let Ok(ast) = parse_script(&src) {
+                    let _ = compile_script(&ast, &HashMap::new());
+                }
+                prop_assert!(t0.elapsed() < std::time::Duration::from_secs(1), "slow compile on:\n{src}");
+            }
+        }
+    }
 }

@@ -548,4 +548,103 @@ mod tests {
         ]);
         assert!(gap.is_err());
     }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn curve_strategy() -> impl Strategy<Value = TempoCurveKind> {
+            prop_oneof![
+                Just(TempoCurveKind::Linear),
+                Just(TempoCurveKind::SCurve),
+                (1.0_f64..=4.0_f64).prop_map(TempoCurveKind::SCurveWeighted),
+            ]
+        }
+
+        fn contiguous_chain() -> impl Strategy<Value = Vec<TempoSegment>> {
+            proptest::collection::vec((8_u16..=48, 60.0_f64..=180.0_f64, 60.0_f64..=180.0_f64, curve_strategy()), 1..=4)
+                .prop_map(|specs| {
+                    let mut segs = Vec::with_capacity(specs.len() + 1);
+                    let mut cursor = 0.0;
+                    for (quarters, b0, b1, curve) in specs {
+                        let len = quarters as f64 * 0.25;
+                        let end = cursor + len;
+                        segs.push(TempoSegment {
+                            start_beat: cursor,
+                            end_beat: Some(end),
+                            start_bpm: b0,
+                            end_bpm: b1,
+                            curve,
+                        });
+                        cursor = end;
+                    }
+                    let tail_bpm = segs.last().map_or(120.0, |s| s.end_bpm);
+                    segs.push(TempoSegment {
+                        start_beat: cursor,
+                        end_beat: None,
+                        start_bpm: tail_bpm,
+                        end_bpm: tail_bpm,
+                        curve: TempoCurveKind::Linear,
+                    });
+                    segs
+                })
+        }
+
+        fn broken_chain() -> impl Strategy<Value = Vec<TempoSegment>> {
+            (2.0_f64..=24.0_f64, 40.0_f64..=200.0_f64, 40.0_f64..=200.0_f64, proptest::bool::ANY, 0.01_f64..=4.0_f64)
+                .prop_map(|(len, b0, b1, is_gap, delta)| {
+                    let second_start = if is_gap { len + delta } else { (len - delta.min(len * 0.5)).max(0.1) };
+                    vec![
+                        TempoSegment {
+                            start_beat: 0.0,
+                            end_beat: Some(len),
+                            start_bpm: b0,
+                            end_bpm: b1,
+                            curve: TempoCurveKind::Linear,
+                        },
+                        TempoSegment {
+                            start_beat: second_start,
+                            end_beat: None,
+                            start_bpm: b1,
+                            end_bpm: b1,
+                            curve: TempoCurveKind::Linear,
+                        },
+                    ]
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn time_is_the_integral_of_sixty_over_bpm(segs in contiguous_chain()) {
+                let tm = TempoMap::from_segments(segs.clone()).unwrap();
+                let end = segs.last().unwrap().start_beat + 8.0;
+                let h = 1.0 / 256.0;
+                let f = |b: f64| 60.0 / tm.bpm_at_beat(b);
+                let mut t = 0.0;
+                let mut b = 0.0;
+                let mut prev_t = -1.0;
+                while b + h <= end {
+                    let f_end = 60.0 / tm.bpm_at_beat((b + h - 1e-12).max(b));
+                    t += h / 6.0 * (f(b) + 4.0 * f(b + h * 0.5) + f_end);
+                    b += h;
+                    let mapped = tm.beat_to_seconds(b);
+                    prop_assert!(mapped > prev_t, "non-monotonic time at beat {b}: {mapped} <= {prev_t}");
+                    prev_t = mapped;
+                    prop_assert!((mapped - t).abs() < 1e-4, "integral mismatch at {b}: {mapped} vs {t}");
+                    prop_assert!((tm.seconds_to_beat(mapped) - b).abs() < 1e-6);
+                }
+            }
+
+            #[test]
+            fn overlapping_or_gapped_segments_are_rejected(segs in broken_chain()) {
+                prop_assert!(TempoMap::from_segments(segs).is_err());
+            }
+        }
+    }
 }

@@ -9,3 +9,6 @@ license.workspace = true
 mix-types = { path = "../mix-types" }
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

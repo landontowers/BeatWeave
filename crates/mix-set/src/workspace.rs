@@ -894,4 +894,135 @@ mod tests {
         let err = read_workspace(&full, &saved, &set.fx, &songs, files).unwrap_err().to_string();
         assert!(err.contains("decks C and D are both busy") && err.contains("c.flac (deck A, beat 41b)"), "{err}");
     }
+
+    #[test]
+    fn every_kind_of_transition_survives_the_editor_matrix() {
+        use crate::transition::{TempoChange, TempoCurve};
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            label: &'static str,
+            bpm: (f64, f64),
+            downbeat: f64,
+            entry: f64,
+            master_bpm: Option<f64>,
+            tempo: TempoChange,
+            with_stems: bool,
+        }
+
+        let cases = [
+            Case {
+                label: "baseline",
+                bpm: (120.0, 120.0),
+                downbeat: 0.5,
+                entry: 0.0,
+                master_bpm: None,
+                tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
+                with_stems: false,
+            },
+            Case {
+                label: "differing_bpms",
+                bpm: (120.0, 128.0),
+                downbeat: 0.5,
+                entry: 0.0,
+                master_bpm: None,
+                tempo: TempoChange { start: 4.0, end: 12.0, curve: TempoCurve::SCurve },
+                with_stems: false,
+            },
+            Case {
+                label: "tempo_cut",
+                bpm: (120.0, 128.0),
+                downbeat: 0.337,
+                entry: -4.0,
+                master_bpm: None,
+                tempo: TempoChange { start: 8.0, end: 8.0, curve: TempoCurve::SCurve },
+                with_stems: false,
+            },
+            Case {
+                label: "linear_ramp_same_bpm",
+                bpm: (124.0, 124.0),
+                downbeat: 0.25,
+                entry: 0.0,
+                master_bpm: None,
+                tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::Linear },
+                with_stems: false,
+            },
+            Case {
+                label: "master_bpm_and_offset",
+                bpm: (120.0, 128.0),
+                downbeat: 0.337,
+                entry: -6.0,
+                master_bpm: Some(126.0),
+                tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
+                with_stems: false,
+            },
+            Case {
+                label: "with_stems",
+                bpm: (120.0, 126.0),
+                downbeat: 0.5,
+                entry: 0.0,
+                master_bpm: None,
+                tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
+                with_stems: true,
+            },
+        ];
+
+        with_files(|files| {
+            for case in cases {
+                let mut songs = library();
+                songs.get_mut("a").unwrap().bpm = case.bpm.0;
+                songs.get_mut("a").unwrap().downbeat_sec = case.downbeat;
+                songs.get_mut("b").unwrap().bpm = case.bpm.1;
+                songs.get_mut("b").unwrap().downbeat_sec = case.downbeat;
+
+                let mut saved = sample("tr_ab", "a", "b");
+                saved.from.bpm = case.bpm.0;
+                saved.from.downbeat_sec = case.downbeat;
+                saved.to.bpm = case.bpm.1;
+                saved.to.downbeat_sec = case.downbeat;
+                saved.entry = case.entry;
+                saved.tempo = case.tempo.clone();
+                if !case.with_stems {
+                    saved.stems.clear();
+                }
+
+                let mut set = Setlist::new("t");
+                set.master_bpm = case.master_bpm;
+                set.insert(0, "a", "a.flac");
+                set.insert(1, "b", "b.flac");
+
+                let store = TransitionStore::in_memory(vec![saved.clone()]);
+                let compiled_before = compile_setlist(&set, &store, &songs).unwrap();
+                let src = transition_workspace(&set, &compiled_before, 0, &songs, files.media).unwrap();
+                let back = read_workspace(&src, &saved, &set.fx, &songs, files).unwrap();
+                assert!(
+                    Transition::parse(&back.transition.to_text()).is_ok(),
+                    "{}: unparseable transition",
+                    case.label
+                );
+
+                // Compare compiled automations & placements rather than text so CORE-14 stem
+                // normalization (`stem to vocals` -> `set stem.vocals`) stays verified.
+                let store_after = TransitionStore::in_memory(vec![back.transition.clone()]);
+                let compiled_after = compile_setlist(&set, &store_after, &songs).unwrap();
+                let mix_before =
+                    mix_dsl::compile_script(&mix_dsl::parse_script(&compiled_before.script).unwrap(), &HashMap::new())
+                        .unwrap();
+                let mix_after =
+                    mix_dsl::compile_script(&mix_dsl::parse_script(&compiled_after.script).unwrap(), &HashMap::new())
+                        .unwrap();
+                assert_eq!(mix_before.placements.len(), mix_after.placements.len(), "{}", case.label);
+                assert_eq!(mix_before.automations.len(), mix_after.automations.len(), "{}", case.label);
+                if !case.with_stems {
+                    assert!(
+                        back.transition.same_as(&saved),
+                        "{}: round-trip drift:\n{}\n---\n{}",
+                        case.label,
+                        back.transition.to_text(),
+                        saved.to_text()
+                    );
+                }
+            }
+        });
+    }
 }

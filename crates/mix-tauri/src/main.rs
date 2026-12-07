@@ -2298,4 +2298,56 @@ mod tests {
         let err: Result<i32, String> = catch_command(|| panic!("boom"));
         assert!(err.unwrap_err().contains("boom"));
     }
+
+    #[test]
+    fn ipc_contract_fixtures_deserialize_into_rust_dtos() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../ui/tests/fixtures/ipc/contract.json"))
+                .expect("valid contract JSON");
+
+        let patches = fixture["astPatches"].as_array().expect("astPatches array");
+        assert_eq!(patches.len(), 9);
+        for raw in patches {
+            let dto: AstPatchDto = serde_json::from_value(raw.clone()).expect("AstPatchDto deserializes");
+            let _patch: AstPatch = dto.into();
+        }
+
+        let edits = fixture["setlistEdits"].as_array().expect("setlistEdits array");
+        assert_eq!(edits.len(), 8);
+        for raw in edits {
+            let _edit: v2::SetlistEdit = serde_json::from_value(raw.clone()).expect("SetlistEdit deserializes");
+        }
+
+        let actions = fixture["organizeActions"].as_array().expect("organizeActions array");
+        assert_eq!(actions.len(), 10);
+        for raw in actions {
+            let _action: mix_engine::OrganizeAction =
+                serde_json::from_value(raw.clone()).expect("OrganizeAction deserializes");
+        }
+
+        let _opts: RenderOptionsDto =
+            serde_json::from_value(fixture["renderOptions"].clone()).expect("RenderOptionsDto deserializes");
+
+        fn sorted_keys(v: &serde_json::Value) -> Vec<String> {
+            let mut keys: Vec<String> = v.as_object().expect("JSON object").keys().cloned().collect();
+            keys.sort();
+            keys
+        }
+        fn fixture_keys(fixture: &serde_json::Value, name: &str) -> Vec<String> {
+            fixture["setlistViewKeys"][name]
+                .as_array()
+                .expect("key list")
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        }
+
+        let view = v2::tests::sample_setlist_view_with_editing();
+        assert_eq!(sorted_keys(&view), fixture_keys(&fixture, "root"));
+        assert_eq!(sorted_keys(&view["songs"][0]), fixture_keys(&fixture, "song"));
+        assert_eq!(sorted_keys(&view["joints"][0]), fixture_keys(&fixture, "joint"));
+        assert_eq!(sorted_keys(&view["joints"][0]["transition"]), fixture_keys(&fixture, "transition"));
+        assert_eq!(sorted_keys(&view["joints"][0]["variants"][0]), fixture_keys(&fixture, "transition"));
+        assert_eq!(sorted_keys(&view["editing"]), fixture_keys(&fixture, "editing"));
+    }
 }

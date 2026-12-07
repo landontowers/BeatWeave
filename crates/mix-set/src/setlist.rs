@@ -391,4 +391,72 @@ mod tests {
         assert_eq!(order(&set), "abze");
         assert_eq!(picked(&set), vec![Some("tr_a"), None, None, None]);
     }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn safe_label() -> impl Strategy<Value = String> {
+            "[A-Za-z0-9 _\\-#\\{\\}]{1,20}"
+                .prop_map(|s| s.trim().to_string())
+                .prop_filter("nonempty", |s| !s.is_empty())
+        }
+
+        fn entry_strat(uid: u64) -> impl Strategy<Value = SetEntry> {
+            ("[a-f0-9]{4,8}", safe_label(), proptest::option::of(90_u16..=150), 0_u8..=2, "[a-z0-9_]{3,8}").prop_map(
+                move |(hash, name, bpm, j, tr_id)| SetEntry {
+                    uid,
+                    hash,
+                    file: format!("{name}.flac"),
+                    bpm: bpm.map(f64::from),
+                    out: match j {
+                        0 => JointChoice::Resolve,
+                        1 => JointChoice::Auto,
+                        _ => JointChoice::Transition(format!("tr_{tr_id}")),
+                    },
+                },
+            )
+        }
+
+        fn setlist_strat() -> impl Strategy<Value = Setlist> {
+            (
+                safe_label(),
+                proptest::option::of(100_u16..=140),
+                proptest::option::of(-8_i16..=8),
+                proptest::bool::ANY,
+                proptest::collection::vec(entry_strat(1), 0..=4),
+            )
+                .prop_map(|(name, mbpm, start, has_fx, mut entries)| {
+                    for (i, e) in entries.iter_mut().enumerate() {
+                        e.uid = (i + 1) as u64;
+                    }
+                    if let Some(last) = entries.last_mut() {
+                        last.out = JointChoice::Resolve;
+                    }
+                    Setlist {
+                        name,
+                        master_bpm: mbpm.map(f64::from),
+                        start: start.map(f64::from),
+                        output: if has_fx { vec![("sample_rate".into(), "44100".into())] } else { Vec::new() },
+                        fx: if has_fx { vec![("riser_style".into(), "2".into())] } else { Vec::new() },
+                        entries,
+                    }
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn generated_setlists_round_trip(set in setlist_strat()) {
+                let text = set.to_text();
+                let parsed = Setlist::parse(&text);
+                prop_assert_eq!(parsed.unwrap(), set);
+            }
+        }
+    }
 }
