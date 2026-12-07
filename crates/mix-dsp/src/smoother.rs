@@ -10,11 +10,7 @@ impl OnePoleSmoother {
     pub fn new(initial: f64, time_ms: f64, sample_rate: u32) -> Self {
         let tau = (time_ms * 0.001).max(1e-6);
         let coeff = (-1.0 / (tau * sample_rate as f64)).exp();
-        Self {
-            current: initial,
-            target: initial,
-            coeff,
-        }
+        Self { current: initial, target: initial, coeff }
     }
 
     pub fn set_target(&mut self, target: f64) {
@@ -26,6 +22,8 @@ impl OnePoleSmoother {
         self.target = value;
     }
 
+    /// Advances the smoother by one sample and returns the smoothed value.
+    #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next(&mut self) -> f64 {
         self.current = self.target + self.coeff * (self.current - self.target);

@@ -347,11 +347,7 @@ impl Default for CompiledMix {
             default_echo_beats: 0.75,
             fx_defaults: FxDefaults::default(),
             decks: vec!["A".to_string(), "B".to_string()],
-            fx_buses: vec![
-                "echo".to_string(),
-                "reverb".to_string(),
-                "shimmer".to_string(),
-            ],
+            fx_buses: vec!["echo".to_string(), "reverb".to_string(), "shimmer".to_string()],
             tracks: HashMap::new(),
             tempo_map: TempoMap::constant(124.0),
             placements: Vec::new(),
@@ -369,38 +365,13 @@ mod tests {
     fn contained_effects_vs_persistent_settings() {
         let contained = [
             ParamTarget::DeckFader { deck: "A".into() },
-            ParamTarget::DeckEq {
-                deck: "A".into(),
-                band: EqBand::Low,
-            },
-            ParamTarget::DeckFilter {
-                deck: "A".into(),
-                param: FilterParam::CutoffHz,
-            },
-            ParamTarget::DeckSend {
-                deck: "A".into(),
-                bus: "reverb".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "gate".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "color_filter".into(),
-                param: "amount".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "roll".into(),
-                param: "active".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "echo".into(),
-                param: "time".into(),
-            },
+            ParamTarget::DeckEq { deck: "A".into(), band: EqBand::Low },
+            ParamTarget::DeckFilter { deck: "A".into(), param: FilterParam::CutoffHz },
+            ParamTarget::DeckSend { deck: "A".into(), bus: "reverb".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "gate".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "color_filter".into(), param: "amount".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "roll".into(), param: "active".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "echo".into(), param: "time".into() },
         ];
         for t in &contained {
             assert!(t.is_contained_effect(), "{t:?} should be a contained effect");
@@ -411,80 +382,26 @@ mod tests {
             ParamTarget::DeckFilterMode { deck: "A".into() },
             ParamTarget::Crossfader,
             ParamTarget::MasterTempoBpm,
-            ParamTarget::BusParam {
-                bus: "echo".into(),
-                param: "time".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "gate".into(),
-                param: "rate".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "crush".into(),
-                param: "bits".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "roll".into(),
-                param: "beats".into(),
-            },
+            ParamTarget::BusParam { bus: "echo".into(), param: "time".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "gate".into(), param: "rate".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "crush".into(), param: "bits".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "roll".into(), param: "beats".into() },
         ];
         for t in &settings {
             assert!(!t.is_contained_effect(), "{t:?} should hold its last value");
         }
 
         let new_contained = [
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "pitch".into(),
-                param: "shift".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "phaser".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "chorus".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "duck".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "autopan".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "tremolo".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "riser".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "lpf".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckInsertFx {
-                deck: "A".into(),
-                fx_id: "hpf".into(),
-                param: "mix".into(),
-            },
-            ParamTarget::DeckSend {
-                deck: "A".into(),
-                bus: "shimmer".into(),
-            },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "pitch".into(), param: "shift".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "phaser".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "chorus".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "duck".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "autopan".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "tremolo".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "riser".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "lpf".into(), param: "mix".into() },
+            ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "hpf".into(), param: "mix".into() },
+            ParamTarget::DeckSend { deck: "A".into(), bus: "shimmer".into() },
         ];
         for t in &new_contained {
             assert!(t.is_contained_effect(), "{t:?} should be a contained effect");

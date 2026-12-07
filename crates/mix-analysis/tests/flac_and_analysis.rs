@@ -1,18 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use mix_analysis::{
-    ANALYSIS_VERSION, AnalysisCache, StreamingFlacReader, analyze_flac_track, decode_flac_stereo,
-    encode_flac_24bit, read_flac_info,
+    ANALYSIS_VERSION, AnalysisCache, StreamingFlacReader, analyze_flac_track, decode_flac_stereo, encode_flac_24bit,
+    read_flac_info,
 };
 
-fn temp_dir(name: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("djmix_test_{name}_{nanos}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new().prefix(&format!("djmix-{name}-")).tempdir().unwrap()
 }
 
 fn assert_beatgrid_close(actual: &mix_analysis::AnalyzedTrack, expected: &mix_analysis::AnalyzedTrack) {
@@ -39,7 +31,8 @@ fn assert_beatgrid_close(actual: &mix_analysis::AnalyzedTrack, expected: &mix_an
 
 #[test]
 fn flac_round_trip_streaming_and_analysis() {
-    let dir = temp_dir("m2");
+    let tmp = temp_dir("m2");
+    let dir = tmp.path();
     let flac_path = dir.join("kick_128bpm.flac");
 
     // Generate 12 seconds of a 128 BPM synthetic kick/click pulse at 48 kHz
@@ -75,12 +68,7 @@ fn flac_round_trip_streaming_and_analysis() {
     // Full decode check
     let decoded = decode_flac_stereo(&flac_path).expect("decode FLAC");
     assert_eq!(decoded.left.len(), total_frames);
-    let max_err = decoded
-        .left
-        .iter()
-        .zip(left.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
+    let max_err = decoded.left.iter().zip(left.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
     assert!(max_err < 1e-6, "24-bit quantization error too high: {max_err}");
 
     // Streaming reader check
@@ -90,15 +78,13 @@ fn flac_round_trip_streaming_and_analysis() {
     let mut sr_buf = vec![0.0; 512];
     let got = stream.read_frames(&mut sl, &mut sr_buf).expect("read stream");
     assert_eq!(got, 512);
-    for i in 0..512 {
-        assert!((sl[i] - decoded.left[1000 + i]).abs() < 1e-9);
+    for (i, &sample) in sl.iter().enumerate() {
+        assert!((sample - decoded.left[1000 + i]).abs() < 1e-9);
     }
 
     // Analysis + BLAKE3 cache check
     let cache = AnalysisCache::new(dir.join("cache")).expect("cache init");
-    let analyzed = cache
-        .load_or_analyze("kick".into(), &flac_path)
-        .expect("analyze track");
+    let analyzed = cache.load_or_analyze("kick".into(), &flac_path).expect("analyze track");
     assert_eq!(analyzed.analysis_version, ANALYSIS_VERSION);
     let grid = &analyzed.asset.beatgrid;
     assert_eq!(grid.bpm, 128.0, "steady kicks should give an exact integer BPM");
@@ -109,9 +95,7 @@ fn flac_round_trip_streaming_and_analysis() {
     assert!(!analyzed.peaks.buckets.is_empty());
 
     // Second call should hit cache cleanly
-    let cached = cache
-        .load_or_analyze("kick2".into(), &flac_path)
-        .expect("cache hit");
+    let cached = cache.load_or_analyze("kick2".into(), &flac_path).expect("cache hit");
     assert_eq!(cached.asset.id, "kick2");
     assert_beatgrid_close(&cached, &analyzed);
 
@@ -122,8 +106,7 @@ fn flac_round_trip_streaming_and_analysis() {
         .find(|p| p.extension().is_some_and(|x| x == "json"))
         .unwrap();
     let tamper = |version: u32| {
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
         json["analysis_version"] = version.into();
         json["asset"]["beatgrid"]["bpm"] = 999.0.into();
         std::fs::write(&cache_file, serde_json::to_vec(&json).unwrap()).unwrap();
@@ -138,8 +121,6 @@ fn flac_round_trip_streaming_and_analysis() {
     let cleared = cache.clear().expect("clear cache");
     assert_eq!(cleared, 1);
     assert_eq!(cache.clear().expect("clear empty cache"), 0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A 140 BPM track shaped like dance music: an 8-bar beatless intro, a drop, a breakdown and
@@ -147,7 +128,8 @@ fn flac_round_trip_streaming_and_analysis() {
 /// first downbeat is unreliable; the analyzer must land on the real bar grid.
 #[test]
 fn analyzer_finds_bar_grid_of_structured_track() {
-    let dir = temp_dir("structured");
+    let tmp = temp_dir("structured");
+    let dir = tmp.path();
     let path = dir.join("structured_140.flac");
     let sr = 44_100_u32;
     let period = 60.0 / 140.0;
@@ -186,6 +168,4 @@ fn analyzer_finds_bar_grid_of_structured_track() {
         "first downbeat {:.4}s, expected {bar1}s",
         grid.first_downbeat_sec
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

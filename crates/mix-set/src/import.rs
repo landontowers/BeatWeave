@@ -140,7 +140,17 @@ pub(crate) fn clip_from_placement(
     if let Some(bpm) = p.target_bpm {
         props.push(("target_bpm".into(), format!("{bpm:.3}")));
     }
-    Ok(Clip { file, hash, bpm, downbeat_sec, start, cue: p.track_cue_in_beat, duration: p.duration_beats, props, effects })
+    Ok(Clip {
+        file,
+        hash,
+        bpm,
+        downbeat_sec,
+        start,
+        cue: p.track_cue_in_beat,
+        duration: p.duration_beats,
+        props,
+        effects,
+    })
 }
 
 /// Looks up a track by its declared path and hash: see [`import_mix`].
@@ -154,7 +164,12 @@ pub fn import_mix(src: &str, name: &str, find: &mut FindSong) -> Result<Imported
 
 /// [`import_mix`], with `given` clips (timed from where the second song comes in) put in the
 /// first transition before its effects are gathered, so effects over them are kept.
-pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, given: Vec<Clip>) -> Result<Imported, SetError> {
+pub(crate) fn import_with_clips(
+    src: &str,
+    name: &str,
+    find: &mut FindSong,
+    given: Vec<Clip>,
+) -> Result<Imported, SetError> {
     let ast = parse_script(src).map_err(|e| SetError::from_dsl(src, 0, e))?;
     let mix = compile_script(&ast, &HashMap::new()).map_err(|e| SetError::from_dsl(src, 0, e))?;
     let mut notes = Vec::new();
@@ -166,7 +181,8 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
     for item in &ast.items {
         match &item.node {
             TopItem::Track(d) => {
-                let num = |key: &str| text::prop(&d.props, key).and_then(|a| text::number(&a.value.node)).map(|(n, _)| n);
+                let num =
+                    |key: &str| text::prop(&d.props, key).and_then(|a| text::number(&a.value.node)).map(|(n, _)| n);
                 let hash = text::prop(&d.props, "hash").and_then(|a| match &a.value.node {
                     mix_dsl::ast::Expr::StringLit(s) => Some(s.clone()),
                     _ => None,
@@ -192,8 +208,14 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
                         TimelineStmt::SetParam(p) => matches!(p.target, mix_dsl::ast::TargetExpr::Tempo),
                         _ => false,
                     } && in_an_overlap(&src[s.span.start..s.span.end], &mix.placements);
-                    if !tempo && !matches!(s.node, TimelineStmt::Play(_)) && !adopted_by_a_song(&src[s.span.start..s.span.end], &mix.placements) {
-                        notes.push(format!("not imported (outside every song): `{}`", one_line(&src[s.span.start..s.span.end])));
+                    if !tempo
+                        && !matches!(s.node, TimelineStmt::Play(_))
+                        && !adopted_by_a_song(&src[s.span.start..s.span.end], &mix.placements)
+                    {
+                        notes.push(format!(
+                            "not imported (outside every song): `{}`",
+                            one_line(&src[s.span.start..s.span.end])
+                        ));
                     }
                 }
             }
@@ -205,13 +227,13 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
     let rendered = |p: &TrackPlacement| decls.get(&p.track_id).is_some_and(|(path, ..)| is_rendered(path));
     let mut placements: Vec<&TrackPlacement> = mix.placements.iter().collect();
     placements.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat).then(a.id.cmp(&b.id)));
-    let (clip_parts, placements): (Vec<&TrackPlacement>, Vec<&TrackPlacement>) = placements.into_iter().partition(|p| rendered(p));
+    let (clip_parts, placements): (Vec<&TrackPlacement>, Vec<&TrackPlacement>) =
+        placements.into_iter().partition(|p| rendered(p));
     let mut songs: Vec<Song> = Vec::new();
     for p in placements {
-        let joins = songs
-            .iter_mut()
-            .rev()
-            .find(|s| s.first().track_id == p.track_id && s.first().deck == p.deck && (s.end() - p.set_start_beat).abs() < JOIN);
+        let joins = songs.iter_mut().rev().find(|s| {
+            s.first().track_id == p.track_id && s.first().deck == p.deck && (s.end() - p.set_start_beat).abs() < JOIN
+        });
         match joins {
             Some(song) => song.parts.push(p),
             None => songs.push(Song { parts: vec![p] }),
@@ -231,7 +253,8 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
         }
         let (path, hash, bpm, downbeat) =
             decls.get(id).cloned().ok_or_else(|| SetError::Invalid(format!("track `{id}` is not declared")))?;
-        let song = find(&path, hash.as_deref()).map_err(|e| SetError::Invalid(format!("track `{id}` (\"{path}\"): {e}")))?;
+        let song =
+            find(&path, hash.as_deref()).map_err(|e| SetError::Invalid(format!("track `{id}` (\"{path}\"): {e}")))?;
         let bpm = bpm.unwrap_or(song.info.bpm);
         let downbeat = downbeat.unwrap_or(song.info.downbeat_sec);
         if (bpm - song.info.bpm).abs() > 0.01 || (downbeat - song.info.downbeat_sec).abs() > 0.005 {
@@ -246,7 +269,10 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
 
     for s in &songs {
         if s.jumps() {
-            notes.push(format!("{}: loops and jumps inside the song are not kept; it plays straight through", file_of(s)));
+            notes.push(format!(
+                "{}: loops and jumps inside the song are not kept; it plays straight through",
+                file_of(s)
+            ));
         }
     }
 
@@ -297,7 +323,8 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
     // Each rendered file goes to the transition it plays in (or nearest to).
     for p in clip_parts {
         let (path, hash, bpm, downbeat) = decls[&p.track_id].clone();
-        let file = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        let file =
+            std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
         let window = |j: usize| {
             let at = songs[j + 1].start();
             (at + transitions[j].length.min(0.0), at + transitions[j].length.max(0.0))
@@ -365,7 +392,10 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
                 let shifted = text::shift_effect(&e, -transitions[j].exit)?;
                 transitions[j].from_effects.push(shifted);
             } else {
-                notes.push(format!("{}: effect in the song's body not imported (songs play straight through): `{e}`", file_of(s)));
+                notes.push(format!(
+                    "{}: effect in the song's body not imported (songs play straight through): `{e}`",
+                    file_of(s)
+                ));
             }
         }
     }
@@ -505,7 +535,12 @@ timeline {
         let h = path.trim_start_matches("music/").trim_end_matches(".flac").to_string();
         Ok(FoundSong {
             hash: h.clone(),
-            info: SongInfo { path: PathBuf::from(format!("/lib/{h}.flac")), bpm: 124.0, downbeat_sec: 0.5, duration_sec: 120.0 },
+            info: SongInfo {
+                path: PathBuf::from(format!("/lib/{h}.flac")),
+                bpm: 124.0,
+                downbeat_sec: 0.5,
+                duration_sec: 120.0,
+            },
         })
     }
 
@@ -569,7 +604,8 @@ timeline {
         assert!(notes.contains("set eq.high = 50% at 8b"), "{notes}");
         assert!(notes.contains("set crossfader = 50% at 10b"), "{notes}");
         // b's grid differs from the library's; c declared only its bpm.
-        let fixed: Vec<(&str, f64, f64)> = imported.grids.iter().map(|(h, g)| (h.as_str(), g.bpm, g.downbeat_sec)).collect();
+        let fixed: Vec<(&str, f64, f64)> =
+            imported.grids.iter().map(|(h, g)| (h.as_str(), g.bpm, g.downbeat_sec)).collect();
         assert_eq!(fixed, vec![("b", 126.0, 0.2), ("c", 128.0, 0.5)]);
         // Tempo: 124 for a, 126 for b (target_bpm), 124 for c (initial).
         let bpms: Vec<Option<f64>> = set.entries.iter().map(|e| e.bpm.map(|b| (b * 100.0).round() / 100.0)).collect();

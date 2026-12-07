@@ -33,7 +33,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: swatinem/rust-cache@v2
 
@@ -45,8 +45,10 @@ jobs:
           npm --prefix ui test
           npm --prefix ui run build
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+      - name: Formatting and Clippy
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Tests must never touch the user's library, caches or data. Run them with a throwaway
       # HOME and fail if anything was written there.

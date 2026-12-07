@@ -13,7 +13,7 @@ Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.m
 
 ## Prerequisites
 
-Both platforms need **Rust 1.85+** (via [rustup](https://rustup.rs)) and **Node.js 20+**.
+Both platforms need **Rust 1.94+** (via [rustup](https://rustup.rs)) and **Node.js 22.18+**.
 Rubber Band (v4.0.0) is compiled statically from `crates/mix-dsp/vendor/rubberband` by default
 (set `DJMIX_SYSTEM_RUBBERBAND=1` to link system `librubberband >= 3.0.0` via `pkg-config` instead).
 FLAC files are written with libFLAC, the reference encoder, compiled from source by the
@@ -70,11 +70,14 @@ cargo run --release -p mix-tauri   # desktop app
 cargo run --release -p mix-cli -- check examples/my_set.mix
 cargo run --release -p mix-cli -- render examples/my_set.mix   # -> exports/my_set/
 
+# Hot-reload UI dev loop (serves ui/ over localhost:1420):
+(cd crates/mix-tauri && ../../ui/node_modules/.bin/tauri dev)
+
 # Build installable OS bundles (.dmg/.app on macOS, .deb/.AppImage on Linux):
 (cd crates/mix-tauri && ../../ui/node_modules/.bin/tauri build)
 ```
 
-Rebuild `ui/dist` after changing anything under `ui/`. The tests synthesize their own audio, so
+For `cargo run`, rebuild `ui/dist` after changing anything under `ui/` (`tauri dev` hot-reloads UI changes automatically). The tests synthesize their own audio, so
 they need nothing in `examples/` or `songs/`.
 
 ---

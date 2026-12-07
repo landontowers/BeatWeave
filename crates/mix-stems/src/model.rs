@@ -9,8 +9,7 @@ use crate::{Result, StemSplitProgress, StemsError};
 pub const HTDEMUCS_FILENAME: &str = "htdemucs.safetensors";
 pub const HTDEMUCS_URL: &str =
     "https://huggingface.co/set-soft/audio_separation/resolve/main/Demucs/htdemucs.safetensors";
-pub const HTDEMUCS_SHA256: &str =
-    "8193504cdfb3943adaf039b8acb524a46e87ebf232c383ac7a32c80a6578423e";
+pub const HTDEMUCS_SHA256: &str = "8193504cdfb3943adaf039b8acb524a46e87ebf232c383ac7a32c80a6578423e";
 
 /// Ensures `htdemucs.safetensors` is present and SHA-256 verified inside `<cache_root>/models/`.
 pub fn ensure_htdemucs_weights<F>(cache_root: &Path, mut on_progress: F) -> Result<PathBuf>
@@ -31,15 +30,11 @@ where
     let part_path = models_dir.join(format!("{HTDEMUCS_FILENAME}.part"));
     let _ = std::fs::remove_file(&part_path);
 
-    let response = ureq::get(HTDEMUCS_URL)
-        .call()
-        .map_err(|e| StemsError::Download(format!("GET {HTDEMUCS_URL} failed: {e}")))?;
+    let response =
+        ureq::get(HTDEMUCS_URL).call().map_err(|e| StemsError::Download(format!("GET {HTDEMUCS_URL} failed: {e}")))?;
 
-    let total_bytes = response
-        .headers()
-        .get("Content-Length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+    let total_bytes =
+        response.headers().get("Content-Length").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
 
     let mut reader = response.into_body().into_reader();
     let mut file = File::create(&part_path)?;
@@ -58,10 +53,7 @@ where
         downloaded += n as u64;
         if downloaded - last_reported >= 512 * 1024 || Some(downloaded) == total_bytes {
             last_reported = downloaded;
-            on_progress(StemSplitProgress::DownloadingModel {
-                downloaded_bytes: downloaded,
-                total_bytes,
-            });
+            on_progress(StemSplitProgress::DownloadingModel { downloaded_bytes: downloaded, total_bytes });
         }
     }
     file.flush()?;
@@ -92,9 +84,7 @@ fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
     }
     let hex = format!("{:x}", hasher.finalize());
     if hex != expected_hex {
-        return Err(StemsError::Verification(format!(
-            "hash mismatch: expected {expected_hex}, got {hex}"
-        )));
+        return Err(StemsError::Verification(format!("hash mismatch: expected {expected_hex}, got {hex}")));
     }
     Ok(())
 }

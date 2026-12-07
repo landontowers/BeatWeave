@@ -2,19 +2,13 @@ use ebur128::{EbuR128, Mode};
 use mix_types::MixError;
 
 /// Measures EBU R128 integrated loudness (LUFS) for stereo `f64` samples.
-pub fn measure_integrated_lufs(
-    sample_rate: u32,
-    left: &[f64],
-    right: &[f64],
-) -> Result<f64, MixError> {
+pub fn measure_integrated_lufs(sample_rate: u32, left: &[f64], right: &[f64]) -> Result<f64, MixError> {
     if left.len() != right.len() {
-        return Err(MixError::DspProcess(
-            "left and right channel lengths must match".into(),
-        ));
+        return Err(MixError::DspProcess("left and right channel lengths must match".into()));
     }
 
-    let mut meter = EbuR128::new(2, sample_rate, Mode::I)
-        .map_err(|e| MixError::DspInit(format!("ebur128 init failed: {e}")))?;
+    let mut meter =
+        EbuR128::new(2, sample_rate, Mode::I).map_err(|e| MixError::DspInit(format!("ebur128 init failed: {e}")))?;
 
     const CHUNK: usize = 4096;
     let mut interleaved = Vec::with_capacity(CHUNK * 2);
@@ -30,9 +24,7 @@ pub fn measure_integrated_lufs(
             .map_err(|e| MixError::DspProcess(format!("ebur128 add_frames failed: {e}")))?;
     }
 
-    meter
-        .loudness_global()
-        .map_err(|e| MixError::DspProcess(format!("ebur128 loudness_global failed: {e}")))
+    meter.loudness_global().map_err(|e| MixError::DspProcess(format!("ebur128 loudness_global failed: {e}")))
 }
 
 #[cfg(test)]

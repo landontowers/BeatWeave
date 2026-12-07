@@ -244,12 +244,17 @@ pub fn resize_workspace(
     }
     let cur = &edited.transition;
     let t = cur.resized(length, keep)?;
-    let song = |hash: &str, file: &str| songs.song(hash).ok_or_else(|| SetError::Invalid(format!("{file} is not in the library")));
+    let song = |hash: &str, file: &str| {
+        songs.song(hash).ok_or_else(|| SetError::Invalid(format!("{file} is not in the library")))
+    };
     let (a, b) = (song(&t.from.hash, &t.from.file)?, song(&t.to.hash, &t.to.file)?);
     let name = |file: &str| format!("“{}”", file.rsplit_once('.').map_or(file, |(s, _)| s));
     let too_long = |what: String, max: f64| {
         let other = if keep == Keep::Start { "start moves" } else { "end moves" };
-        SetError::Invalid(format!("{what}: it can be at most {} long this way (or try “{other}”)", fmt_beats(max.max(0.0).floor())))
+        SetError::Invalid(format!(
+            "{what}: it can be at most {} long this way (or try “{other}”)",
+            fmt_beats(max.max(0.0).floor())
+        ))
     };
     const SLACK: f64 = 0.01;
     let grow = length - cur.length;
@@ -329,7 +334,12 @@ fn take_clips(src: &str, files: &ClipFiles) -> Result<TakenClips, SetError> {
     for p in placed {
         let stmt = match &p.origin {
             Some(o) if o.template_call_id.is_none() => o.stmt_id,
-            _ => return Err(SetError::Invalid(format!("the clip on deck {} comes from a template: unroll it first", p.deck))),
+            _ => {
+                return Err(SetError::Invalid(format!(
+                    "the clip on deck {} comes from a template: unroll it first",
+                    p.deck
+                )));
+            }
         };
         stmt_ids.push(stmt);
         let decl = ast
@@ -345,13 +355,15 @@ fn take_clips(src: &str, files: &ClipFiles) -> Result<TakenClips, SetError> {
             mix_dsl::ast::Expr::StringLit(s) => Some(s.clone()),
             _ => None,
         });
-        let path = if Path::new(&decl.path).is_absolute() { PathBuf::from(&decl.path) } else { files.dir.join(&decl.path) };
+        let path =
+            if Path::new(&decl.path).is_absolute() { PathBuf::from(&decl.path) } else { files.dir.join(&decl.path) };
         let file = path.file_name().map_or_else(|| decl.path.clone(), |n| n.to_string_lossy().into_owned());
         let hash = match declared_hash {
             Some(h) => h,
             None => (files.fingerprint)(&path).map_err(|e| SetError::Invalid(format!("the clip {file}: {e}")))?,
         };
-        let bpm = num("bpm").ok_or_else(|| SetError::Invalid(format!("the clip {file} has no `bpm` in its track declaration")))?;
+        let bpm = num("bpm")
+            .ok_or_else(|| SetError::Invalid(format!("the clip {file} has no `bpm` in its track declaration")))?;
         paths.push((hash.clone(), path));
         let downbeat = num("downbeat").unwrap_or(0.0);
         clips.push(clip_from_placement(src, &mix, p, zero, file, hash, bpm, downbeat)?);
@@ -418,7 +430,8 @@ pub fn move_extra_audio(src: &str, from_hash: &str, to_hash: &str) -> Result<(St
     let (a_runs, b_runs) = (runs("A"), runs("B"));
     // B's song is where the transition starts; A's is the part of the outgoing song playing
     // into it (the last one that starts before B comes in).
-    let Some(b_main) = b_runs.iter().filter(|r| is(r, to_hash)).min_by(|x, y| x[0].set_start_beat.total_cmp(&y[0].set_start_beat))
+    let Some(b_main) =
+        b_runs.iter().filter(|r| is(r, to_hash)).min_by(|x, y| x[0].set_start_beat.total_cmp(&y[0].set_start_beat))
     else {
         return Ok((src.to_string(), Vec::new()));
     };
@@ -441,8 +454,10 @@ pub fn move_extra_audio(src: &str, from_hash: &str, to_hash: &str) -> Result<(St
     extra.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat).then(a.id.cmp(&b.id)));
 
     // Room on C and D: what already plays there, and what has been moved there.
-    let mut busy: Vec<Vec<(f64, f64)>> =
-        CLIP_DECKS.iter().map(|d| mix.placements.iter().filter(|p| p.deck == *d).map(|p| (p.set_start_beat, end(p))).collect()).collect();
+    let mut busy: Vec<Vec<(f64, f64)>> = CLIP_DECKS
+        .iter()
+        .map(|d| mix.placements.iter().filter(|p| p.deck == *d).map(|p| (p.set_start_beat, end(p))).collect())
+        .collect();
     let name = |p: &TrackPlacement| {
         let path = decls.get(p.track_id.as_str()).map_or(p.track_id.as_str(), |(path, _)| path);
         Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
@@ -456,7 +471,11 @@ pub fn move_extra_audio(src: &str, from_hash: &str, to_hash: &str) -> Result<(St
         match free {
             Some(k) => {
                 busy[k].push(span);
-                moves.push(SongMove { placement_id: p.id, new_deck: CLIP_DECKS[k].to_string(), new_start: p.set_start_beat });
+                moves.push(SongMove {
+                    placement_id: p.id,
+                    new_deck: CLIP_DECKS[k].to_string(),
+                    new_start: p.set_start_beat,
+                });
                 notes.push(format!(
                     "{} moved from deck {} to deck {}: decks A and B hold the transition's two songs, so extra audio is saved on C or D",
                     name(p),
@@ -481,7 +500,8 @@ pub fn move_extra_audio(src: &str, from_hash: &str, to_hash: &str) -> Result<(St
 
 /// `src` with its `deck_count` raised to show every deck `moves` put songs on.
 fn with_deck_count(src: &str, moves: &[SongMove]) -> String {
-    let Some(need) = moves.iter().filter_map(|m| CLIP_DECKS.iter().position(|d| *d == m.new_deck)).max().map(|k| k + 3) else {
+    let Some(need) = moves.iter().filter_map(|m| CLIP_DECKS.iter().position(|d| *d == m.new_deck)).max().map(|k| k + 3)
+    else {
         return src.to_string();
     };
     let Ok(ast) = parse_script(src) else { return src.to_string() };
@@ -574,12 +594,15 @@ mod tests {
         ["a", "b", "c"]
             .into_iter()
             .map(|h| {
-                (h.to_string(), SongInfo {
-                    path: PathBuf::from(format!("/music/{h}.flac")),
-                    bpm: 120.0,
-                    downbeat_sec: 0.5,
-                    duration_sec: 130.0,
-                })
+                (
+                    h.to_string(),
+                    SongInfo {
+                        path: PathBuf::from(format!("/music/{h}.flac")),
+                        bpm: 120.0,
+                        downbeat_sec: 0.5,
+                        duration_sec: 130.0,
+                    },
+                )
             })
             .collect()
     }
@@ -631,13 +654,18 @@ mod tests {
 
         // Twice as long, the end moving: effects and the tempo change stretch with it.
         let free = ResizeRoom { a_from: 0.0, b_until: None };
-        let resize = |len: f64, keep: Keep, room: ResizeRoom| resize_workspace(&src, &saved, &set, 120.0, 120.0, &songs, files, room, len, keep);
-        let t = read_workspace(&resize(32.0, Keep::Start, free).unwrap(), &saved, &set.fx, &songs, files).unwrap().transition;
+        let resize = |len: f64, keep: Keep, room: ResizeRoom| {
+            resize_workspace(&src, &saved, &set, 120.0, 120.0, &songs, files, room, len, keep)
+        };
+        let t = read_workspace(&resize(32.0, Keep::Start, free).unwrap(), &saved, &set.fx, &songs, files)
+            .unwrap()
+            .transition;
         assert_eq!((t.exit, t.entry, t.length), (64.0, -2.0, 32.0));
         assert_eq!(t.from_effects[0], "ramp fader from 100% at 16b to 0% at 32b curve s_curve");
         assert_eq!(t.to_effects[0], "ramp fader from 0% at 0b to 100% at 16b");
         // The start moving: B comes in 16 beats sooner, at the same beat of its own.
-        let t = read_workspace(&resize(32.0, Keep::End, free).unwrap(), &saved, &set.fx, &songs, files).unwrap().transition;
+        let t =
+            read_workspace(&resize(32.0, Keep::End, free).unwrap(), &saved, &set.fx, &songs, files).unwrap().transition;
         assert_eq!((t.exit, t.entry, t.length), (48.0, -2.0, 32.0));
         // … but not before the transition into A ends (at A's beat 56 here).
         let err = resize(32.0, Keep::End, ResizeRoom { a_from: 56.0, b_until: None }).unwrap_err().to_string();
@@ -647,17 +675,24 @@ mod tests {
         assert!(err.contains("next one starts") && err.contains("at most 22b"), "{err}");
         // A has 259 beats: from beat 64 it plays 195 more, and silence after that. The end
         // still moves, leaving room at the end of the transition for B alone.
-        let t = read_workspace(&resize(200.0, Keep::Start, free).unwrap(), &saved, &set.fx, &songs, files).unwrap().transition;
+        let t = read_workspace(&resize(200.0, Keep::Start, free).unwrap(), &saved, &set.fx, &songs, files)
+            .unwrap()
+            .transition;
         assert_eq!((t.exit, t.length), (64.0, 200.0));
         // B has 259 beats from beat -2: it is what runs out.
         let err = resize(300.0, Keep::Start, free).unwrap_err().to_string();
         assert!(err.contains("“b” runs out") && err.contains("261b"), "{err}");
         // Shorter works too.
-        let t = read_workspace(&resize(8.0, Keep::Start, free).unwrap(), &saved, &set.fx, &songs, files).unwrap().transition;
+        let t = read_workspace(&resize(8.0, Keep::Start, free).unwrap(), &saved, &set.fx, &songs, files)
+            .unwrap()
+            .transition;
         assert_eq!(t.from_effects[0], "ramp fader from 100% at 4b to 0% at 8b curve s_curve");
 
         // Another piece of a song on deck A is moved to deck C, and saved as a clip.
-        let third = src.replace("timeline {\n", "timeline {\n  play a on deck A at 200b {\n    cue_in = 0b\n    duration = 8b\n  }\n");
+        let third = src.replace(
+            "timeline {\n",
+            "timeline {\n  play a on deck A at 200b {\n    cue_in = 0b\n    duration = 8b\n  }\n",
+        );
         let back = read_workspace(&third, &saved, &set.fx, &songs, files).unwrap();
         assert!(back.moved.iter().any(|n| n.starts_with("a.flac moved from deck A to deck C")), "{:?}", back.moved);
         assert_eq!(back.transition.clips.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), ["a"]);
@@ -758,7 +793,11 @@ mod tests {
         // In the set, c plays on deck C; the sample is not kept anywhere this store can see.
         let compiled = compile_setlist(&set, &store, &songs).unwrap();
         assert!(compiled.script.contains("play c on deck C at 68b"), "{}", compiled.script);
-        assert!(compiled.warnings.iter().any(|w| w.contains("sample.flac") && w.contains("left out")), "{:?}", compiled.warnings);
+        assert!(
+            compiled.warnings.iter().any(|w| w.contains("sample.flac") && w.contains("left out")),
+            "{:?}",
+            compiled.warnings
+        );
         let mix = mix_dsl::compile_script(&mix_dsl::parse_script(&compiled.script).unwrap(), &HashMap::new()).unwrap();
         assert_eq!(mix.placements.iter().filter(|p| p.deck == "C").count(), 1);
 
@@ -816,7 +855,19 @@ mod tests {
         assert!(back.moved[1].starts_with("m1.flac moved from deck B to deck D"), "{:?}", back.moved);
 
         // Changing the length keeps it too: it is rebuilt with the audio as clips on C and D.
-        let resized = resize_workspace(&misplaced, &saved, &set, 120.0, 120.0, &songs, files, ResizeRoom { a_from: 0.0, b_until: None }, 32.0, Keep::Start).unwrap();
+        let resized = resize_workspace(
+            &misplaced,
+            &saved,
+            &set,
+            120.0,
+            120.0,
+            &songs,
+            files,
+            ResizeRoom { a_from: 0.0, b_until: None },
+            32.0,
+            Keep::Start,
+        )
+        .unwrap();
         assert_eq!(read_workspace(&resized, &saved, &set.fx, &songs, files).unwrap().transition.clips.len(), 2);
 
         let (moved, _) = move_extra_audio(&misplaced, "a", "b").unwrap();
@@ -827,15 +878,20 @@ mod tests {
         assert_eq!(move_extra_audio(&src, "a", "b").unwrap(), (src.clone(), Vec::new()));
 
         // A second piece of the outgoing song is extra audio too.
-        let twice = src.replace("timeline {\n", "timeline {\n  play a on deck A at 44b {\n    cue_in = 0b\n    duration = 4b\n  }\n");
+        let twice = src.replace(
+            "timeline {\n",
+            "timeline {\n  play a on deck A at 44b {\n    cue_in = 0b\n    duration = 4b\n  }\n",
+        );
         let (moved, notes) = move_extra_audio(&twice, "a", "b").unwrap();
         assert!(moved.contains("play a on deck C at 44b"), "{moved}");
         assert_eq!(notes.len(), 1, "{notes:?}");
 
         // With C and D both busy where it plays, it stays, and the error says what to do.
-        let full = src.replace("timeline {\n", "timeline {\n  play c on deck A at 41b {\n    cue_in = 0b\n    duration = 2b\n  }\n");
+        let full = src.replace(
+            "timeline {\n",
+            "timeline {\n  play c on deck A at 41b {\n    cue_in = 0b\n    duration = 2b\n  }\n",
+        );
         let err = read_workspace(&full, &saved, &set.fx, &songs, files).unwrap_err().to_string();
         assert!(err.contains("decks C and D are both busy") && err.contains("c.flac (deck A, beat 41b)"), "{err}");
     }
 }
-

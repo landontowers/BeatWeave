@@ -128,15 +128,8 @@ mod tests {
         }
         limiter.process(&mut block);
 
-        let max_out = block
-            .left
-            .iter()
-            .chain(block.right.iter())
-            .fold(0.0_f64, |m, &x| m.max(x.abs()));
-        assert!(
-            max_out <= ceiling + 1e-9,
-            "limiter exceeded ceiling: {max_out} > {ceiling}"
-        );
+        let max_out = block.left.iter().chain(block.right.iter()).fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(max_out <= ceiling + 1e-9, "limiter exceeded ceiling: {max_out} > {ceiling}");
     }
 
     #[test]

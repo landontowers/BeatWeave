@@ -48,9 +48,7 @@ impl TransitionStore {
             .collect();
         paths.sort();
         for path in paths {
-            let loaded = std::fs::read_to_string(&path)
-                .map_err(SetError::from)
-                .and_then(|src| Transition::parse(&src));
+            let loaded = std::fs::read_to_string(&path).map_err(SetError::from).and_then(|src| Transition::parse(&src));
             match loaded {
                 Ok(t) if store.get(&t.id).is_some() => {
                     store.problems.push((path, format!("another file already has id {}", t.id)));
@@ -82,7 +80,9 @@ impl TransitionStore {
     /// Every saved transition from one song into another, default first, then by name.
     pub fn variants(&self, from_hash: &str, to_hash: &str) -> Vec<&Transition> {
         let mut out: Vec<&Transition> = self.transitions.iter().filter(|t| t.is_for(from_hash, to_hash)).collect();
-        out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id))
+        });
         out
     }
 
@@ -127,7 +127,8 @@ impl TransitionStore {
 
     /// Saves a copy of a transition as a new variant of its pair, under a new id and name.
     pub fn save_as_variant(&mut self, t: &Transition, name: &str) -> Result<String, SetError> {
-        let copy = Transition { id: new_transition_id(), name: name.into(), revision: 0, is_default: false, ..t.clone() };
+        let copy =
+            Transition { id: new_transition_id(), name: name.into(), revision: 0, is_default: false, ..t.clone() };
         self.save(copy)
     }
 
@@ -170,12 +171,8 @@ impl TransitionStore {
     }
 
     fn clear_default(&mut self, from: &str, to: &str, except: &str) -> Result<(), SetError> {
-        let others: Vec<Transition> = self
-            .transitions
-            .iter()
-            .filter(|x| x.is_for(from, to) && x.is_default && x.id != except)
-            .cloned()
-            .collect();
+        let others: Vec<Transition> =
+            self.transitions.iter().filter(|x| x.is_for(from, to) && x.is_default && x.id != except).cloned().collect();
         for mut other in others {
             other.is_default = false;
             self.write(&other)?;
@@ -248,16 +245,14 @@ mod tests {
     use super::*;
     use crate::transition::tests::sample;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mix-set-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn temp_dir(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(&format!("djmix-{name}-")).tempdir().unwrap()
     }
 
     #[test]
     fn saved_transitions_reload_with_their_variants_and_default() {
         let dir = temp_dir("store");
-        let mut store = TransitionStore::open(&dir).unwrap();
+        let mut store = TransitionStore::open(dir.path()).unwrap();
         assert!(store.all().is_empty());
         let first = store.save(sample("", "a", "b")).unwrap();
         assert!(store.get(&first).unwrap().is_default, "the first variant of a pair is its default");
@@ -273,7 +268,7 @@ mod tests {
         edited.tempo.end = 32.0;
         store.save(edited).unwrap();
 
-        let reloaded = TransitionStore::open(&dir).unwrap();
+        let reloaded = TransitionStore::open(dir.path()).unwrap();
         assert!(reloaded.problems.is_empty(), "{:?}", reloaded.problems);
         assert_eq!(reloaded.all().len(), 3);
         assert_eq!(reloaded.default_for("a", "b").unwrap().id, second);
@@ -282,21 +277,18 @@ mod tests {
 
         store.delete(&second).unwrap();
         assert_eq!(store.default_for("a", "b").unwrap().id, first);
-        let reloaded = TransitionStore::open(&dir).unwrap();
+        let reloaded = TransitionStore::open(dir.path()).unwrap();
         assert!(reloaded.get(&first).unwrap().is_default, "the default passed on when it was deleted");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn broken_files_are_reported_not_fatal() {
         let dir = temp_dir("broken");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("bad.trans"), "transition \"x\" { length = }").unwrap();
-        let mut store = TransitionStore::open(&dir).unwrap();
+        std::fs::write(dir.path().join("bad.trans"), "transition \"x\" { length = }").unwrap();
+        let mut store = TransitionStore::open(dir.path()).unwrap();
         assert_eq!(store.problems.len(), 1);
         let mut bad = sample("", "a", "b");
         bad.length = -1.0;
         assert!(store.save(bad).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -68,11 +68,7 @@ impl StemCache {
             }
             files.insert(stem, p);
         }
-        Some(CachedStems {
-            metadata,
-            dir,
-            files,
-        })
+        Some(CachedStems { metadata, dir, files })
     }
 
     /// Splits a FLAC track into 4 time-aligned 24-bit stem FLACs cached by `content_hash`.
@@ -101,8 +97,7 @@ impl StemCache {
         let left_f32: Vec<f32> = decoded.left.iter().map(|&v| v as f32).collect();
         let right_f32: Vec<f32> = decoded.right.iter().map(|&v| v as f32).collect();
 
-        let (provider, stem_arrays) =
-            engine.separate_stereo(&left_f32, &right_f32, src_rate, |p| on_progress(p))?;
+        let (provider, stem_arrays) = engine.separate_stereo(&left_f32, &right_f32, src_rate, &mut on_progress)?;
 
         on_progress(StemSplitProgress::EncodingStems);
 
@@ -129,21 +124,14 @@ impl StemCache {
             frames: src_frames as u64,
             elapsed_ms: t0.elapsed().as_millis() as u64,
         };
-        std::fs::write(
-            tmp_dir.join("stems.json"),
-            serde_json::to_string_pretty(&metadata)?,
-        )?;
+        std::fs::write(tmp_dir.join("stems.json"), serde_json::to_string_pretty(&metadata)?)?;
 
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
         }
         std::fs::rename(&tmp_dir, &dir)?;
 
-        Ok(CachedStems {
-            metadata,
-            dir,
-            files,
-        })
+        Ok(CachedStems { metadata, dir, files })
     }
 }
 
@@ -153,9 +141,8 @@ mod tests {
 
     #[test]
     fn stem_cache_rejects_incomplete_or_mismatched_entries() {
-        let dir = std::env::temp_dir().join(format!("djms_stem_cache_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cache = StemCache::new(&dir).unwrap();
+        let dir = tempfile::Builder::new().prefix("djmix-stem-cache-").tempdir().unwrap();
+        let cache = StemCache::new(dir.path()).unwrap();
         assert!(cache.get_cached("abc123").is_none());
 
         let entry = cache.entry_dir("abc123");
@@ -166,7 +153,5 @@ mod tests {
         )
         .unwrap();
         assert!(cache.get_cached("abc123").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

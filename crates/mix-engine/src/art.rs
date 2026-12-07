@@ -91,10 +91,7 @@ fn find_art(song: &Path) -> Option<Vec<u8>> {
         .filter_map(|e| e.ok())
         .map(|e| (e.file_name().to_string_lossy().to_lowercase(), e.path()))
         .collect();
-    FOLDER_ART
-        .iter()
-        .find_map(|want| names.iter().find(|(n, _)| n == want))
-        .and_then(|(_, p)| std::fs::read(p).ok())
+    FOLDER_ART.iter().find_map(|want| names.iter().find(|(n, _)| n == want)).and_then(|(_, p)| std::fs::read(p).ok())
 }
 
 /// Scales `source` (JPEG or PNG) to fit `px` (never up) and encodes it as JPEG.
@@ -112,8 +109,8 @@ mod tests {
 
     #[test]
     fn folder_art_is_scaled_down_and_cached() {
-        let dir = std::env::temp_dir().join(format!("djms_thumb_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::Builder::new().prefix("djmix-thumb-").tempdir().unwrap();
+        let dir = tmp.path();
         let music = dir.join("music");
         std::fs::create_dir_all(&music).unwrap();
         let song = music.join("song.flac");
@@ -143,6 +140,5 @@ mod tests {
         let img = image::load_from_memory(&bytes).unwrap();
         assert_eq!((img.width(), img.height()), (600, 400));
         assert_eq!(song_cover_url(&cache, "h1", &song).unwrap(), None, "no art at any size");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

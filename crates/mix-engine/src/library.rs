@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mix_analysis::{
-    AnalysisCache, AnalyzedTrack, fingerprint_file, read_display_metadata, write_atomic,
+    AnalysisCache, AnalyzedTrack, CachedAnalysisMeta, fingerprint_file, read_display_metadata, write_atomic,
 };
 use mix_stems::{ExecutionProviderKind, StemCache};
 use mix_types::StemKind;
@@ -96,7 +96,7 @@ struct ScannedFile {
     title: String,
     artist: Option<String>,
     duration_sec: Option<f64>,
-    cached: Option<AnalyzedTrack>,
+    cached: Option<CachedAnalysisMeta>,
 }
 
 impl ImportScan {
@@ -114,7 +114,7 @@ impl ImportScan {
                 }
                 let hash = fingerprint_file(&path).ok();
                 let (title, artist, duration_sec) = read_display_metadata(&path);
-                let cached = cache.try_load_cached(title.clone(), &path).ok().flatten();
+                let cached = cache.try_load_cached_meta(title.clone(), &path).ok().flatten();
                 files.push(ScannedFile { path, root: root.clone(), hash, title, artist, duration_sec, cached });
             }
         }
@@ -136,18 +136,11 @@ pub struct ImportReport {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn is_flac_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+    path.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -185,20 +178,23 @@ pub fn collect_flac_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn entry_from_analysis(entry: &mut LibraryEntry, analyzed: &AnalyzedTrack) {
-    entry.bpm = Some(analyzed.asset.beatgrid.bpm);
-    entry.first_downbeat_sec = Some(analyzed.asset.beatgrid.first_downbeat_sec);
-    entry.key = analyzed.asset.beatgrid.key.clone();
-    entry.integrated_lufs = Some(analyzed.asset.integrated_lufs);
-    if analyzed.asset.sample_rate > 0 {
-        entry.duration_sec =
-            Some(analyzed.asset.duration_samples as f64 / analyzed.asset.sample_rate as f64);
+fn entry_from_meta(entry: &mut LibraryEntry, meta: &CachedAnalysisMeta) {
+    entry.bpm = Some(meta.asset.beatgrid.bpm);
+    entry.first_downbeat_sec = Some(meta.asset.beatgrid.first_downbeat_sec);
+    entry.key = meta.asset.beatgrid.key.clone();
+    entry.integrated_lufs = Some(meta.asset.integrated_lufs);
+    if meta.asset.sample_rate > 0 {
+        entry.duration_sec = Some(meta.asset.duration_samples as f64 / meta.asset.sample_rate as f64);
     }
     entry.status = LibraryTrackStatus::Ready;
     entry.error = None;
     if entry.content_hash.is_none() {
-        entry.content_hash = fingerprint_file(&analyzed.asset.path).ok();
+        entry.content_hash = fingerprint_file(&meta.asset.path).ok();
     }
+}
+
+fn entry_from_analysis(entry: &mut LibraryEntry, analyzed: &AnalyzedTrack) {
+    entry_from_meta(entry, &analyzed.meta());
 }
 
 fn populate_stem_cache_state(entry: &mut LibraryEntry, stem_cache: Option<&StemCache>) {
@@ -217,13 +213,7 @@ fn populate_stem_cache_state(entry: &mut LibraryEntry, stem_cache: Option<&StemC
         entry.stem_stage = None;
         entry.stem_provider = Some(cached.metadata.provider.label().to_string());
         entry.stem_error = None;
-        entry.stem_files = Some(
-            cached
-                .files
-                .into_iter()
-                .map(|(k, p)| (k, p.to_string_lossy().into_owned()))
-                .collect(),
-        );
+        entry.stem_files = Some(cached.files.into_iter().map(|(k, p)| (k, p.to_string_lossy().into_owned())).collect());
     } else if entry.stem_status == StemStatus::Ready {
         entry.stem_status = StemStatus::NotSplit;
         entry.stem_progress = None;
@@ -232,11 +222,36 @@ fn populate_stem_cache_state(entry: &mut LibraryEntry, stem_cache: Option<&StemC
     }
 }
 
+/// Serialized library index/organisation files ready to be written after dropping the index lock.
+pub struct PendingLibraryWrite {
+    pub generation: u64,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl PendingLibraryWrite {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn flush(self) {
+        for (path, bytes) in self.files {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = write_atomic(&path, &bytes);
+        }
+    }
+}
+
 /// Persistent index of imported library tracks and their cached analysis summaries.
 pub struct LibraryIndex {
     index_path: PathBuf,
     entries: HashMap<String, LibraryEntry>,
     org: LibraryOrganization,
+    auto_persist: bool,
+    write_gen: u64,
+    dirty_index: bool,
+    dirty_org: bool,
 }
 
 impl LibraryIndex {
@@ -244,11 +259,7 @@ impl LibraryIndex {
         Self::load_or_new_with_stems(index_path, cache, None)
     }
 
-    pub fn load_or_new_with_stems(
-        index_path: PathBuf,
-        cache: &AnalysisCache,
-        stem_cache: Option<&StemCache>,
-    ) -> Self {
+    pub fn load_or_new_with_stems(index_path: PathBuf, cache: &AnalysisCache, stem_cache: Option<&StemCache>) -> Self {
         let mut entries: HashMap<String, LibraryEntry> = HashMap::new();
         if let Ok(bytes) = std::fs::read(&index_path) {
             let parsed = serde_json::from_slice::<Vec<LibraryEntry>>(&bytes);
@@ -274,8 +285,8 @@ impl LibraryIndex {
                         }
                     } else if item.status == LibraryTrackStatus::Pending {
                         let p = Path::new(&item.path);
-                        if let Ok(Some(cached)) = cache.try_load_cached(item.title.clone(), p) {
-                            entry_from_analysis(&mut item, &cached);
+                        if let Ok(Some(cached)) = cache.try_load_cached_meta(item.title.clone(), p) {
+                            entry_from_meta(&mut item, &cached);
                         }
                     }
                     populate_stem_cache_state(&mut item, stem_cache);
@@ -284,7 +295,34 @@ impl LibraryIndex {
             }
         }
         let org = Self::load_org(&index_path, &entries);
-        Self { index_path, entries, org }
+        Self { index_path, entries, org, auto_persist: true, write_gen: 0, dirty_index: false, dirty_org: false }
+    }
+
+    /// Defers disk writes so callers holding a mutex can serialize under the lock and write after
+    /// releasing it via [`Self::take_pending_writes`].
+    pub fn with_deferred_writes(mut self) -> Self {
+        self.auto_persist = false;
+        self
+    }
+
+    /// Serializes any dirty `index.json` / `organization.json` bytes in memory so they can be
+    /// flushed after releasing the mutex.
+    pub fn take_pending_writes(&mut self) -> PendingLibraryWrite {
+        let mut files = Vec::new();
+        if self.dirty_index {
+            let list: Vec<&LibraryEntry> = self.entries.values().collect();
+            if let Ok(json) = serde_json::to_vec(&list) {
+                files.push((self.index_path.clone(), json));
+            }
+            self.dirty_index = false;
+        }
+        if self.dirty_org {
+            if let Ok(json) = serde_json::to_vec_pretty(&self.org) {
+                files.push((Self::org_path(&self.index_path), json));
+            }
+            self.dirty_org = false;
+        }
+        PendingLibraryWrite { generation: self.write_gen, files }
     }
 
     fn org_path(index_path: &Path) -> PathBuf {
@@ -335,8 +373,13 @@ impl LibraryIndex {
         }
     }
 
-    fn persist_org(&self) {
-        Self::write_org(&Self::org_path(&self.index_path), &self.org);
+    fn persist_org(&mut self) {
+        self.write_gen = self.write_gen.wrapping_add(1);
+        if self.auto_persist {
+            Self::write_org(&Self::org_path(&self.index_path), &self.org);
+        } else {
+            self.dirty_org = true;
+        }
     }
 
     /// Changes the library's folders or crates; returns the id of a folder or crate it made.
@@ -346,13 +389,18 @@ impl LibraryIndex {
         Ok(made)
     }
 
-    fn persist(&self) {
-        if let Some(parent) = self.index_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let list: Vec<&LibraryEntry> = self.entries.values().collect();
-        if let Ok(json) = serde_json::to_vec(&list) {
-            let _ = write_atomic(&self.index_path, &json);
+    fn persist(&mut self) {
+        self.write_gen = self.write_gen.wrapping_add(1);
+        if self.auto_persist {
+            if let Some(parent) = self.index_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let list: Vec<&LibraryEntry> = self.entries.values().collect();
+            if let Ok(json) = serde_json::to_vec(&list) {
+                let _ = write_atomic(&self.index_path, &json);
+            }
+        } else {
+            self.dirty_index = true;
         }
     }
 
@@ -377,11 +425,7 @@ impl LibraryIndex {
 
     /// The paths an import can skip: songs already in the library that did not fail.
     pub fn imported_paths(&self) -> HashSet<String> {
-        self.entries
-            .iter()
-            .filter(|(_, e)| e.status != LibraryTrackStatus::Failed)
-            .map(|(k, _)| k.clone())
-            .collect()
+        self.entries.iter().filter(|(_, e)| e.status != LibraryTrackStatus::Failed).map(|(k, _)| k.clone()).collect()
     }
 
     /// Adds the songs an [`ImportScan`] found; see [`Self::import_into`]. Only reads memory and
@@ -390,11 +434,8 @@ impl LibraryIndex {
         let mut report = ImportReport::default();
         let base_ts = now_ms();
         let folder = folder.filter(|f| self.org.folder(f).is_some()).map(str::to_string);
-        let mut by_hash: HashMap<String, String> = self
-            .entries
-            .values()
-            .filter_map(|e| Some((e.content_hash.clone()?, e.path.clone())))
-            .collect();
+        let mut by_hash: HashMap<String, String> =
+            self.entries.values().filter_map(|e| Some((e.content_hash.clone()?, e.path.clone()))).collect();
 
         for (idx, found) in scan.files.into_iter().enumerate() {
             let ScannedFile { path, root, hash, title, artist, duration_sec, cached } = found;
@@ -416,7 +457,7 @@ impl LibraryIndex {
                         moved.status = LibraryTrackStatus::Pending;
                         moved.error = None;
                         match &cached {
-                            Some(cached) => entry_from_analysis(&mut moved, cached),
+                            Some(cached) => entry_from_meta(&mut moved, cached),
                             None => report.queued += 1,
                         }
                     }
@@ -450,7 +491,7 @@ impl LibraryIndex {
                 stem_files: None,
             };
             match &cached {
-                Some(cached) => entry_from_analysis(&mut entry, cached),
+                Some(cached) => entry_from_meta(&mut entry, cached),
                 None => report.queued += 1,
             }
             let was_known = self.entries.insert(key.clone(), entry).is_some();
@@ -494,8 +535,8 @@ impl LibraryIndex {
             if !p.exists() {
                 continue;
             }
-            match cache.try_load_cached(entry.title.clone(), p) {
-                Ok(Some(cached)) => entry_from_analysis(entry, &cached),
+            match cache.try_load_cached_meta(entry.title.clone(), p) {
+                Ok(Some(cached)) => entry_from_meta(entry, &cached),
                 _ => {
                     entry.status = LibraryTrackStatus::Pending;
                     entry.error = None;
@@ -553,12 +594,8 @@ impl LibraryIndex {
 
     pub fn snapshot(&self) -> LibrarySnapshot {
         let mut tracks: Vec<LibraryEntry> = self.entries.values().cloned().collect();
-        tracks.sort_by(|a, b| {
-            a.title
-                .to_ascii_lowercase()
-                .cmp(&b.title.to_ascii_lowercase())
-                .then(a.path.cmp(&b.path))
-        });
+        tracks
+            .sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()).then(a.path.cmp(&b.path)));
 
         let mut pending = 0usize;
         let mut ready = 0usize;
@@ -690,13 +727,7 @@ impl LibraryIndex {
             entry.stem_stage = None;
             entry.stem_provider = Some(cached.metadata.provider.label().to_string());
             entry.stem_error = None;
-            entry.stem_files = Some(
-                cached
-                    .files
-                    .iter()
-                    .map(|(k, p)| (*k, p.to_string_lossy().into_owned()))
-                    .collect(),
-            );
+            entry.stem_files = Some(cached.files.iter().map(|(k, p)| (*k, p.to_string_lossy().into_owned())).collect());
             self.persist();
         }
     }
@@ -739,8 +770,8 @@ mod tests {
 
     #[test]
     fn folders_mirror_imports_and_each_song_is_in_the_library_once() {
-        let base = std::env::temp_dir().join(format!("djms_library_org_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let tmp = tempfile::Builder::new().prefix("djmix-lib-org-").tempdir().unwrap();
+        let base = tmp.path();
         let house = base.join("music").join("House");
         let deep = house.join("Deep");
         let elsewhere = base.join("downloads");
@@ -798,13 +829,12 @@ mod tests {
         let snap = lib.snapshot();
         assert_eq!(snap.folders.len(), 1);
         assert_eq!((snap.folders[0].name.as_str(), snap.song_folders.get(&hb)), ("Deep", Some(&snap.folders[0].id)));
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn collects_folders_recursively_analyzes_and_caches_in_library() {
-        let base = std::env::temp_dir().join(format!("djms_library_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let tmp = tempfile::Builder::new().prefix("djmix-lib-test-").tempdir().unwrap();
+        let base = tmp.path();
         let music = base.join("music");
         let sub = music.join("nested");
         let cache_dir = base.join("cache");
@@ -823,25 +853,19 @@ mod tests {
 
         let cache = AnalysisCache::new(cache_dir.clone()).unwrap();
         let mut lib = LibraryIndex::load_or_new(index_path.clone(), &cache);
-        let queued = lib.import_paths(&cache, &[music.clone()]);
+        let queued = lib.import_paths(&cache, std::slice::from_ref(&music));
         assert_eq!(queued, 2);
         let snap1 = lib.snapshot();
         assert_eq!(snap1.total, 2);
         assert_eq!(snap1.pending, 2);
         assert_eq!(snap1.ready, 0);
 
-        let a_entry = snap1
-            .tracks
-            .iter()
-            .find(|t| t.title == "First Groove")
-            .expect("parsed title from filename");
+        let a_entry = snap1.tracks.iter().find(|t| t.title == "First Groove").expect("parsed title from filename");
         assert_eq!(a_entry.artist.as_deref(), Some("Alpha Artist"));
         assert!(a_entry.duration_sec.unwrap_or(0.0) > 5.0);
 
         while let Some(next_path) = lib.next_pending() {
-            let analyzed = cache
-                .load_or_analyze("tmp".into(), Path::new(&next_path))
-                .unwrap();
+            let analyzed = cache.load_or_analyze("tmp".into(), Path::new(&next_path)).unwrap();
             lib.mark_ready(&next_path, &analyzed);
         }
 
@@ -878,10 +902,8 @@ mod tests {
         assert_eq!(fresh.snapshot().total, 0);
         let aside = index_path.with_extension("json.unreadable");
         assert_eq!(std::fs::read(&aside).unwrap(), b"[{\"path\": \"truncated");
-        fresh.import_paths(&cache, &[music.clone()]);
+        fresh.import_paths(&cache, std::slice::from_ref(&music));
         assert_eq!(fresh.snapshot().total, 2, "re-importing restores the library from the cache");
         assert!(aside.exists());
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

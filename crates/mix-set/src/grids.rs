@@ -49,7 +49,9 @@ impl GridOverrides {
         let path = path.into();
         let src = match std::fs::read_to_string(&path) {
             Ok(src) => src,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GridOverrides { path, ..Default::default() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(GridOverrides { path, ..Default::default() });
+            }
             Err(e) => return Err(SetError::Io(format!("{}: {e}", path.display()))),
         };
         let mut grids = BTreeMap::new();
@@ -69,7 +71,8 @@ impl GridOverrides {
                 let (Some(hash), Some(bpm)) = (hash, bpm) else {
                     return Err(format!("`song \"{file}\"` needs `hash` and `bpm`"));
                 };
-                let downbeat_sec = text::want_seconds(&src, &props, "downbeat").map_err(|e| e.to_string())?.unwrap_or(0.0);
+                let downbeat_sec =
+                    text::want_seconds(&src, &props, "downbeat").map_err(|e| e.to_string())?.unwrap_or(0.0);
                 let grid = GridOverride { file, bpm, downbeat_sec };
                 grid.check()?;
                 Ok((hash, grid))
@@ -166,8 +169,8 @@ mod tests {
 
     #[test]
     fn overrides_persist_and_replace_the_analysed_grid() {
-        let path = std::env::temp_dir().join(format!("mix-set-grids-{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::Builder::new().prefix("djmix-grids-").tempdir().unwrap();
+        let path = dir.path().join("grids.txt");
         let mut grids = GridOverrides::open(&path).unwrap();
         grids.set("abc", GridOverride { file: "H \"x\".flac".into(), bpm: 125.0, downbeat_sec: 0.849 }).unwrap();
         let back = GridOverrides::open(&path).unwrap();
@@ -180,12 +183,12 @@ mod tests {
         .into();
         let fixed = WithGrids { songs: &songs, grids: &back }.song("abc").unwrap();
         assert_eq!((fixed.bpm, fixed.downbeat_sec, fixed.duration_sec), (125.0, 0.849, 180.0));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_bad_entry_is_skipped_and_never_written() {
-        let path = std::env::temp_dir().join(format!("mix-set-grids-bad-{}.txt", std::process::id()));
+        let dir = tempfile::Builder::new().prefix("djmix-grids-bad-").tempdir().unwrap();
+        let path = dir.path().join("grids.txt");
         std::fs::write(
             &path,
             "song \"ok.flac\" { hash = \"aa\" bpm = 124.000 downbeat = 0.1s }\nsong \"bad.flac\" { hash = \"bb\" bpm = inf }\n",
@@ -197,6 +200,5 @@ mod tests {
         let inf = GridOverride { file: "x.flac".into(), bpm: f64::INFINITY, downbeat_sec: 0.0 };
         assert!(grids.set("cc", inf).is_err());
         assert!(grids.set("cc", GridOverride { file: "x.flac".into(), bpm: 128.0, downbeat_sec: f64::NAN }).is_err());
-        let _ = std::fs::remove_file(&path);
     }
 }

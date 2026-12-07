@@ -227,9 +227,7 @@ mod tests {
             block.right[i] = s;
         }
         eq.process(&mut block);
-        let peak = block.left[2048..]
-            .iter()
-            .fold(0.0_f64, |m, &x| m.max(x.abs()));
+        let peak = block.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
         assert!(peak < 0.01, "50 Hz should be killed, got peak {peak}");
     }
 

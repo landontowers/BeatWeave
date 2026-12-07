@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -21,19 +21,12 @@ impl SpscStereoRing {
     fn new(pow2_cap: usize) -> Self {
         assert!(pow2_cap.is_power_of_two() && pow2_cap >= 2);
         let slots = (0..pow2_cap).map(|_| AtomicU64::new(0)).collect();
-        Self {
-            slots,
-            mask: pow2_cap - 1,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-        }
+        Self { slots, mask: pow2_cap - 1, head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
     }
 
     #[inline]
     fn len(&self) -> usize {
-        self.head
-            .load(Ordering::Acquire)
-            .wrapping_sub(self.tail.load(Ordering::Acquire))
+        self.head.load(Ordering::Acquire).wrapping_sub(self.tail.load(Ordering::Acquire))
     }
 
     fn push_slice(&self, left: &[f64], right: &[f64]) -> usize {
@@ -197,9 +190,7 @@ impl PreviewTransport {
             )
             .map_err(|e| MixError::DspInit(format!("build_output_stream failed: {e}")))?;
 
-        stream
-            .play()
-            .map_err(|e| MixError::DspProcess(format!("stream play failed: {e}")))?;
+        stream.play().map_err(|e| MixError::DspProcess(format!("stream play failed: {e}")))?;
 
         Ok(Self {
             cursor,
@@ -269,10 +260,8 @@ fn open_default_output() -> Result<(cpal::Device, cpal::StreamConfig), MixError>
     let device = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| MixError::DspInit("no default audio output device available".into()))?;
-    let config = device
-        .default_output_config()
-        .map_err(|e| MixError::DspInit(format!("output config error: {e}")))?
-        .into();
+    let config =
+        device.default_output_config().map_err(|e| MixError::DspInit(format!("output config error: {e}")))?.into();
     Ok((device, config))
 }
 
@@ -283,20 +272,12 @@ struct RingFeeder {
 
 impl RingFeeder {
     fn new(mix_rate: u32, device_rate: u32, block_size: usize) -> Result<Self, MixError> {
-        let resampler = if mix_rate == device_rate {
-            None
-        } else {
-            Some(StreamResampler::new(mix_rate, device_rate, block_size)?)
-        };
+        let resampler =
+            if mix_rate == device_rate { None } else { Some(StreamResampler::new(mix_rate, device_rate, block_size)?) };
         Ok(Self { resampler })
     }
 
-    fn push(
-        &mut self,
-        ring: &SpscStereoRing,
-        left: &[f64],
-        right: &[f64],
-    ) -> Result<(), MixError> {
+    fn push(&mut self, ring: &SpscStereoRing, left: &[f64], right: &[f64]) -> Result<(), MixError> {
         let (left, right) = match &mut self.resampler {
             Some(rs) => rs.process(left, right)?,
             None => (left, right),
@@ -304,6 +285,58 @@ impl RingFeeder {
         ring.push_slice(left, right);
         Ok(())
     }
+}
+
+#[inline]
+fn write_frame(data: &mut [f32], frame: usize, channels: usize, l: f32, r: f32) {
+    if channels == 1 {
+        data[frame] = 0.5 * (l + r);
+    } else if channels >= 2 {
+        data[frame * channels] = l;
+        data[frame * channels + 1] = r;
+        for c in 2..channels {
+            data[frame * channels + c] = 0.0;
+        }
+    }
+}
+
+/// Streams `RenderedAudio` directly to the OS default audio output device via `cpal`.
+pub fn play_audio_blocking(audio: &RenderedAudio) -> Result<(), MixError> {
+    let (device, config) = open_default_output()?;
+    let channels = config.channels as usize;
+    let (left, right) = resample_stereo(audio.sample_rate, config.sample_rate, &audio.left, &audio.right)?;
+    let total_frames = left.len();
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let cursor_cb = Arc::clone(&cursor);
+
+    let left = Arc::new(left);
+    let right = Arc::new(right);
+
+    let stream = device
+        .build_output_stream(
+            config,
+            move |data: &mut [f32], _| {
+                let pos = cursor_cb.load(Ordering::Relaxed);
+                let frames_needed = data.len() / channels.max(1);
+                for f in 0..frames_needed {
+                    let idx = pos + f;
+                    let (l, r) = if idx < total_frames { (left[idx] as f32, right[idx] as f32) } else { (0.0, 0.0) };
+                    write_frame(data, f, channels, l, r);
+                }
+                cursor_cb.store((pos + frames_needed).min(total_frames), Ordering::Relaxed);
+            },
+            |err| eprintln!("cpal stream error: {err}"),
+            None,
+        )
+        .map_err(|e| MixError::DspInit(format!("build_output_stream failed: {e}")))?;
+
+    stream.play().map_err(|e| MixError::DspProcess(format!("stream play failed: {e}")))?;
+
+    while cursor.load(Ordering::Relaxed) < total_frames {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -331,63 +364,4 @@ mod tests {
         }
         assert_eq!(out, vec![(6.0, -6.0), (7.0, -7.0), (9.0, -9.0), (10.0, -10.0), (11.0, -11.0)]);
     }
-}
-
-#[inline]
-fn write_frame(data: &mut [f32], frame: usize, channels: usize, l: f32, r: f32) {
-    if channels == 1 {
-        data[frame] = 0.5 * (l + r);
-    } else if channels >= 2 {
-        data[frame * channels] = l;
-        data[frame * channels + 1] = r;
-        for c in 2..channels {
-            data[frame * channels + c] = 0.0;
-        }
-    }
-}
-
-/// Streams `RenderedAudio` directly to the OS default audio output device via `cpal`.
-pub fn play_audio_blocking(audio: &RenderedAudio) -> Result<(), MixError> {
-    let (device, config) = open_default_output()?;
-    let channels = config.channels as usize;
-    let (left, right) =
-        resample_stereo(audio.sample_rate, config.sample_rate, &audio.left, &audio.right)?;
-    let total_frames = left.len();
-    let cursor = Arc::new(AtomicUsize::new(0));
-    let cursor_cb = Arc::clone(&cursor);
-
-    let left = Arc::new(left);
-    let right = Arc::new(right);
-
-    let stream = device
-        .build_output_stream(
-            config,
-            move |data: &mut [f32], _| {
-                let pos = cursor_cb.load(Ordering::Relaxed);
-                let frames_needed = data.len() / channels.max(1);
-                for f in 0..frames_needed {
-                    let idx = pos + f;
-                    let (l, r) = if idx < total_frames {
-                        (left[idx] as f32, right[idx] as f32)
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    write_frame(data, f, channels, l, r);
-                }
-                cursor_cb.store((pos + frames_needed).min(total_frames), Ordering::Relaxed);
-            },
-            |err| eprintln!("cpal stream error: {err}"),
-            None,
-        )
-        .map_err(|e| MixError::DspInit(format!("build_output_stream failed: {e}")))?;
-
-    stream
-        .play()
-        .map_err(|e| MixError::DspProcess(format!("stream play failed: {e}")))?;
-
-    while cursor.load(Ordering::Relaxed) < total_frames {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    Ok(())
 }

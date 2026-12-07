@@ -17,3 +17,6 @@ serde_json.workspace = true
 cpal.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
+
+[dev-dependencies]
+tempfile.workspace = true

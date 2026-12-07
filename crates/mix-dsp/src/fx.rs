@@ -88,11 +88,7 @@ struct CombFilter {
 
 impl CombFilter {
     fn new(size: usize) -> Self {
-        Self {
-            buf: vec![0.0; size.max(1)],
-            idx: 0,
-            filter_store: 0.0,
-        }
+        Self { buf: vec![0.0; size.max(1)], idx: 0, filter_store: 0.0 }
     }
 
     #[inline]
@@ -118,10 +114,7 @@ struct AllpassFilter {
 
 impl AllpassFilter {
     fn new(size: usize) -> Self {
-        Self {
-            buf: vec![0.0; size.max(1)],
-            idx: 0,
-        }
+        Self { buf: vec![0.0; size.max(1)], idx: 0 }
     }
 
     #[inline]
@@ -169,18 +162,13 @@ impl StereoReverb {
         // ~150 Hz 1-pole high-pass prevents sub-bass muddiness in the reverb tank
         let hp_coeff = (-2.0 * std::f64::consts::PI * 150.0 / sr).exp();
 
-        let combs_l = comb_tunings
-            .iter()
-            .map(|&t| CombFilter::new((t as f64 * scale).round() as usize))
-            .collect();
+        let combs_l = comb_tunings.iter().map(|&t| CombFilter::new((t as f64 * scale).round() as usize)).collect();
         let combs_r = comb_tunings
             .iter()
             .map(|&t| CombFilter::new(((t + stereo_spread) as f64 * scale).round() as usize))
             .collect();
-        let allpasses_l = allpass_tunings
-            .iter()
-            .map(|&t| AllpassFilter::new((t as f64 * scale).round() as usize))
-            .collect();
+        let allpasses_l =
+            allpass_tunings.iter().map(|&t| AllpassFilter::new((t as f64 * scale).round() as usize)).collect();
         let allpasses_r = allpass_tunings
             .iter()
             .map(|&t| AllpassFilter::new(((t + stereo_spread) as f64 * scale).round() as usize))

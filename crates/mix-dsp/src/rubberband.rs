@@ -31,18 +31,9 @@ unsafe extern "C" {
     fn rubberband_get_start_delay(state: RubberBandState) -> c_uint;
     fn rubberband_get_preferred_start_pad(state: RubberBandState) -> c_uint;
     fn rubberband_get_samples_required(state: RubberBandState) -> c_uint;
-    fn rubberband_process(
-        state: RubberBandState,
-        input: *const *const c_float,
-        samples: c_uint,
-        final_block: c_int,
-    );
+    fn rubberband_process(state: RubberBandState, input: *const *const c_float, samples: c_uint, final_block: c_int);
     fn rubberband_available(state: RubberBandState) -> c_int;
-    fn rubberband_retrieve(
-        state: RubberBandState,
-        output: *const *mut c_float,
-        samples: c_uint,
-    ) -> c_uint;
+    fn rubberband_retrieve(state: RubberBandState, output: *const *mut c_float, samples: c_uint) -> c_uint;
 }
 
 /// Safe wrapper around `librubberband` R3 ("Finer") real-time stereo time stretcher.
@@ -66,8 +57,7 @@ impl RubberBandStretcher {
             | OPTION_FORMANT_PRESERVED;
 
         let raw = unsafe { rubberband_new(sample_rate, 2, options, initial_time_ratio, 1.0) };
-        let state = NonNull::new(raw)
-            .ok_or_else(|| MixError::DspInit("rubberband_new returned null".into()))?;
+        let state = NonNull::new(raw).ok_or_else(|| MixError::DspInit("rubberband_new returned null".into()))?;
 
         Ok(Self {
             state,
@@ -111,12 +101,7 @@ impl RubberBandStretcher {
 
         let ptrs = [self.in_left.as_ptr(), self.in_right.as_ptr()];
         unsafe {
-            rubberband_process(
-                self.state.as_ptr(),
-                ptrs.as_ptr(),
-                left.len() as c_uint,
-                if is_final { 1 } else { 0 },
-            );
+            rubberband_process(self.state.as_ptr(), ptrs.as_ptr(), left.len() as c_uint, if is_final { 1 } else { 0 });
         }
     }
 
@@ -131,9 +116,7 @@ impl RubberBandStretcher {
         self.out_right.resize(want, 0.0);
 
         let mut ptrs = [self.out_left.as_mut_ptr(), self.out_right.as_mut_ptr()];
-        let got = unsafe {
-            rubberband_retrieve(self.state.as_ptr(), ptrs.as_mut_ptr(), want as c_uint) as usize
-        };
+        let got = unsafe { rubberband_retrieve(self.state.as_ptr(), ptrs.as_mut_ptr(), want as c_uint) as usize };
 
         for i in 0..got {
             out_l[i] = self.out_left[i] as f64;
@@ -223,10 +206,7 @@ mod tests {
             }
             let first_nz = out.iter().position(|&x| x.abs() > 0.05).unwrap_or(99999);
             eprintln!("ratio={ratio}: start_delay={reported_delay}, start_pad={start_pad}, first_nz={first_nz}");
-            assert!(
-                first_nz < 48,
-                "ratio={ratio}: sine should start near compensated sample 0, got {first_nz}"
-            );
+            assert!(first_nz < 48, "ratio={ratio}: sine should start near compensated sample 0, got {first_nz}");
         }
     }
 }

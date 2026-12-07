@@ -3,9 +3,11 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use mix_analysis::{AnalysisCache, analyze_flac_track};
-use mix_engine::{EngineService, ImportInto, LibrarySongs, RenderOptions, TrackLocator, import_mix_file, total_mix_beats};
+use mix_engine::{
+    EngineService, ImportInto, LibrarySongs, RenderOptions, TrackLocator, import_mix_file, total_mix_beats,
+};
 use mix_set::{
-    CompiledSet, GridOverride, GridOverrides, JointKind, SongSource, Setlist, TransitionStore, WithGrids,
+    CompiledSet, GridOverride, GridOverrides, JointKind, Setlist, SongSource, TransitionStore, WithGrids,
     compile_setlist, default_data_dir,
 };
 
@@ -157,10 +159,7 @@ enum SetCommand {
 /// Says on stderr which songs were found through the library and which are missing.
 fn report_tracks(snap: &mix_engine::ProjectSnapshot) {
     if !snap.relocated_tracks.is_empty() {
-        eprintln!(
-            "found {} song(s) through the library (not at the script's paths)",
-            snap.relocated_tracks.len()
-        );
+        eprintln!("found {} song(s) through the library (not at the script's paths)", snap.relocated_tracks.len());
     }
     for m in &snap.missing_tracks {
         eprintln!("missing: {} (\"{}\" is not on disk or in the library; it will be silent)", m.id, m.path);
@@ -187,37 +186,19 @@ fn run(cli: Cli) -> Result<(), String> {
             );
         }
         Command::Analyze { track } => {
-            let analyzed =
-                analyze_flac_track("track".into(), &track).map_err(|e| e.to_string())?;
+            let analyzed = analyze_flac_track("track".into(), &track).map_err(|e| e.to_string())?;
             let json = serde_json::to_string_pretty(&analyzed.asset).map_err(|e| e.to_string())?;
             println!("{json}");
         }
         Command::Render { script, render } => render_script(&script, render)?,
         Command::Set(cmd) => run_set(cmd)?,
-        Command::Preview {
-            script,
-            from,
-            to,
-            click_track,
-            solo,
-        } => {
+        Command::Preview { script, from, to, click_track, solo } => {
             let mut svc = EngineService::new(default_cache_dir()).map_err(|e| e.to_string())?;
             report_tracks(&svc.load_script(&script).map_err(|e| e.to_string())?);
-            let opts = RenderOptions {
-                block_size: 512,
-                click_track,
-                solo_deck: solo,
-                muted_decks: Vec::new(),
-            };
+            let opts = RenderOptions { block_size: 512, click_track, solo_deck: solo, muted_decks: Vec::new() };
             svc.play_range(from, to, &opts).map_err(|e| e.to_string())?;
         }
-        Command::ExportMeta {
-            script,
-            audio_name,
-            cue,
-            json,
-            txt,
-        } => {
+        Command::ExportMeta { script, audio_name, cue, json, txt } => {
             let mut svc = EngineService::new(default_cache_dir()).map_err(|e| e.to_string())?;
             report_tracks(&svc.load_script(&script).map_err(|e| e.to_string())?);
             svc.export_metadata(&audio_name, cue.as_deref(), json.as_deref(), txt.as_deref())
@@ -245,16 +226,10 @@ fn render_script(script: &Path, args: RenderArgs) -> Result<(), String> {
         mix_types::write_replace(&copied_mix, text).map_err(|e| e.to_string())?;
     }
 
-    let opts = RenderOptions {
-        block_size: 512,
-        click_track,
-        solo_deck: solo,
-        muted_decks: Vec::new(),
-    };
+    let opts = RenderOptions { block_size: 512, click_track, solo_deck: solo, muted_decks: Vec::new() };
     match (from, to) {
         (Some(s), Some(e)) => {
-            svc.render_range(s, e, &out_flac, &opts)
-                .map_err(|err| err.to_string())?;
+            svc.render_range(s, e, &out_flac, &opts).map_err(|err| err.to_string())?;
         }
         _ => {
             let mut last_pct = 0;
@@ -273,12 +248,8 @@ fn render_script(script: &Path, args: RenderArgs) -> Result<(), String> {
         }
     }
     if let Some(cue_path) = cue {
-        let audio_name = out_flac
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mix.flac");
-        svc.export_metadata(audio_name, Some(&cue_path), None, None)
-            .map_err(|err| err.to_string())?;
+        let audio_name = out_flac.file_name().and_then(|s| s.to_str()).unwrap_or("mix.flac");
+        svc.export_metadata(audio_name, Some(&cue_path), None, None).map_err(|err| err.to_string())?;
     }
     println!(
         "Exported bundle to {} ({}, {})",
@@ -329,7 +300,8 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
             let cache_dir = default_cache_dir();
             let cache = AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
             let mut library = library_songs(&default_data_dir(), &cache_dir);
-            let name = name.unwrap_or_else(|| setlist.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+            let name = name
+                .unwrap_or_else(|| setlist.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
             let mut set = Setlist::new(&name);
             set.master_bpm = master_bpm;
             for path in &songs {
@@ -343,7 +315,8 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
         }
         SetCommand::Check { setlist, data } => {
             let (set, compiled) = compile_set_file(&setlist, &data)?;
-            let tempo = |beat: f64| compiled.positions.iter().rev().find(|p| p.start_beat <= beat).map_or(120.0, |p| p.bpm);
+            let tempo =
+                |beat: f64| compiled.positions.iter().rev().find(|p| p.start_beat <= beat).map_or(120.0, |p| p.bpm);
             let mut secs = 0.0;
             let mut last = 0.0;
             for (i, (entry, pos)) in set.entries.iter().zip(&compiled.positions).enumerate() {
@@ -433,7 +406,9 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
             let (Some(bpm), Some(downbeat)) = (bpm.or(base.map(|b| b.0)), downbeat.or(base.map(|b| b.1))) else {
                 return Err(format!("{file} is not analysed: give both --bpm and --downbeat"));
             };
-            grids.set(&hash, GridOverride { file: file.clone(), bpm, downbeat_sec: downbeat }).map_err(|e| e.to_string())?;
+            grids
+                .set(&hash, GridOverride { file: file.clone(), bpm, downbeat_sec: downbeat })
+                .map_err(|e| e.to_string())?;
             println!("{file}: {bpm:.3} BPM, first downbeat {downbeat:.4}s");
         }
         SetCommand::Render { setlist, joint, mut render, data } => {
@@ -444,7 +419,8 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
                     .and_then(|i| compiled.joints.get(i))
                     .ok_or_else(|| format!("the setlist has transitions 1 to {}", compiled.joints.len()))?;
                 let ast = mix_dsl::parse_script(&compiled.script).map_err(|e| e.to_string())?;
-                let mix = mix_dsl::compile_script(&ast, &std::collections::HashMap::new()).map_err(|e| e.to_string())?;
+                let mix =
+                    mix_dsl::compile_script(&ast, &std::collections::HashMap::new()).map_err(|e| e.to_string())?;
                 let secs = |beat: f64| mix.tempo_map.beat_to_seconds(beat.max(0.0));
                 render.from = Some(secs(j.at_beat - 4.0));
                 render.to = Some(secs(j.at_beat + j.transition.length + 4.0));
@@ -484,18 +460,8 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn resolve_export_paths(
-    script: &Path,
-    output: Option<PathBuf>,
-    name: Option<String>,
-) -> (PathBuf, PathBuf, String) {
-    let stem = name.unwrap_or_else(|| {
-        script
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mix")
-            .to_string()
-    });
+fn resolve_export_paths(script: &Path, output: Option<PathBuf>, name: Option<String>) -> (PathBuf, PathBuf, String) {
+    let stem = name.unwrap_or_else(|| script.file_stem().and_then(|s| s.to_str()).unwrap_or("mix").to_string());
     match output {
         Some(out) => {
             let dir = out
@@ -530,31 +496,27 @@ mod tests {
 
     #[test]
     fn the_same_file_is_recognised_however_it_is_spelled() {
-        let dir = std::env::temp_dir().join(format!("djmix-cli-same-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::Builder::new().prefix("djmix-cli-same-").tempdir().unwrap();
+        let dir = tmp.path();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("x.mix"), "x").unwrap();
         assert!(is_same_file(&dir.join("x.mix"), &dir.join("sub").join("..").join("x.mix")));
         assert!(!is_same_file(&dir.join("x.mix"), &dir.join("y.mix")), "a file that doesn't exist yet");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn parses_cli_subcommands() {
-        let cli = Cli::try_parse_from([
-            "djmix",
-            "render",
-            "set.mix",
-            "-o",
-            "out.flac",
-            "--click-track",
-            "--cue",
-            "out.cue",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["djmix", "render", "set.mix", "-o", "out.flac", "--click-track", "--cue", "out.cue"])
+                .unwrap();
         assert!(matches!(cli.command, Command::Render { render: RenderArgs { click_track: true, .. }, .. }));
-        let cli = Cli::try_parse_from(["djmix", "set", "render", "friday.set", "--data", "t", "--from", "0", "--to", "64"]).unwrap();
-        assert!(matches!(cli.command, Command::Set(SetCommand::Render { render: RenderArgs { from: Some(_), .. }, .. })));
+        let cli =
+            Cli::try_parse_from(["djmix", "set", "render", "friday.set", "--data", "t", "--from", "0", "--to", "64"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Set(SetCommand::Render { render: RenderArgs { from: Some(_), .. }, .. })
+        ));
 
         let (flac, dir, bundle) = resolve_export_paths(
             &PathBuf::from("examples/tech_house_test.mix"),
@@ -563,9 +525,6 @@ mod tests {
         );
         assert_eq!(bundle, "tech_house_transition");
         assert_eq!(dir, PathBuf::from("exports/tech_house_transition"));
-        assert_eq!(
-            flac,
-            PathBuf::from("exports/tech_house_transition/tech_house_transition.flac")
-        );
+        assert_eq!(flac, PathBuf::from("exports/tech_house_transition/tech_house_transition.flac"));
     }
 }

@@ -9,3 +9,6 @@ license.workspace = true
 mix-types = { path = "../mix-types" }
 mix-dsl = { path = "../mix-dsl" }
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

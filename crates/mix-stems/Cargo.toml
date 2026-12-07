@@ -17,3 +17,6 @@ cubecl = "0.9.0"
 pollster = "0.4"
 sha2 = "0.10"
 ureq = "3"
+
+[dev-dependencies]
+tempfile.workspace = true

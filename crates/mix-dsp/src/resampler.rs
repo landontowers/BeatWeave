@@ -1,7 +1,6 @@
 use mix_types::MixError;
 use rubato::{
-    Resampler, SincFixedIn, SincFixedOut, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
+    Resampler, SincFixedIn, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 
 /// Vinyl-style variable-speed stereo resampler (pitch shifts proportionally with tempo).
@@ -20,23 +19,14 @@ impl VinylResampler {
             oversampling_factor: 128,
             window: WindowFunction::BlackmanHarris2,
         };
-        let inner = SincFixedOut::<f64>::new(
-            initial_ratio.clamp(0.25, 4.0),
-            4.0,
-            params,
-            output_block_size,
-            2,
-        )
-        .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
+        let inner = SincFixedOut::<f64>::new(initial_ratio.clamp(0.25, 4.0), 4.0, params, output_block_size, 2)
+            .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
 
         let max_in = inner.input_frames_max();
         Ok(Self {
             inner,
             scratch_in: [Vec::with_capacity(max_in), Vec::with_capacity(max_in)],
-            scratch_out: [
-                vec![0.0; output_block_size],
-                vec![0.0; output_block_size],
-            ],
+            scratch_out: [vec![0.0; output_block_size], vec![0.0; output_block_size]],
         })
     }
 
@@ -95,9 +85,7 @@ pub struct StreamResampler {
 impl StreamResampler {
     pub fn new(src_rate: u32, dst_rate: u32, chunk_size: usize) -> Result<Self, MixError> {
         if src_rate == 0 || dst_rate == 0 || chunk_size == 0 {
-            return Err(MixError::DspInit(
-                "stream resampler needs non-zero rates and chunk size".into(),
-            ));
+            return Err(MixError::DspInit("stream resampler needs non-zero rates and chunk size".into()));
         }
         let params = SincInterpolationParameters {
             sinc_len: 128,
@@ -106,14 +94,8 @@ impl StreamResampler {
             oversampling_factor: 128,
             window: WindowFunction::BlackmanHarris2,
         };
-        let inner = SincFixedIn::<f64>::new(
-            dst_rate as f64 / src_rate as f64,
-            1.0,
-            params,
-            chunk_size,
-            2,
-        )
-        .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
+        let inner = SincFixedIn::<f64>::new(dst_rate as f64 / src_rate as f64, 1.0, params, chunk_size, 2)
+            .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
         let out_max = inner.output_frames_max();
         Ok(Self {
             inner,
@@ -146,9 +128,7 @@ pub fn resample_stereo(
     right: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>), MixError> {
     if left.len() != right.len() {
-        return Err(MixError::DspProcess(
-            "left and right channel lengths must match for resampling".into(),
-        ));
+        return Err(MixError::DspProcess("left and right channel lengths must match for resampling".into()));
     }
     if src_rate == dst_rate || left.is_empty() {
         return Ok((left.to_vec(), right.to_vec()));
@@ -216,8 +196,7 @@ mod tests {
         let in_r = vec![-0.25; need];
         let mut out_l = vec![0.0; 512];
         let mut out_r = vec![0.0; 512];
-        r.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
-            .expect("process");
+        r.process_block(&in_l, &in_r, &mut out_l, &mut out_r).expect("process");
         let delay = r.output_delay();
         assert!(delay > 0 && delay < 256, "unexpected output_delay {delay}");
         r.set_resample_ratio(0.95).expect("set ratio");
@@ -241,9 +220,7 @@ mod tests {
         assert_eq!(out_r.len(), dst_sr as usize);
 
         // Verify 1 kHz tone amplitude is preserved in steady-state middle
-        let peak = out_l[4000..44_000]
-            .iter()
-            .fold(0.0_f64, |m, &x| m.max(x.abs()));
+        let peak = out_l[4000..44_000].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
         assert!((peak - 0.5).abs() < 0.02, "expected ~0.5 peak, got {peak}");
     }
 }
@@ -283,4 +260,3 @@ mod stream_tests {
         assert!(!l.is_empty() && l.len() <= 256);
     }
 }
-

@@ -8,9 +8,7 @@ pub struct StereoPanner {
 
 impl StereoPanner {
     pub fn new(sample_rate: u32) -> Self {
-        Self {
-            pan: OnePoleSmoother::new(0.0, 8.0, sample_rate),
-        }
+        Self { pan: OnePoleSmoother::new(0.0, 8.0, sample_rate) }
     }
 
     pub fn set_pan(&mut self, pan: f64) {
@@ -281,8 +279,7 @@ impl BeatRepeatRoll {
     pub fn set_params(&mut self, active: bool, slice_beats: f64, bpm: f64) {
         self.slice_beats = slice_beats.clamp(0.0625, 4.0);
         let max_cap = self.sample_rate as usize * 4;
-        let target_len = ((self.slice_beats * 60.0 / bpm.max(20.0)) * self.sample_rate as f64)
-            .round() as usize;
+        let target_len = ((self.slice_beats * 60.0 / bpm.max(20.0)) * self.sample_rate as f64).round() as usize;
         let target_len = target_len.clamp(64, max_cap);
 
         if active && !self.active {
@@ -393,18 +390,10 @@ impl StereoPhaser {
 
             let dry_l = *l;
             let dry_r = *r;
-            let wet_l = Self::allpass_cascade(
-                dry_l + self.fb_l * self.feedback,
-                a_l,
-                &mut self.x_prev_l,
-                &mut self.y_prev_l,
-            );
-            let wet_r = Self::allpass_cascade(
-                dry_r + self.fb_r * self.feedback,
-                a_r,
-                &mut self.x_prev_r,
-                &mut self.y_prev_r,
-            );
+            let wet_l =
+                Self::allpass_cascade(dry_l + self.fb_l * self.feedback, a_l, &mut self.x_prev_l, &mut self.y_prev_l);
+            let wet_r =
+                Self::allpass_cascade(dry_r + self.fb_r * self.feedback, a_r, &mut self.x_prev_r, &mut self.y_prev_r);
             self.fb_l = wet_l.clamp(-4.0, 4.0);
             self.fb_r = wet_r.clamp(-4.0, 4.0);
 
@@ -559,11 +548,7 @@ pub struct TempoAutoPan {
 
 impl TempoAutoPan {
     pub fn new(sample_rate: u32) -> Self {
-        Self {
-            sample_rate,
-            mix: OnePoleSmoother::new(0.0, 10.0, sample_rate),
-            rate_beats: 2.0,
-        }
+        Self { sample_rate, mix: OnePoleSmoother::new(0.0, 10.0, sample_rate), rate_beats: 2.0 }
     }
 
     pub fn set_params(&mut self, mix: f64, rate_beats: f64) {
@@ -601,11 +586,7 @@ pub struct TempoTremolo {
 
 impl TempoTremolo {
     pub fn new(sample_rate: u32) -> Self {
-        Self {
-            sample_rate,
-            mix: OnePoleSmoother::new(0.0, 10.0, sample_rate),
-            rate_beats: 0.5,
-        }
+        Self { sample_rate, mix: OnePoleSmoother::new(0.0, 10.0, sample_rate), rate_beats: 0.5 }
     }
 
     pub fn set_params(&mut self, mix: f64, rate_beats: f64) {

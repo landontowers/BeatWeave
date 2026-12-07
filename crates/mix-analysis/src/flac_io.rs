@@ -53,10 +53,7 @@ pub fn read_flac_metadata(path: &Path) -> Result<FlacMetadata, MixError> {
         bits_per_sample: si.bits_per_sample,
         total_samples: si.samples,
     };
-    let duration_sec = si
-        .samples
-        .filter(|_| si.sample_rate > 0)
-        .map(|s| s as f64 / si.sample_rate as f64);
+    let duration_sec = si.samples.filter(|_| si.sample_rate > 0).map(|s| s as f64 / si.sample_rate as f64);
     let mut title = None;
     let mut artist = None;
     for (k, v) in reader.tags() {
@@ -70,12 +67,7 @@ pub fn read_flac_metadata(path: &Path) -> Result<FlacMetadata, MixError> {
             artist = Some(trimmed.to_string());
         }
     }
-    Ok(FlacMetadata {
-        info,
-        duration_sec,
-        title,
-        artist,
-    })
+    Ok(FlacMetadata { info, duration_sec, title, artist })
 }
 
 /// A picture embedded in a FLAC file (album art).
@@ -211,16 +203,9 @@ const MAX_EXPANSION: u64 = 100;
 const LARGE_RAW_BYTES: u64 = 256 << 20;
 
 /// Encodes stereo `f64` samples (`[-1.0, 1.0]`) to a 24-bit lossless FLAC file.
-pub fn encode_flac_24bit(
-    path: &Path,
-    sample_rate: u32,
-    left: &[f64],
-    right: &[f64],
-) -> Result<(), MixError> {
+pub fn encode_flac_24bit(path: &Path, sample_rate: u32, left: &[f64], right: &[f64]) -> Result<(), MixError> {
     if left.len() != right.len() {
-        return Err(MixError::DspProcess(
-            "left and right channel lengths must match for FLAC encode".into(),
-        ));
+        return Err(MixError::DspProcess("left and right channel lengths must match for FLAC encode".into()));
     }
     let mut given = false;
     encode_flac_24bit_streaming(path, sample_rate, Some(left.len() as u64), |l, r| {
@@ -258,7 +243,11 @@ impl FlacEncoder {
         // SAFETY: the encoder is live; libFLAC returns a static C string.
         unsafe {
             let s = libflac_sys::FLAC__stream_encoder_get_resolved_state_string(self.enc);
-            if s.is_null() { "unknown error".into() } else { std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned() }
+            if s.is_null() {
+                "unknown error".into()
+            } else {
+                std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()
+            }
         }
     }
 }
@@ -323,7 +312,11 @@ pub fn encode_flac_24bit_streaming(
             let table = f::FLAC__metadata_object_new(f::FLAC__METADATA_TYPE_SEEKTABLE);
             if !table.is_null() {
                 encoder.seek_table = table;
-                if f::FLAC__metadata_object_seektable_template_append_spaced_points_by_samples(table, sample_rate * 10, total) != 0
+                if f::FLAC__metadata_object_seektable_template_append_spaced_points_by_samples(
+                    table,
+                    sample_rate * 10,
+                    total,
+                ) != 0
                     && f::FLAC__metadata_object_seektable_template_sort(table, 1) != 0
                 {
                     let mut blocks = [table];
@@ -362,7 +355,9 @@ pub fn encode_flac_24bit_streaming(
                     interleaved.push((r * max_val).round().clamp(min_val, max_val) as i32);
                 }
                 // SAFETY: `interleaved` holds `l.len()` stereo frames.
-                if unsafe { f::FLAC__stream_encoder_process_interleaved(enc, interleaved.as_ptr(), l.len() as u32) } == 0 {
+                if unsafe { f::FLAC__stream_encoder_process_interleaved(enc, interleaved.as_ptr(), l.len() as u32) }
+                    == 0
+                {
                     return Err(fail("encode", encoder.state()));
                 }
             }
@@ -524,8 +519,8 @@ mod tests {
 
     #[test]
     fn streamed_encoding_matches_encoding_all_at_once() {
-        let dir = std::env::temp_dir().join(format!("djms_stream_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new().prefix("djmix-stream-").tempdir().unwrap();
+        let dir = tmp.path();
         let n = 44_100 * 3 + 123;
         let left: Vec<f64> = (0..n).map(|i| (i as f64 * 0.01).sin() * 0.5).collect();
         let right: Vec<f64> = (0..n).map(|i| (i as f64 * 0.013).cos() * 0.4).collect();
@@ -553,7 +548,9 @@ mod tests {
         assert_eq!((back.info.bits_per_sample, back.left.len()), (24, n));
         let worst = back.left.iter().zip(&left).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         assert!(worst < 1.0 / 8_000_000.0, "off by {worst}");
-        let parts = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part"));
+        let parts = std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part"));
         assert_eq!(parts.count(), 0, "no .part file is left behind");
 
         // An error from the source stops the encode and leaves no file.
@@ -561,14 +558,12 @@ mod tests {
             Err(MixError::DspProcess("boom".into()))
         });
         assert!(failed.is_err() && !dir.join("failed.flac").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn embedded_front_cover_is_read_from_the_metadata_blocks() {
-        let dir = std::env::temp_dir().join(format!("djms_art_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("art.flac");
+        let dir = tempfile::Builder::new().prefix("djmix-art-").tempdir().unwrap();
+        let path = dir.path().join("art.flac");
         let tone = vec![0.1_f64; 4410];
         encode_flac_24bit(&path, 44_100, &tone, &tone).unwrap();
         assert_eq!(read_flac_picture(&path).unwrap(), None);
@@ -602,7 +597,6 @@ mod tests {
         let pic = read_flac_picture(&path).unwrap().unwrap();
         assert_eq!((pic.mime.as_str(), pic.data.as_slice()), ("image/jpeg", b"front".as_slice()));
         assert_eq!(read_flac_info(&path).unwrap().sample_rate, 44_100, "still a valid FLAC");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;
@@ -611,17 +605,13 @@ mod tests {
     fn flac_io_reports_errors_cleanly() {
         assert!(read_flac_info(Path::new("/nonexistent/file.flac")).is_err());
         assert!(decode_flac_stereo(Path::new("/nonexistent/file.flac")).is_err());
-        assert!(
-            encode_flac_24bit(Path::new("/tmp/unused.flac"), 48_000, &[0.0; 4], &[0.0; 2])
-                .is_err()
-        );
+        assert!(encode_flac_24bit(Path::new("/tmp/unused.flac"), 48_000, &[0.0; 4], &[0.0; 2]).is_err());
     }
 
     #[test]
     fn streaming_flac_reader_skips_and_reads_exact_frames() {
-        let dir = std::env::temp_dir().join(format!("djms_flac_stream_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("tone.flac");
+        let dir = tempfile::Builder::new().prefix("djmix-flac-stream-").tempdir().unwrap();
+        let path = dir.path().join("tone.flac");
 
         let sr = 48_000;
         let n = 4096;
@@ -651,7 +641,5 @@ mod tests {
         assert_eq!(got_tail, 10);
         assert!(tail_l[10..].iter().all(|&x| x == 0.0));
         assert!(tail_r[10..].iter().all(|&x| x == 0.0));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

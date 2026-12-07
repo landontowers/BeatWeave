@@ -49,7 +49,8 @@ pub struct Prefetcher {
 
 impl Prefetcher {
     pub fn start(sample_rate: u32, stem_cache: Option<StemCache>) -> Self {
-        let shared = Arc::new(Shared { state: Mutex::new(State::default()), work: Condvar::new(), done: Condvar::new() });
+        let shared =
+            Arc::new(Shared { state: Mutex::new(State::default()), work: Condvar::new(), done: Condvar::new() });
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("djmix-prefetch".into())
@@ -103,11 +104,7 @@ fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&StemCache>) {
                 if s.stop {
                     return;
                 }
-                let next = s
-                    .wanted
-                    .iter()
-                    .find(|(id, _)| !s.ready.contains_key(id) && !s.failed.contains(id))
-                    .cloned();
+                let next = s.wanted.iter().find(|(id, _)| !s.ready.contains_key(id) && !s.failed.contains(id)).cloned();
                 if let Some(next) = next {
                     s.busy = Some(next.0.clone());
                     break next;
@@ -120,7 +117,8 @@ fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&StemCache>) {
         let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             decode_and_resample_track(&path, sample_rate).map(|d| {
                 let len = d.left.len();
-                let stems = stem_cache.and_then(|sc| decode_track_stems(&path, Some(len), sample_rate, sc).ok().flatten());
+                let stems =
+                    stem_cache.and_then(|sc| decode_track_stems(&path, Some(len), sample_rate, sc).ok().flatten());
                 Prefetched { source: Arc::new(d), stems }
             })
         }))

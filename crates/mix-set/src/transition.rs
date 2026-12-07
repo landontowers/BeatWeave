@@ -154,10 +154,10 @@ pub struct Transition {
 pub fn new_transition_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let mut x = nanos ^ (u64::from(std::process::id()) << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let mut x = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     // SplitMix64 finalizer, so consecutive ids look unrelated.
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -191,22 +191,28 @@ impl Transition {
             match item.keyword.as_str() {
                 "transition" => {
                     let name = text::string_arg(src, &item, 0).unwrap_or_default();
-                    let body = item.body.ok_or_else(|| SetError::at(src, item.at, "`transition` needs a `{ }` block".into()))?;
+                    let body = item
+                        .body
+                        .ok_or_else(|| SetError::at(src, item.at, "`transition` needs a `{ }` block".into()))?;
                     head = Some((name, text::assigns(src, body)?, item.at));
                 }
                 "fx" => {
-                    let body = item.body.ok_or_else(|| SetError::at(src, item.at, "`fx` needs a `{ }` block".into()))?;
+                    let body =
+                        item.body.ok_or_else(|| SetError::at(src, item.at, "`fx` needs a `{ }` block".into()))?;
                     for a in text::assigns(src, body)? {
                         fx.push((a.key.clone(), text::value_text(src, body, &a, "set {".len()).to_string()));
                     }
                 }
                 "from" | "to" => {
                     let file = text::string_arg(src, &item, 0)?;
-                    let body = item.body.ok_or_else(|| SetError::at(src, item.at, format!("`{}` needs a `{{ }}` block", item.keyword)))?;
+                    let body = item.body.ok_or_else(|| {
+                        SetError::at(src, item.at, format!("`{}` needs a `{{ }}` block", item.keyword))
+                    })?;
                     let (props, effects) = text::props_and_effects(src, body)?;
                     let song = SongRef {
-                        hash: text::want_string(src, &props, "hash")?
-                            .ok_or_else(|| SetError::at(src, item.at, format!("`{}` needs `hash = \"...\"`", item.keyword)))?,
+                        hash: text::want_string(src, &props, "hash")?.ok_or_else(|| {
+                            SetError::at(src, item.at, format!("`{}` needs `hash = \"...\"`", item.keyword))
+                        })?,
                         file,
                         bpm: text::want_number(src, &props, "bpm")?
                             .ok_or_else(|| SetError::at(src, item.at, format!("`{}` needs `bpm`", item.keyword)))?,
@@ -222,7 +228,13 @@ impl Transition {
                     let side = match text::ident_arg(src, &item, 0)?.as_str() {
                         "from" => Side::From,
                         "to" => Side::To,
-                        _ => return Err(SetError::at(src, item.at, "write `stem from <stem>` or `stem to <stem>`".into())),
+                        _ => {
+                            return Err(SetError::at(
+                                src,
+                                item.at,
+                                "write `stem from <stem>` or `stem to <stem>`".into(),
+                            ));
+                        }
                     };
                     let stem_name = text::ident_arg(src, &item, 1)?;
                     let stem = StemKind::parse(&stem_name)
@@ -235,9 +247,12 @@ impl Transition {
                 }
                 "clip" => {
                     let file = text::string_arg(src, &item, 0)?;
-                    let body = item.body.ok_or_else(|| SetError::at(src, item.at, "`clip` needs a `{ }` block".into()))?;
+                    let body =
+                        item.body.ok_or_else(|| SetError::at(src, item.at, "`clip` needs a `{ }` block".into()))?;
                     let (props, effects) = text::props_and_effects(src, body)?;
-                    let need = |key: &str, v: Option<f64>| v.ok_or_else(|| SetError::at(src, item.at, format!("`clip` needs `{key}`")));
+                    let need = |key: &str, v: Option<f64>| {
+                        v.ok_or_else(|| SetError::at(src, item.at, format!("`clip` needs `{key}`")))
+                    };
                     let mut kept = Vec::new();
                     for a in &props {
                         if CLIP_PROPS.contains(&a.key.as_str()) {
@@ -260,18 +275,27 @@ impl Transition {
                 other => return Err(SetError::at(src, item.at, format!("unknown item `{other}` in a transition"))),
             }
         }
-        let (name, props, at) = head.ok_or_else(|| SetError::Invalid("not a transition: no `transition { }` block".into()))?;
+        let (name, props, at) =
+            head.ok_or_else(|| SetError::Invalid("not a transition: no `transition { }` block".into()))?;
         let (from, from_effects) = from.ok_or_else(|| SetError::Invalid("the transition has no `from` song".into()))?;
         let (to, to_effects) = to.ok_or_else(|| SetError::Invalid("the transition has no `to` song".into()))?;
-        let need = |key: &str, v: Option<f64>| v.ok_or_else(|| SetError::at(src, at, format!("`transition` needs `{key}`")));
+        let need =
+            |key: &str, v: Option<f64>| v.ok_or_else(|| SetError::at(src, at, format!("`transition` needs `{key}`")));
         let length = need("length", text::want_beats(src, &props, "length")?)?;
         let curve = match text::want_string(src, &props, "tempo_curve")?.as_deref() {
             None | Some("s_curve") => TempoCurve::SCurve,
             Some("linear") => TempoCurve::Linear,
-            Some(other) => return Err(SetError::at(src, at, format!("unknown tempo_curve `{other}` (use `s_curve` or `linear`)"))),
+            Some(other) => {
+                return Err(SetError::at(
+                    src,
+                    at,
+                    format!("unknown tempo_curve `{other}` (use `s_curve` or `linear`)"),
+                ));
+            }
         };
         Ok(Transition {
-            id: text::want_string(src, &props, "id")?.ok_or_else(|| SetError::at(src, at, "`transition` needs `id`".into()))?,
+            id: text::want_string(src, &props, "id")?
+                .ok_or_else(|| SetError::at(src, at, "`transition` needs `id`".into()))?,
             name,
             revision: text::want_number(src, &props, "revision")?.unwrap_or(1.0).max(1.0) as u32,
             is_default: text::want_bool(src, &props, "default")?.unwrap_or(false),
@@ -317,7 +341,9 @@ impl Transition {
             }
             out.push_str("}\n");
         }
-        for (side, song, effects) in [(Side::From, &self.from, &self.from_effects), (Side::To, &self.to, &self.to_effects)] {
+        for (side, song, effects) in
+            [(Side::From, &self.from, &self.from_effects), (Side::To, &self.to, &self.to_effects)]
+        {
             out.push_str(&format!("\n{} {} {{\n", side.as_str(), quote(&song.file)));
             out.push_str(&format!("  hash = {}\n", quote(&song.hash)));
             out.push_str(&format!("  bpm = {:.3}\n", song.bpm));
@@ -507,7 +533,11 @@ pub(crate) mod tests {
     #[test]
     fn transition_errors_name_their_line() {
         let text = sample("tr_1", "a", "b").to_text().replace("  length = 16b\n", "");
-        assert!(matches!(Transition::parse(&text), Err(SetError::Syntax { line: 2, .. })), "{:?}", Transition::parse(&text));
+        assert!(
+            matches!(Transition::parse(&text), Err(SetError::Syntax { line: 2, .. })),
+            "{:?}",
+            Transition::parse(&text)
+        );
         let bad = sample("tr_1", "a", "b").to_text().replace("ramp fader from 0%", "ramp fader frm 0%");
         assert!(matches!(Transition::parse(&bad), Err(SetError::Syntax { .. })));
         let mut t = sample("tr_1", "a", "b");

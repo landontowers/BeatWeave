@@ -6,53 +6,25 @@ use crate::error::DslError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AstPatch {
     /// Replaces an arbitrary AST span (e.g. a keyframe value+time or a template argument).
-    ReplaceSpan {
-        byte_start: usize,
-        byte_end: usize,
-        replacement: String,
-    },
+    ReplaceSpan { byte_start: usize, byte_end: usize, replacement: String },
     /// Updates a keyframe's `AstOrigin` span with new DSL text (e.g. `"65% at 03:12.000s"`).
-    UpdateKeyframe {
-        origin: AstOrigin,
-        replacement: String,
-    },
+    UpdateKeyframe { origin: AstOrigin, replacement: String },
     /// Deletes a single keyframe (one point from a 3+ point `ramp`, or the owning statement).
-    DeleteKeyframe {
-        origin: AstOrigin,
-    },
+    DeleteKeyframe { origin: AstOrigin },
     /// Inserts an intermediate `"to {val} at {time}"` point inside a `ramp` after `after_node_id`.
-    InsertRampPoint {
-        stmt_id: u64,
-        after_node_id: u64,
-        replacement: String,
-    },
+    InsertRampPoint { stmt_id: u64, after_node_id: u64, replacement: String },
     /// Connects two adjacent keyframes (`left` earlier in time than `right`) while preserving
     /// their positions.
-    ConnectKeyframes {
-        left: AstOrigin,
-        right: AstOrigin,
-    },
+    ConnectKeyframes { left: AstOrigin, right: AstOrigin },
     /// Updates the curve shape on a connected segment (`left` -> `right`).
-    SetSegmentCurve {
-        left: AstOrigin,
-        right: AstOrigin,
-        curve: Option<String>,
-    },
+    SetSegmentCurve { left: AstOrigin, right: AstOrigin, curve: Option<String> },
     /// Connects an existing isolated point / ramp endpoint `anchor` to a newly clicked point.
-    ExtendFromPoint {
-        anchor: AstOrigin,
-        replacement: String,
-        beat_is_after: bool,
-    },
+    ExtendFromPoint { anchor: AstOrigin, replacement: String, beat_is_after: bool },
     /// Deletes timeline statements by id, at any depth (song effects, `at` blocks, template
     /// calls). `at` blocks left empty go too.
-    DeleteStatements {
-        ids: Vec<u64>,
-    },
+    DeleteStatements { ids: Vec<u64> },
     /// Expands an `apply template(...)` call into explicit statements in place.
-    UnrollTemplate {
-        call_id: u64,
-    },
+    UnrollTemplate { call_id: u64 },
 }
 
 /// Applies an `AstPatch` to the `.mix` source text, returning the updated script.
@@ -63,11 +35,7 @@ pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
         AstPatch::DeleteKeyframe { origin } if origin.template_call_id.is_none() && origin.stmt_id != 0 => {
             return crate::song_edit::delete_keyframe(src, origin);
         }
-        AstPatch::InsertRampPoint {
-            stmt_id,
-            after_node_id,
-            replacement,
-        } => {
+        AstPatch::InsertRampPoint { stmt_id, after_node_id, replacement } => {
             return crate::song_edit::insert_ramp_point(src, *stmt_id, *after_node_id, replacement);
         }
         AstPatch::ConnectKeyframes { left, right } => {
@@ -76,11 +44,7 @@ pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
         AstPatch::SetSegmentCurve { left, right, curve } => {
             return crate::song_edit::set_segment_curve(src, left, right, curve.as_deref());
         }
-        AstPatch::ExtendFromPoint {
-            anchor,
-            replacement,
-            beat_is_after,
-        } => {
+        AstPatch::ExtendFromPoint { anchor, replacement, beat_is_after } => {
             return crate::song_edit::extend_from_point(src, anchor, replacement, *beat_is_after);
         }
         _ => {}
@@ -93,15 +57,8 @@ pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
         | AstPatch::ConnectKeyframes { .. }
         | AstPatch::SetSegmentCurve { .. }
         | AstPatch::ExtendFromPoint { .. } => unreachable!(),
-        AstPatch::ReplaceSpan {
-            byte_start,
-            byte_end,
-            replacement,
-        } => (*byte_start, *byte_end, replacement.as_str()),
-        AstPatch::UpdateKeyframe {
-            origin,
-            replacement,
-        } => {
+        AstPatch::ReplaceSpan { byte_start, byte_end, replacement } => (*byte_start, *byte_end, replacement.as_str()),
+        AstPatch::UpdateKeyframe { origin, replacement } => {
             if origin.template_call_id.is_some() {
                 return Err(DslError::Patch(
                     "cannot directly patch keyframe inside an unexpanded template; unroll template first".into(),
@@ -118,23 +75,14 @@ pub fn apply_patch(src: &str, patch: &AstPatch) -> Result<String, DslError> {
             if origin.byte_start > src.len() {
                 return Err(DslError::Patch("delete origin out of bounds".into()));
             }
-            let line_start = src[..origin.byte_start]
-                .rfind('\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            let line_end = src[origin.byte_start..]
-                .find('\n')
-                .map(|i| origin.byte_start + i + 1)
-                .unwrap_or(src.len());
+            let line_start = src[..origin.byte_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line_end = src[origin.byte_start..].find('\n').map(|i| origin.byte_start + i + 1).unwrap_or(src.len());
             (line_start, line_end, "")
         }
     };
 
     if start > end || end > src.len() {
-        return Err(DslError::Patch(format!(
-            "patch span {start}..{end} out of bounds (len {})",
-            src.len()
-        )));
+        return Err(DslError::Patch(format!("patch span {start}..{end} out of bounds (len {})", src.len())));
     }
     if !src.is_char_boundary(start) || !src.is_char_boundary(end) {
         return Err(DslError::Patch("patch span is not on UTF-8 char boundary".into()));
@@ -156,20 +104,20 @@ fn unroll_template_in_source(src: &str, call_id: u64) -> Result<String, DslError
     let mut templates = HashMap::new();
     let mut target_call = None;
 
-    fn find_call<'a>(
-        stmts: &'a [crate::ast::Spanned<TimelineStmt>],
+    fn find_call(
+        stmts: &[crate::ast::Spanned<TimelineStmt>],
         call_id: u64,
-    ) -> Option<(crate::lexer::Span, &'a crate::ast::ApplyTemplateStmt)> {
+    ) -> Option<(crate::lexer::Span, &crate::ast::ApplyTemplateStmt)> {
         for s in stmts {
-            if s.id == call_id {
-                if let TimelineStmt::ApplyTemplate(app) = &s.node {
-                    return Some((s.span, app));
-                }
+            if s.id == call_id
+                && let TimelineStmt::ApplyTemplate(app) = &s.node
+            {
+                return Some((s.span, app));
             }
-            if let TimelineStmt::At(at_blk) = &s.node {
-                if let Some(found) = find_call(&at_blk.body, call_id) {
-                    return Some(found);
-                }
+            if let TimelineStmt::At(at_blk) = &s.node
+                && let Some(found) = find_call(&at_blk.body, call_id)
+            {
+                return Some(found);
             }
         }
         None
@@ -189,8 +137,8 @@ fn unroll_template_in_source(src: &str, call_id: u64) -> Result<String, DslError
         }
     }
 
-    let (call_span, app) = target_call
-        .ok_or_else(|| DslError::Patch(format!("template call id {call_id} not found")))?;
+    let (call_span, app) =
+        target_call.ok_or_else(|| DslError::Patch(format!("template call id {call_id} not found")))?;
     let tpl = templates
         .get(&app.template_name)
         .ok_or_else(|| DslError::Patch(format!("template '{}' not found", app.template_name)))?;
@@ -202,21 +150,12 @@ fn unroll_template_in_source(src: &str, call_id: u64) -> Result<String, DslError
         }
     }
     for arg in &app.args {
-        subs.insert(
-            arg.name.clone(),
-            src[arg.value.span.start..arg.value.span.end].to_string(),
-        );
+        subs.insert(arg.name.clone(), src[arg.value.span.start..arg.value.span.end].to_string());
     }
 
     // Preserve indentation of the `apply ...` line
-    let line_start = src[..call_span.start]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let indent: String = src[line_start..call_span.start]
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .collect();
+    let line_start = src[..call_span.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let indent: String = src[line_start..call_span.start].chars().take_while(|c| c.is_whitespace()).collect();
 
     let mut expanded_lines = Vec::new();
     for (idx, stmt) in tpl.body.iter().enumerate() {
@@ -254,12 +193,10 @@ fn substitute_identifiers(text: &str, subs: &std::collections::HashMap<String, S
             // Never replace DSL keywords (e.g. `curve` in `curve curve`, `set`, `deck`, `at`, `from`, `to`)
             let is_kw = matches!(word, "ramp" | "from" | "at" | "to" | "set" | "deck" | "bus")
                 || (word == "curve" && prev_word != "curve");
-            if !is_kw {
-                if let Some(val) = subs.get(word) {
-                    out.push_str(val);
-                    prev_word = word.to_string();
-                    continue;
-                }
+            if !is_kw && let Some(val) = subs.get(word) {
+                out.push_str(val);
+                prev_word = word.to_string();
+                continue;
             }
             out.push_str(word);
             prev_word = word.to_string();
@@ -287,32 +224,21 @@ mod tests {
         let ast = parse_script(src).unwrap();
         let mix = compile_script(&ast, &HashMap::new()).unwrap();
 
-        let fader_track = mix
-            .automations
-            .iter()
-            .find(|a| a.target == ParamTarget::DeckFader { deck: "A".into() })
-            .unwrap();
+        let fader_track =
+            mix.automations.iter().find(|a| a.target == ParamTarget::DeckFader { deck: "A".into() }).unwrap();
         let kf0_origin = fader_track.keyframes[0].origin.clone().unwrap();
 
-        let patched = apply_patch(
-            src,
-            &AstPatch::UpdateKeyframe {
-                origin: kf0_origin,
-                replacement: "75% at 2b".into(),
-            },
-        )
-        .unwrap();
+        let patched =
+            apply_patch(src, &AstPatch::UpdateKeyframe { origin: kf0_origin, replacement: "75% at 2b".into() })
+                .unwrap();
 
         assert!(patched.starts_with("# Keep this comment!"));
         assert!(patched.contains("from 75% at 2b to 100% at 8b"));
 
         let re_ast = parse_script(&patched).unwrap();
         let re_mix = compile_script(&re_ast, &HashMap::new()).unwrap();
-        let re_fader = re_mix
-            .automations
-            .iter()
-            .find(|a| a.target == ParamTarget::DeckFader { deck: "A".into() })
-            .unwrap();
+        let re_fader =
+            re_mix.automations.iter().find(|a| a.target == ParamTarget::DeckFader { deck: "A".into() }).unwrap();
         assert!((re_fader.keyframes[0].value - 0.75).abs() < 1e-9);
     }
 
@@ -324,14 +250,9 @@ mod tests {
         let track = &mix.automations[0];
         let origin = track.keyframes[0].origin.clone().unwrap();
 
-        let patched = apply_patch(
-            src,
-            &AstPatch::UpdateKeyframe {
-                origin: origin.clone(),
-                replacement: "80% at 6.00b".into(),
-            },
-        )
-        .unwrap();
+        let patched =
+            apply_patch(src, &AstPatch::UpdateKeyframe { origin: origin.clone(), replacement: "80% at 6.00b".into() })
+                .unwrap();
         assert_eq!(patched, "timeline {\n  set deck[A].fader = 80% at 6.00b\n}\n");
         let re_ast = parse_script(&patched).unwrap();
         let re_mix = compile_script(&re_ast, &HashMap::new()).unwrap();
@@ -356,12 +277,7 @@ timeline {
 "#;
         let ast = parse_script(src).unwrap();
         let mix = compile_script(&ast, &HashMap::new()).unwrap();
-        let call_id = mix.automations[0].keyframes[0]
-            .origin
-            .as_ref()
-            .unwrap()
-            .template_call_id
-            .unwrap();
+        let call_id = mix.automations[0].keyframes[0].origin.as_ref().unwrap().template_call_id.unwrap();
 
         let unrolled = apply_patch(src, &AstPatch::UnrollTemplate { call_id }).unwrap();
         assert!(!unrolled.contains("apply swap"));
@@ -370,12 +286,7 @@ timeline {
 
         let re_ast = parse_script(&unrolled).unwrap();
         let re_mix = compile_script(&re_ast, &HashMap::new()).unwrap();
-        assert!(re_mix.automations[0].keyframes[0]
-            .origin
-            .as_ref()
-            .unwrap()
-            .template_call_id
-            .is_none());
+        assert!(re_mix.automations[0].keyframes[0].origin.as_ref().unwrap().template_call_id.is_none());
     }
 
     /// A self-contained, project-shaped script (comments, set block, tracks, preset,
@@ -429,11 +340,7 @@ timeline {
             .automations
             .iter()
             .map(|a| {
-                let kfs = a
-                    .keyframes
-                    .iter()
-                    .map(|k| (k.time.sample, (k.value * 1e9).round() as i64))
-                    .collect();
+                let kfs = a.keyframes.iter().map(|k| (k.time.sample, (k.value * 1e9).round() as i64)).collect();
                 (format!("{:?}", a.target), kfs)
             })
             .collect();
@@ -460,55 +367,50 @@ timeline {
         // Unrolling must not change what the mix sounds like.
         let unrolled_mix = compile_script(&parse_script(&unrolled).unwrap(), &HashMap::new()).unwrap();
         assert_eq!(automation_values(&mix), automation_values(&unrolled_mix));
-        assert!(unrolled_mix
-            .automations
-            .iter()
-            .flat_map(|a| a.keyframes.iter())
-            .all(|k| k.origin.as_ref().is_none_or(|o| o.template_call_id.is_none())));
+        assert!(
+            unrolled_mix
+                .automations
+                .iter()
+                .flat_map(|a| a.keyframes.iter())
+                .all(|k| k.origin.as_ref().is_none_or(|o| o.template_call_id.is_none()))
+        );
 
         // Unrolled keyframes are now individually editable.
-        let fader_b = unrolled_mix
-            .automations
-            .iter()
-            .find(|a| a.target == ParamTarget::DeckFader { deck: "B".into() })
-            .unwrap();
+        let fader_b =
+            unrolled_mix.automations.iter().find(|a| a.target == ParamTarget::DeckFader { deck: "B".into() }).unwrap();
         let origin = fader_b.keyframes[1].origin.clone().unwrap();
-        let edited = apply_patch(
-            &unrolled,
-            &AstPatch::UpdateKeyframe {
-                origin,
-                replacement: "90% at +12b".into(),
-            },
-        )
-        .unwrap();
+        let edited =
+            apply_patch(&unrolled, &AstPatch::UpdateKeyframe { origin, replacement: "90% at +12b".into() }).unwrap();
         let edited_mix = compile_script(&parse_script(&edited).unwrap(), &HashMap::new()).unwrap();
-        let edited_fader_b = edited_mix
-            .automations
-            .iter()
-            .find(|a| a.target == ParamTarget::DeckFader { deck: "B".into() })
-            .unwrap();
+        let edited_fader_b =
+            edited_mix.automations.iter().find(|a| a.target == ParamTarget::DeckFader { deck: "B".into() }).unwrap();
         assert!((edited_fader_b.keyframes[1].value - 0.90).abs() < 1e-9);
         assert!((edited_fader_b.keyframes[1].time.beat - (64.0 + 12.0)).abs() < 1e-9);
     }
 
     #[test]
     fn rejects_invalid_spans_and_template_keyframes() {
-        assert!(apply_patch("abc", &AstPatch::ReplaceSpan { byte_start: 2, byte_end: 10, replacement: "x".into() }).is_err());
-        assert!(apply_patch(
-            "abc",
-            &AstPatch::UpdateKeyframe {
-                origin: AstOrigin {
-                    node_id: 1,
-                    byte_start: 0,
-                    byte_end: 1,
-                    template_call_id: Some(99),
-                    stmt_id: 1,
-                    song: None,
-                },
-                replacement: "x".into(),
-            }
-        )
-        .is_err());
+        assert!(
+            apply_patch("abc", &AstPatch::ReplaceSpan { byte_start: 2, byte_end: 10, replacement: "x".into() })
+                .is_err()
+        );
+        assert!(
+            apply_patch(
+                "abc",
+                &AstPatch::UpdateKeyframe {
+                    origin: AstOrigin {
+                        node_id: 1,
+                        byte_start: 0,
+                        byte_end: 1,
+                        template_call_id: Some(99),
+                        stmt_id: 1,
+                        song: None,
+                    },
+                    replacement: "x".into(),
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -607,10 +509,7 @@ timeline {
             },
         )
         .unwrap();
-        assert!(
-            inserted.contains("ramp eq.low from 100% at 8b to 50% at 12b to 0% at 16b"),
-            "{inserted}"
-        );
+        assert!(inserted.contains("ramp eq.low from 100% at 8b to 50% at 12b to 0% at 16b"), "{inserted}");
 
         // Add an unconnected point beyond the region at 32b and a 4th point at 48b, connect -> 2 separate regions
         let mix_ins = compile_script(&parse_script(&inserted).unwrap(), &HashMap::new()).unwrap();
@@ -647,9 +546,7 @@ timeline {
         // Deleting just the middle point (12b) of the 3-point ramp leaves 8b..16b intact
         let del_mid = apply_patch(
             &two_regions,
-            &AstPatch::DeleteKeyframe {
-                origin: low_two.keyframes[1].origin.clone().unwrap(),
-            },
+            &AstPatch::DeleteKeyframe { origin: low_two.keyframes[1].origin.clone().unwrap() },
         )
         .unwrap();
         assert!(del_mid.contains("ramp eq.low from 100% at 8b to 0% at 16b"), "{del_mid}");
@@ -657,39 +554,27 @@ timeline {
 
         // Extending from an isolated point forms a ramp in one step (either after or before anchor)
         let p_after = add_effect_keyframe_with_mode(base, &mix0, "A", 10.0, "eq.low", "90%", false).unwrap();
-        let o_after = compile_script(&parse_script(&p_after).unwrap(), &HashMap::new())
-            .unwrap()
-            .automations[0]
+        let o_after = compile_script(&parse_script(&p_after).unwrap(), &HashMap::new()).unwrap().automations[0]
             .keyframes[0]
             .origin
             .clone()
             .unwrap();
         let ext_right = apply_patch(
             &p_after,
-            &AstPatch::ExtendFromPoint {
-                anchor: o_after,
-                replacement: "20% at 20b".into(),
-                beat_is_after: true,
-            },
+            &AstPatch::ExtendFromPoint { anchor: o_after, replacement: "20% at 20b".into(), beat_is_after: true },
         )
         .unwrap();
         assert!(ext_right.contains("ramp eq.low from 90% at 10b to 20% at 20b"), "{ext_right}");
 
         let p_before = add_effect_keyframe_with_mode(base, &mix0, "A", 30.0, "fader", "100%", false).unwrap();
-        let o_before = compile_script(&parse_script(&p_before).unwrap(), &HashMap::new())
-            .unwrap()
-            .automations[0]
+        let o_before = compile_script(&parse_script(&p_before).unwrap(), &HashMap::new()).unwrap().automations[0]
             .keyframes[0]
             .origin
             .clone()
             .unwrap();
         let ext_left = apply_patch(
             &p_before,
-            &AstPatch::ExtendFromPoint {
-                anchor: o_before,
-                replacement: "0% at 18b".into(),
-                beat_is_after: false,
-            },
+            &AstPatch::ExtendFromPoint { anchor: o_before, replacement: "0% at 18b".into(), beat_is_after: false },
         )
         .unwrap();
         assert!(ext_left.contains("ramp fader from 0% at 18b to 100% at 30b"), "{ext_left}");

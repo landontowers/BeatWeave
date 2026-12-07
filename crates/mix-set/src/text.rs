@@ -104,11 +104,7 @@ pub(crate) fn props_and_effects(src: &str, body: Span) -> Result<(Vec<Assign>, V
     const PREFIX: &str = LANE_PREFIX;
     let (script, wrapped) = parse_wrapped(src, body, PREFIX, "\n} }")?;
     let play = first_play(&script).ok_or_else(|| SetError::at(src, body.start, "expected a block".into()))?;
-    let effects = play
-        .effects
-        .iter()
-        .map(|e| one_line(&wrapped[e.span.start..e.span.end]))
-        .collect();
+    let effects = play.effects.iter().map(|e| one_line(&wrapped[e.span.start..e.span.end])).collect();
     Ok((play.props.clone(), effects))
 }
 
@@ -371,7 +367,10 @@ mod tests {
         let ramp = "ramp eq.low from 100% at 15b to 0% at bar 5.2 curve s_curve";
         assert_eq!(effect_range(ramp).unwrap(), Some((15.0, 17.0)));
         assert_eq!(shift_effect(ramp, 100.0).unwrap(), "ramp eq.low from 100% at 115b to 0% at 117b curve s_curve");
-        assert_eq!(aim_effect_at_deck(ramp, "B").unwrap(), "ramp deck[B].eq.low from 100% at 15b to 0% at bar 5.2 curve s_curve");
+        assert_eq!(
+            aim_effect_at_deck(ramp, "B").unwrap(),
+            "ramp deck[B].eq.low from 100% at 15b to 0% at bar 5.2 curve s_curve"
+        );
         assert_eq!(aim_effect_at_deck("set fader = 0% at 0b", "A").unwrap(), "set deck[A].fader = 0% at 0b");
         assert_eq!(aim_effect_at_deck("set deck[C].fader = 0% at 0b", "A").unwrap(), "set deck[C].fader = 0% at 0b");
         assert_eq!(aim_effect_at_deck("use preset warm at 4b", "B").unwrap(), "use preset warm on deck B at 4b");
@@ -381,7 +380,10 @@ mod tests {
         assert_eq!(effect_range(early).unwrap(), Some((-0.0625, 63.9375)));
         assert_eq!(shift_effect(early, 8.0).unwrap(), "ramp lpf.mix from 70% at 7.9375b to 0% at 71.9375b");
         let play = "play x on deck A at 0b {\n  cue_in = 0b\n  ramp fader\n    from 0% at 0b to 100% at 8b\n  set eq.low = 0% at 4b\n}";
-        assert_eq!(play_effects(play).unwrap(), vec!["ramp fader from 0% at 0b to 100% at 8b", "set eq.low = 0% at 4b"]);
+        assert_eq!(
+            play_effects(play).unwrap(),
+            vec!["ramp fader from 0% at 0b to 100% at 8b", "set eq.low = 0% at 4b"]
+        );
     }
 
     #[test]

@@ -43,19 +43,46 @@ pub struct LibraryOrganization {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OrganizeAction {
-    CreateFolder { name: String, parent: Option<String> },
-    RenameFolder { id: String, name: String },
+    CreateFolder {
+        name: String,
+        parent: Option<String>,
+    },
+    RenameFolder {
+        id: String,
+        name: String,
+    },
     /// Into `parent` (`None`: the top level).
-    MoveFolder { id: String, parent: Option<String> },
+    MoveFolder {
+        id: String,
+        parent: Option<String>,
+    },
     /// Its songs and folders move up into its parent; no song leaves the library.
-    DeleteFolder { id: String },
+    DeleteFolder {
+        id: String,
+    },
     /// Into `folder` (`None`: the top level).
-    MoveSongs { hashes: Vec<String>, folder: Option<String> },
-    CreateCrate { name: String },
-    RenameCrate { id: String, name: String },
-    DeleteCrate { id: String },
-    AddToCrate { id: String, hashes: Vec<String> },
-    RemoveFromCrate { id: String, hashes: Vec<String> },
+    MoveSongs {
+        hashes: Vec<String>,
+        folder: Option<String>,
+    },
+    CreateCrate {
+        name: String,
+    },
+    RenameCrate {
+        id: String,
+        name: String,
+    },
+    DeleteCrate {
+        id: String,
+    },
+    AddToCrate {
+        id: String,
+        hashes: Vec<String>,
+    },
+    RemoveFromCrate {
+        id: String,
+        hashes: Vec<String>,
+    },
 }
 
 fn new_id(prefix: &str) -> String {
@@ -164,8 +191,12 @@ impl LibraryOrganization {
             OrganizeAction::DeleteFolder { id } => {
                 let parent = self.need_folder(&id)?.parent.clone();
                 // Its folders move up, taking a free name if their own is taken there.
-                let children: Vec<String> =
-                    self.folders.iter().filter(|f| f.parent.as_deref() == Some(id.as_str())).map(|f| f.id.clone()).collect();
+                let children: Vec<String> = self
+                    .folders
+                    .iter()
+                    .filter(|f| f.parent.as_deref() == Some(id.as_str()))
+                    .map(|f| f.id.clone())
+                    .collect();
                 self.folders.retain(|f| f.id != id);
                 for child in children {
                     let base = self.folder(&child).map(|f| f.name.clone()).unwrap_or_default();
@@ -280,7 +311,10 @@ mod tests {
         org.apply(OrganizeAction::MoveSongs { hashes: vec!["a".into()], folder: Some(deep.clone()) }).unwrap();
         org.apply(OrganizeAction::MoveSongs { hashes: vec!["b".into()], folder: Some(house.clone()) }).unwrap();
 
-        assert!(org.apply(OrganizeAction::MoveFolder { id: house.clone(), parent: Some(deep.clone()) }).is_err(), "a cycle");
+        assert!(
+            org.apply(OrganizeAction::MoveFolder { id: house.clone(), parent: Some(deep.clone()) }).is_err(),
+            "a cycle"
+        );
         org.apply(OrganizeAction::RenameFolder { id: deep.clone(), name: "Deep house".into() }).unwrap();
         assert_eq!(org.folder(&deep).unwrap().name, "Deep house");
 
@@ -310,7 +344,8 @@ mod tests {
         let peak = make(&mut org, OrganizeAction::CreateCrate { name: "Peak".into() });
         assert!(org.apply(OrganizeAction::CreateCrate { name: "peak".into() }).is_err());
         for id in [&warm, &peak] {
-            org.apply(OrganizeAction::AddToCrate { id: id.clone(), hashes: vec!["a".into(), "b".into(), "a".into()] }).unwrap();
+            org.apply(OrganizeAction::AddToCrate { id: id.clone(), hashes: vec!["a".into(), "b".into(), "a".into()] })
+                .unwrap();
         }
         assert_eq!(org.crates[0].songs, vec!["a", "b"]);
         org.apply(OrganizeAction::RemoveFromCrate { id: warm.clone(), hashes: vec!["a".into()] }).unwrap();

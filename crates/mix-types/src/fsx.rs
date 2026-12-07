@@ -26,10 +26,8 @@ pub fn write_replace(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Res
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let result = file
-            .write_all(bytes.as_ref())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&tmp, path));
+        let result =
+            file.write_all(bytes.as_ref()).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -45,7 +43,10 @@ pub fn create_dir_within(base: &Path, parts: &[&str]) -> io::Result<std::path::P
         dir.push(part);
         match std::fs::symlink_metadata(&dir) {
             Ok(m) if m.file_type().is_symlink() => {
-                return Err(io::Error::other(format!("{} is a link to another folder, so nothing is written there", dir.display())));
+                return Err(io::Error::other(format!(
+                    "{} is a link to another folder, so nothing is written there",
+                    dir.display()
+                )));
             }
             Ok(m) if m.is_dir() => {}
             Ok(_) => return Err(io::Error::other(format!("{} is a file, not a folder", dir.display()))),
@@ -63,35 +64,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_planted_link_is_replaced_not_written_through() {
-        let dir = std::env::temp_dir().join(format!("djmix-fsx-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let victim = dir.join("victim.txt");
+        let dir = tempfile::Builder::new().prefix("djmix-fsx-").tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
         std::fs::write(&victim, "keep me").unwrap();
-        let target = dir.join("party.set");
+        let target = dir.path().join("party.set");
         std::os::unix::fs::symlink(&victim, &target).unwrap();
 
         write_replace(&target, "setlist").unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "setlist");
         assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
-        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| {
-            e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")
-        });
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"));
         assert_eq!(leftovers.count(), 0);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn an_exports_link_is_refused() {
-        let dir = std::env::temp_dir().join(format!("djmix-fsx-dir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
-        assert!(create_dir_within(&dir, &["combined", "x"]).unwrap().is_dir());
-        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("exports")).unwrap();
-        assert!(create_dir_within(&dir, &["exports", "set"]).is_err());
-        assert!(!dir.join("elsewhere").join("set").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new().prefix("djmix-fsx-dir-").tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
+        assert!(create_dir_within(dir.path(), &["combined", "x"]).unwrap().is_dir());
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("exports")).unwrap();
+        assert!(create_dir_within(dir.path(), &["exports", "set"]).is_err());
+        assert!(!dir.path().join("elsewhere").join("set").exists());
     }
 }

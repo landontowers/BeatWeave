@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use mix_analysis::{AnalysisCache, AnalyzedTrack, fingerprint_file};
+use mix_analysis::{AnalysisCache, CachedAnalysisMeta, fingerprint_file};
 use mix_set::{SongInfo, SongSource};
 use mix_types::MixError;
 
@@ -19,8 +19,8 @@ pub struct LibrarySongs {
     cache_dir: Option<PathBuf>,
 }
 
-fn info_from_analysis(analyzed: &AnalyzedTrack) -> Option<SongInfo> {
-    let asset = &analyzed.asset;
+fn info_from_meta(meta: &CachedAnalysisMeta) -> Option<SongInfo> {
+    let asset = &meta.asset;
     (asset.sample_rate > 0 && asset.beatgrid.bpm > 0.0).then(|| SongInfo {
         path: asset.path.clone(),
         bpm: asset.beatgrid.bpm,
@@ -66,8 +66,8 @@ impl LibrarySongs {
     /// Adds a file, analysing it if it never was. Returns its fingerprint and what was found.
     pub fn add_file(&mut self, cache: &AnalysisCache, path: &Path) -> Result<(String, SongInfo), MixError> {
         let hash = fingerprint_file(path)?;
-        let analyzed = cache.load_or_analyze("song".into(), path)?;
-        let info = info_from_analysis(&analyzed)
+        let analyzed = cache.load_or_analyze_meta("song".into(), path)?;
+        let info = info_from_meta(&analyzed)
             .ok_or_else(|| MixError::DspProcess(format!("{} has no usable beat grid", path.display())))?;
         self.songs.insert(hash.clone(), info.clone());
         Ok((hash, info))
@@ -92,8 +92,8 @@ impl SongSource for LibrarySongs {
             return None;
         }
         let bytes = std::fs::read(self.cache_dir.as_ref()?.join(format!("{hash}.json"))).ok()?;
-        let analyzed: AnalyzedTrack = serde_json::from_slice(&bytes).ok()?;
-        info_from_analysis(&analyzed).filter(|info| info.path.exists())
+        let analyzed: CachedAnalysisMeta = serde_json::from_slice(&bytes).ok()?;
+        info_from_meta(&analyzed).filter(|info| info.path.exists())
     }
 }
 
@@ -183,7 +183,9 @@ pub fn import_mix_file(
                 }
             },
         };
-        if let Some(entry) = imported.setlist.entries.iter_mut().find(|e| e.out == JointChoice::Transition(t.id.clone())) {
+        if let Some(entry) =
+            imported.setlist.entries.iter_mut().find(|e| e.out == JointChoice::Transition(t.id.clone()))
+        {
             entry.out = id.map_or(JointChoice::Resolve, JointChoice::Transition);
         }
     }

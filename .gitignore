@@ -4,5 +4,6 @@
 /ui/node_modules/
 /ui/dist/
 /songs/
+/crates/mix-tauri/gen/schemas/
 
 .DS_Store

@@ -4117,6 +4117,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stratum-dsp",
+ "tempfile",
 ]
 
 [[package]]
@@ -4130,6 +4131,7 @@ dependencies = [
  "mix-set",
  "mix-types",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4167,6 +4169,7 @@ dependencies = [
  "mix-types",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4175,6 +4178,7 @@ version = "0.1.0"
 dependencies = [
  "mix-dsl",
  "mix-types",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -4191,6 +4195,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "ureq",
 ]
@@ -4210,6 +4215,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "tokio",
 ]
 
@@ -4219,6 +4225,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -6640,6 +6647,19 @@ dependencies = [
  "dunce",
  "embed-resource",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -5,15 +5,15 @@ use std::sync::Arc;
 use mix_analysis::{AnalysisCache, DecodedFlac, PeakBucket, WaveformPeaks, encode_flac_24bit};
 use mix_dsl::{AstPatch, apply_patch, compile_script, parse_script};
 use mix_stems::StemCache;
-use mix_types::{CompiledMix, MixError, TrackAsset};
+use mix_types::{CompiledMix, MixError, Relock, TrackAsset};
 use serde::{Deserialize, Serialize};
 
 use crate::locate::TrackLocator;
 use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
 use crate::renderer::{
-    DEFAULT_MAX_CACHED_TRACKS, DecodedTrackStems, MixPlaybackEngine, RenderOptions,
-    ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded, render_mix_range_with_stems,
+    DEFAULT_MAX_CACHED_TRACKS, DecodedTrackStems, MixPlaybackEngine, RenderOptions, ensure_placed_tracks_stems_decoded,
+    ensure_window_tracks_decoded, render_mix_range_with_stems,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ pub const PREFETCH_LOOKAHEAD_SEC: f64 = 90.0;
 pub struct EngineService {
     cache: AnalysisCache,
     stem_cache: StemCache,
-    peaks: HashMap<String, WaveformPeaks>,
+    peaks: std::sync::Mutex<HashMap<String, (PathBuf, WaveformPeaks)>>,
     decoded_tracks: HashMap<String, Arc<DecodedFlac>>,
     stems_decoded: HashMap<String, DecodedTrackStems>,
     script_path: Option<PathBuf>,
@@ -59,12 +59,11 @@ pub struct EngineService {
 
 impl EngineService {
     pub fn new(cache_dir: PathBuf) -> Result<Self, MixError> {
-        let stem_cache =
-            StemCache::new(cache_dir.clone()).map_err(|e| MixError::DspInit(e.to_string()))?;
+        let stem_cache = StemCache::new(cache_dir.clone()).map_err(|e| MixError::DspInit(e.to_string()))?;
         Ok(Self {
             cache: AnalysisCache::new(cache_dir.clone())?,
             stem_cache,
-            peaks: HashMap::new(),
+            peaks: std::sync::Mutex::new(HashMap::new()),
             decoded_tracks: HashMap::new(),
             stems_decoded: HashMap::new(),
             script_path: None,
@@ -86,11 +85,9 @@ impl EngineService {
     /// Returns the analyzer's detected native BPM for `track_id` (ignoring script overrides).
     pub fn detected_track_bpm(&self, track_id: &str) -> Result<f64, MixError> {
         let mix = self.compiled()?;
-        let asset = mix
-            .tracks
-            .get(track_id)
-            .ok_or_else(|| MixError::DspProcess(format!("track '{track_id}' not found")))?;
-        let analyzed = self.cache.load_or_analyze(track_id.to_string(), &asset.path)?;
+        let asset =
+            mix.tracks.get(track_id).ok_or_else(|| MixError::DspProcess(format!("track '{track_id}' not found")))?;
+        let analyzed = self.cache.load_or_analyze_meta(track_id.to_string(), &asset.path)?;
         Ok(analyzed.asset.beatgrid.bpm)
     }
 
@@ -109,8 +106,7 @@ impl EngineService {
     }
 
     pub fn apply_ast_patch(&mut self, patch: AstPatch) -> Result<ProjectSnapshot, MixError> {
-        let updated = apply_patch(&self.script_text, &patch)
-            .map_err(|e| MixError::DspProcess(e.to_string()))?;
+        let updated = apply_patch(&self.script_text, &patch).map_err(|e| MixError::DspProcess(e.to_string()))?;
         self.commit_script_text(&updated)
     }
 
@@ -129,9 +125,7 @@ impl EngineService {
     }
 
     pub fn compiled(&self) -> Result<&CompiledMix, MixError> {
-        self.compiled
-            .as_ref()
-            .ok_or_else(|| MixError::DspInit("no script loaded".into()))
+        self.compiled.as_ref().ok_or_else(|| MixError::DspInit("no script loaded".into()))
     }
 
     pub fn snapshot(&self) -> Result<ProjectSnapshot, MixError> {
@@ -191,26 +185,13 @@ impl EngineService {
         opts: &RenderOptions,
     ) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio = render_mix_range_with_stems(
-            mix,
-            start_sec,
-            Some(end_sec),
-            opts,
-            Some(&self.stem_cache),
-            None,
-        )?;
+        let audio = render_mix_range_with_stems(mix, start_sec, Some(end_sec), opts, Some(&self.stem_cache), None)?;
         encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
     }
 
-    pub fn play_range(
-        &self,
-        start_sec: f64,
-        end_sec: Option<f64>,
-        opts: &RenderOptions,
-    ) -> Result<(), MixError> {
+    pub fn play_range(&self, start_sec: f64, end_sec: Option<f64>, opts: &RenderOptions) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio =
-            render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)?;
+        let audio = render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)?;
         play_audio_blocking(&audio)
     }
 
@@ -247,13 +228,12 @@ impl EngineService {
         if let Ok(mut sg) = self.live_stems.write() {
             sg.1 = self.stems_decoded.clone();
         }
-        let mut engine =
-            MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)?
-                .with_live_mix(rev, Arc::clone(&self.live_mix))
-                .with_stems(self.stems_decoded.clone())
-                .with_stem_cache(self.stem_cache.clone())
-                .with_prefetch(PREFETCH_LOOKAHEAD_SEC)
-                .with_live_stems(stems_rev, Arc::clone(&self.live_stems));
+        let mut engine = MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)?
+            .with_live_mix(rev, Arc::clone(&self.live_mix))
+            .with_stems(self.stems_decoded.clone())
+            .with_stem_cache(self.stem_cache.clone())
+            .with_prefetch(PREFETCH_LOOKAHEAD_SEC)
+            .with_live_stems(stems_rev, Arc::clone(&self.live_stems));
         if let Some(sec) = loop_start_sec {
             engine = engine.with_loop_start(sec);
         }
@@ -311,7 +291,8 @@ impl EngineService {
         render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)
     }
 
-    /// Re-bins cached `WaveformPeaks` for `track_id` into `target_buckets` for GUI rendering.
+    /// Re-bins cached `WaveformPeaks` for `track_id` into `target_buckets` for GUI rendering,
+    /// loading `<hash>.peaks` lazily on first request.
     pub fn get_waveform_peaks(
         &self,
         track_id: &str,
@@ -319,10 +300,28 @@ impl EngineService {
         end_sample: u64,
         target_buckets: usize,
     ) -> Result<Vec<PeakBucket>, MixError> {
-        let wp = self
-            .peaks
+        let track_path = self
+            .compiled()?
+            .tracks
             .get(track_id)
+            .map(|a| a.path.clone())
             .ok_or_else(|| MixError::DspInit(format!("no waveform peaks for '{track_id}'")))?;
+
+        let cached = {
+            let guard = self.peaks.relock();
+            guard.get(track_id).filter(|(p, _)| *p == track_path).map(|(_, wp)| wp.clone())
+        };
+        let wp = match cached {
+            Some(wp) => wp,
+            None => {
+                let loaded = match self.cache.load_peaks(&track_path)? {
+                    Some(wp) => wp,
+                    None => self.cache.load_or_analyze(track_id.to_string(), &track_path)?.peaks,
+                };
+                self.peaks.relock().insert(track_id.to_string(), (track_path, loaded.clone()));
+                loaded
+            }
+        };
         if wp.buckets.is_empty() || target_buckets == 0 {
             return Ok(Vec::new());
         }
@@ -350,13 +349,7 @@ impl EngineService {
                 mh_v = mh_v.max(b.mid_high);
             }
             let count = (s1 - s0) as f32;
-            out.push(PeakBucket {
-                min: min_v,
-                max: max_v,
-                rms: (rms_sq / count).sqrt(),
-                low: low_v,
-                mid_high: mh_v,
-            });
+            out.push(PeakBucket { min: min_v, max: max_v, rms: (rms_sq / count).sqrt(), low: low_v, mid_high: mh_v });
         }
         Ok(out)
     }
@@ -390,16 +383,14 @@ impl EngineService {
                     }
                 };
                 if let Some(resolved) = resolved {
-                    let mut analyzed = self.cache.load_or_analyze(t.id.clone(), &resolved)?;
+                    let mut analyzed = self.cache.load_or_analyze_meta(t.id.clone(), &resolved)?;
                     analyzed.asset.path = resolved;
-                    self.peaks.insert(t.id.clone(), analyzed.peaks);
                     assets.insert(t.id.clone(), analyzed.asset);
                 }
             }
         }
 
-        let mut compiled = compile_script(&ast, &assets)
-            .map_err(|e| MixError::DspInit(e.to_string()))?;
+        let mut compiled = compile_script(&ast, &assets).map_err(|e| MixError::DspInit(e.to_string()))?;
 
         // Ensure resolved paths from `assets` are preserved even after DSL overrides
         for (id, asset) in assets {
@@ -407,6 +398,7 @@ impl EngineService {
                 target.path = asset.path;
             }
         }
+        self.peaks.relock().retain(|id, (p, _)| compiled.tracks.get(id).is_some_and(|a| a.path == *p));
 
         let stems_before = self.stem_ids();
         let prev_sr = self.compiled.as_ref().map(|c| c.sample_rate);
@@ -414,10 +406,8 @@ impl EngineService {
             self.decoded_tracks.clear();
             self.stems_decoded.clear();
         } else {
-            self.decoded_tracks
-                .retain(|id, _| compiled.tracks.contains_key(id));
-            self.stems_decoded
-                .retain(|id, _| compiled.tracks.contains_key(id));
+            self.decoded_tracks.retain(|id, _| compiled.tracks.contains_key(id));
+            self.stems_decoded.retain(|id, _| compiled.tracks.contains_key(id));
         }
 
         let _ = self.decode_warm_stems(&compiled);
@@ -485,10 +475,10 @@ pub fn warm_analysis(cache_dir: &Path, script_path: Option<&Path>, text: &str) {
     let base_dir = script_path.and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let mut locator = None;
     for item in &ast.items {
-        if let mix_dsl::ast::TopItem::Track(t) = &item.node {
-            if let Resolved::Here(path) | Resolved::Moved(path) = resolve_track(t, &base_dir, &mut locator, cache_dir) {
-                let _ = cache.load_or_analyze(t.id.clone(), &path);
-            }
+        if let mix_dsl::ast::TopItem::Track(t) = &item.node
+            && let Resolved::Here(path) | Resolved::Moved(path) = resolve_track(t, &base_dir, &mut locator, cache_dir)
+        {
+            let _ = cache.load_or_analyze_meta(t.id.clone(), &path);
         }
     }
 }
@@ -508,10 +498,7 @@ pub fn path_for_script(script_dir: &Path, target: &Path) -> PathBuf {
     let base: Vec<Component> = script_dir.components().collect();
     let tgt: Vec<Component> = target.components().collect();
     let common = base.iter().zip(&tgt).take_while(|(a, b)| a == b).count();
-    let root_len = tgt
-        .iter()
-        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-        .count();
+    let root_len = tgt.iter().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).count();
     if common <= root_len {
         return target.to_path_buf();
     }
@@ -536,23 +523,14 @@ mod path_tests {
             path_for_script(dir, Path::new("/home/dj/Repos/Mixer/songs/a b.flac")),
             PathBuf::from("../songs/a b.flac")
         );
-        assert_eq!(
-            path_for_script(dir, Path::new("/home/dj/Music/x.flac")),
-            PathBuf::from("../../../Music/x.flac")
-        );
-        assert_eq!(
-            path_for_script(dir, Path::new("/home/dj/Repos/Mixer/examples/y.flac")),
-            PathBuf::from("y.flac")
-        );
+        assert_eq!(path_for_script(dir, Path::new("/home/dj/Music/x.flac")), PathBuf::from("../../../Music/x.flac"));
+        assert_eq!(path_for_script(dir, Path::new("/home/dj/Repos/Mixer/examples/y.flac")), PathBuf::from("y.flac"));
     }
 
     #[test]
     fn unrelated_or_relative_paths_are_kept() {
         let dir = Path::new("/Users/dj/sets");
-        assert_eq!(
-            path_for_script(dir, Path::new("/Volumes/USB/z.flac")),
-            PathBuf::from("/Volumes/USB/z.flac")
-        );
+        assert_eq!(path_for_script(dir, Path::new("/Volumes/USB/z.flac")), PathBuf::from("/Volumes/USB/z.flac"));
         assert_eq!(
             path_for_script(Path::new("sets"), Path::new("/Users/dj/z.flac")),
             PathBuf::from("/Users/dj/z.flac")
@@ -578,9 +556,8 @@ mod path_tests {
 
     #[test]
     fn commit_script_text_preserves_file_on_error_and_rebins_peaks() {
-        let dir = std::env::temp_dir().join(format!("djms_service_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new().prefix("djmix-service-").tempdir().unwrap();
+        let dir = tmp.path();
 
         let flac_path = dir.join("t.flac");
         let n = 4096;
@@ -610,7 +587,5 @@ mod path_tests {
         let snap2 = svc.commit_script_text(valid2).unwrap();
         assert_eq!(snap2.compiled.placements[0].set_start_beat, 4.0);
         assert_eq!(std::fs::read_to_string(&script_path).unwrap(), valid2);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

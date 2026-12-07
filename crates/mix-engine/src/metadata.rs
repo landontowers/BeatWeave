@@ -38,10 +38,7 @@ pub fn format_cue_sheet(mix: &CompiledMix, audio_filename: &str) -> String {
         if let Some(perf) = &m.performer {
             out.push_str(&format!("    PERFORMER \"{perf}\"\n"));
         }
-        out.push_str(&format!(
-            "    INDEX 01 {}\n",
-            format_cue_timestamp(m.start_sec)
-        ));
+        out.push_str(&format!("    INDEX 01 {}\n", format_cue_timestamp(m.start_sec)));
     }
     out
 }
@@ -99,26 +96,25 @@ mod tests {
         assert_eq!(format_cue_timestamp(65.5), "01:05:38");
         assert_eq!(format_hms_timestamp(3661.25), "01:01:01.250");
 
-        let mut mix = CompiledMix::default();
-        mix.markers = vec![
-            TracklistMarker {
-                title: "Second".into(),
-                performer: Some("Artist B".into()),
-                start_beat: 64.0,
-                start_sec: 32.0,
-            },
-            TracklistMarker {
-                title: "First".into(),
-                performer: None,
-                start_beat: 0.0,
-                start_sec: 0.0,
-            },
-        ];
+        let mix = CompiledMix {
+            markers: vec![
+                TracklistMarker {
+                    title: "Second".into(),
+                    performer: Some("Artist B".into()),
+                    start_beat: 64.0,
+                    start_sec: 32.0,
+                },
+                TracklistMarker { title: "First".into(), performer: None, start_beat: 0.0, start_sec: 0.0 },
+            ],
+            ..Default::default()
+        };
 
         let cue = format_cue_sheet(&mix, "set.flac");
         assert!(cue.contains("FILE \"set.flac\" FLAC"));
         assert!(cue.contains("TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00"));
-        assert!(cue.contains("TRACK 02 AUDIO\n    TITLE \"Second\"\n    PERFORMER \"Artist B\"\n    INDEX 01 00:32:00"));
+        assert!(
+            cue.contains("TRACK 02 AUDIO\n    TITLE \"Second\"\n    PERFORMER \"Artist B\"\n    INDEX 01 00:32:00")
+        );
 
         let txt = format_tracklist_txt(&mix);
         assert!(txt.contains("00:00:00.000 - First"));
@@ -130,25 +126,18 @@ mod tests {
 
     #[test]
     fn export_metadata_writes_cue_json_and_txt_files() {
-        let dir = std::env::temp_dir().join(format!("djms_meta_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let tmp = tempfile::Builder::new().prefix("djmix-meta-").tempdir().unwrap();
+        let dir = tmp.path();
         let cue_p = dir.join("set.cue");
         let json_p = dir.join("tracklist.json");
         let txt_p = dir.join("tracklist.txt");
 
         let mut mix = CompiledMix::default();
-        mix.markers.push(TracklistMarker {
-            title: "Opener".into(),
-            performer: None,
-            start_beat: 0.0,
-            start_sec: 0.0,
-        });
+        mix.markers.push(TracklistMarker { title: "Opener".into(), performer: None, start_beat: 0.0, start_sec: 0.0 });
 
         export_metadata(&mix, "set.flac", Some(&cue_p), Some(&json_p), Some(&txt_p)).unwrap();
         assert!(std::fs::read_to_string(&cue_p).unwrap().contains("TITLE \"Opener\""));
         assert!(std::fs::read_to_string(&txt_p).unwrap().contains("00:00:00.000 - Opener"));
         assert!(std::fs::read_to_string(&json_p).unwrap().contains("\"start_beat\": 0.0"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

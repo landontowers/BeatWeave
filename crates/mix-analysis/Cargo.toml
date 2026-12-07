@@ -14,3 +14,6 @@ claxon.workspace = true
 libflac-sys.workspace = true
 stratum-dsp.workspace = true
 blake3.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -71,7 +71,10 @@ pub fn check_live_edit(
             return Err(format!("{} is playing or up next: its tempo can't change now.", name(op.uid)));
         }
         if playing {
-            if (np.start_beat - op.start_beat).abs() > EPS || (np.cue_beat - op.cue_beat).abs() > EPS || np.deck != op.deck {
+            if (np.start_beat - op.start_beat).abs() > EPS
+                || (np.cue_beat - op.cue_beat).abs() > EPS
+                || np.deck != op.deck
+            {
                 return Err(format!("{} has already started: the transition into it can't change now.", name(op.uid)));
             }
         } else if np.start_beat <= started {

@@ -127,10 +127,7 @@ pub struct BipolarColorFilter {
 
 impl BipolarColorFilter {
     pub fn new(sample_rate: u32) -> Self {
-        Self {
-            inner: DjFilter::new(sample_rate),
-            color: 0.0,
-        }
+        Self { inner: DjFilter::new(sample_rate), color: 0.0 }
     }
 
     pub fn set_color(&mut self, color: f64) {

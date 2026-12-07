@@ -17,8 +17,7 @@ mod transition;
 mod workspace;
 
 pub use compile::{
-    CompiledSet, EntryPosition, JointKind, ResolvedJoint, SongInfo, SongSource, auto_transition,
-    compile_setlist,
+    CompiledSet, EntryPosition, JointKind, ResolvedJoint, SongInfo, SongSource, auto_transition, compile_setlist,
 };
 pub use grids::{GridOverride, GridOverrides, WithGrids};
 pub use import::{FindSong, FoundSong, Imported, import_mix, is_rendered};
@@ -26,8 +25,11 @@ pub use live::{STARTED_GUARD_BEATS, check_live_edit, lock_beats};
 pub use setlist::{JointChoice, SetEntry, Setlist};
 pub use store::{TransitionStore, default_data_dir};
 pub use text::fmt_beats;
-pub use workspace::{CONTEXT_BEATS, ClipFiles, EditedTransition, ResizeRoom, read_workspace, resize_workspace, transition_workspace, transition_workspace_with};
 pub use transition::{Clip, Keep, Lane, Side, SongRef, TempoChange, TempoCurve, Transition, new_transition_id};
+pub use workspace::{
+    CONTEXT_BEATS, ClipFiles, EditedTransition, ResizeRoom, read_workspace, resize_workspace, transition_workspace,
+    transition_workspace_with,
+};
 
 /// An error reading, editing or compiling v2 files.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -46,10 +48,7 @@ pub enum SetError {
 impl SetError {
     pub(crate) fn at(src: &str, pos: usize, msg: String) -> Self {
         let pos = pos.min(src.len());
-        SetError::Syntax {
-            line: src[..pos].matches('\n').count() + 1,
-            msg,
-        }
+        SetError::Syntax { line: src[..pos].matches('\n').count() + 1, msg }
     }
 
     /// A v1 parser error in text that was wrapped, `offset` bytes from where it sits in `src`.

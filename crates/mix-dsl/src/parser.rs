@@ -4,12 +4,7 @@ use crate::lexer::{Span, Token, TokenKind, tokenize};
 
 pub fn parse_script(src: &str) -> Result<MixScript, DslError> {
     let tokens = tokenize(src)?;
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        next_id: 1,
-        depth: 0,
-    };
+    let mut p = Parser { tokens, pos: 0, next_id: 1, depth: 0 };
     p.parse_mix_script()
 }
 
@@ -56,9 +51,7 @@ impl Parser {
     }
 
     fn peek_nth(&self, n: usize) -> &Token {
-        self.tokens
-            .get(self.pos + n)
-            .unwrap_or_else(|| self.tokens.last().unwrap())
+        self.tokens.get(self.pos + n).unwrap_or_else(|| self.tokens.last().unwrap())
     }
 
     fn bump(&mut self) -> Token {
@@ -135,11 +128,7 @@ impl Parser {
         let item = match kw.as_str() {
             "set" => {
                 let (props, end) = self.parse_assign_block()?;
-                Spanned {
-                    id: self.alloc_id(),
-                    span: Span { start: start_span.start, end },
-                    node: TopItem::Set(props),
-                }
+                Spanned { id: self.alloc_id(), span: Span { start: start_span.start, end }, node: TopItem::Set(props) }
             }
             "track" => {
                 let (id, _) = self.expect_ident()?;
@@ -229,30 +218,20 @@ impl Parser {
         let mut props = Vec::new();
         let mut effects = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
-            let is_prop = matches!(self.peek().kind, TokenKind::Ident(_))
-                && matches!(self.peek_nth(1).kind, TokenKind::Eq);
+            let is_prop =
+                matches!(self.peek().kind, TokenKind::Ident(_)) && matches!(self.peek_nth(1).kind, TokenKind::Eq);
             if is_prop {
                 let (key, k_span) = self.expect_ident()?;
                 self.expect_kind(&TokenKind::Eq)?;
                 let value = self.parse_expr()?;
-                let span = Span {
-                    start: k_span.start,
-                    end: value.span.end,
-                };
+                let span = Span { start: k_span.start, end: value.span.end };
                 props.push(Assign { key, value, span });
             } else {
                 effects.push(self.parse_timeline_stmt()?);
             }
         }
         let close = self.expect_kind(&TokenKind::RBrace)?;
-        Ok((
-            props,
-            effects,
-            Span {
-                start: open.start,
-                end: close.end,
-            },
-        ))
+        Ok((props, effects, Span { start: open.start, end: close.end }))
     }
 
     fn parse_assign_block(&mut self) -> Result<(Vec<Assign>, usize), DslError> {
@@ -262,10 +241,7 @@ impl Parser {
             let (key, k_span) = self.expect_ident()?;
             self.expect_kind(&TokenKind::Eq)?;
             let value = self.parse_expr()?;
-            let span = Span {
-                start: k_span.start,
-                end: value.span.end,
-            };
+            let span = Span { start: k_span.start, end: value.span.end };
             assigns.push(Assign { key, value, span });
         }
         let end = self.expect_kind(&TokenKind::RBrace)?.end;
@@ -296,15 +272,7 @@ impl Parser {
                 Ok(Spanned {
                     id: self.alloc_id(),
                     span: Span { start: start_span.start, end },
-                    node: TimelineStmt::Play(PlayStmt {
-                        track_id,
-                        deck,
-                        deck_span,
-                        at,
-                        props,
-                        effects,
-                        block,
-                    }),
+                    node: TimelineStmt::Play(PlayStmt { track_id, deck, deck_span, at, props, effects, block }),
                 })
             }
             "at" => {
@@ -348,10 +316,7 @@ impl Parser {
                                     return Err(DslError::Parse {
                                         start: tok.span.start,
                                         end: tok.span.end,
-                                        msg: format!(
-                                            "expected numeric curve tension after '(', got {:?}",
-                                            tok.kind
-                                        ),
+                                        msg: format!("expected numeric curve tension after '(', got {:?}", tok.kind),
                                     });
                                 }
                             };
@@ -362,38 +327,19 @@ impl Parser {
                             c_name
                         };
                         end = c_end;
-                        Some(Spanned {
-                            id: self.alloc_id(),
-                            span: Span {
-                                start: c_span.start,
-                                end: c_end,
-                            },
-                            node,
-                        })
+                        Some(Spanned { id: self.alloc_id(), span: Span { start: c_span.start, end: c_end }, node })
                     } else {
                         None
                     };
-                    legs.push(RampLeg {
-                        to_val,
-                        to_at,
-                        curve,
-                    });
+                    legs.push(RampLeg { to_val, to_at, curve });
                     if !self.peek_is_keyword("to") {
                         break;
                     }
                 }
                 Ok(Spanned {
                     id: self.alloc_id(),
-                    span: Span {
-                        start: start_span.start,
-                        end,
-                    },
-                    node: TimelineStmt::Ramp(RampStmt {
-                        target,
-                        from_val,
-                        from_at,
-                        legs,
-                    }),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::Ramp(RampStmt { target, from_val, from_at, legs }),
                 })
             }
             "set" | "point" => {
@@ -412,16 +358,8 @@ impl Parser {
                 };
                 Ok(Spanned {
                     id: self.alloc_id(),
-                    span: Span {
-                        start: start_span.start,
-                        end,
-                    },
-                    node: TimelineStmt::SetParam(SetParamStmt {
-                        target,
-                        value,
-                        at,
-                        isolated,
-                    }),
+                    span: Span { start: start_span.start, end },
+                    node: TimelineStmt::SetParam(SetParamStmt { target, value, at, isolated }),
                 })
             }
             "use" => {
@@ -448,11 +386,7 @@ impl Parser {
                 Ok(Spanned {
                     id: self.alloc_id(),
                     span: Span { start: start_span.start, end },
-                    node: TimelineStmt::UsePreset(UsePresetStmt {
-                        preset_name,
-                        deck,
-                        at,
-                    }),
+                    node: TimelineStmt::UsePreset(UsePresetStmt { preset_name, deck, at }),
                 })
             }
             "apply" => {
@@ -463,15 +397,8 @@ impl Parser {
                     let (a_name, a_span) = self.expect_ident()?;
                     self.expect_kind(&TokenKind::Eq)?;
                     let value = self.parse_expr()?;
-                    let span = Span {
-                        start: a_span.start,
-                        end: value.span.end,
-                    };
-                    args.push(TemplateArg {
-                        name: a_name,
-                        value,
-                        span,
-                    });
+                    let span = Span { start: a_span.start, end: value.span.end };
+                    args.push(TemplateArg { name: a_name, value, span });
                     if matches!(self.peek().kind, TokenKind::Comma) {
                         self.bump();
                     } else {
@@ -482,10 +409,7 @@ impl Parser {
                 Ok(Spanned {
                     id: self.alloc_id(),
                     span: Span { start: start_span.start, end },
-                    node: TimelineStmt::ApplyTemplate(ApplyTemplateStmt {
-                        template_name,
-                        args,
-                    }),
+                    node: TimelineStmt::ApplyTemplate(ApplyTemplateStmt { template_name, args }),
                 })
             }
             other => Err(DslError::Parse {
@@ -512,15 +436,9 @@ impl Parser {
                     path.push(seg);
                 }
                 if head == "deck" {
-                    Ok(TargetExpr::DeckField {
-                        deck: ExprOrIdent::Ident(id),
-                        path,
-                    })
+                    Ok(TargetExpr::DeckField { deck: ExprOrIdent::Ident(id), path })
                 } else {
-                    Ok(TargetExpr::BusField {
-                        bus: ExprOrIdent::Ident(id),
-                        path,
-                    })
+                    Ok(TargetExpr::BusField { bus: ExprOrIdent::Ident(id), path })
                 }
             }
             _ => {
@@ -563,37 +481,21 @@ impl Parser {
 
         if let TokenKind::TimecodeSec(sec) = self.peek().kind {
             let tok = self.bump();
-            return Ok(Spanned {
-                id: self.alloc_id(),
-                span: tok.span,
-                node: TimeExpr::Seconds(sec),
-            });
+            return Ok(Spanned { id: self.alloc_id(), span: tok.span, node: TimeExpr::Seconds(sec) });
         }
 
         if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
             let expr = self.parse_expr()?;
             let span = expr.span;
-            return Ok(Spanned {
-                id: self.alloc_id(),
-                span,
-                node: TimeExpr::RelativeBeats(expr),
-            });
+            return Ok(Spanned { id: self.alloc_id(), span, node: TimeExpr::RelativeBeats(expr) });
         }
 
         let expr = self.parse_expr()?;
         let span = expr.span;
         if let Expr::Number(v, Unit::Seconds) = expr.node {
-            return Ok(Spanned {
-                id: self.alloc_id(),
-                span,
-                node: TimeExpr::Seconds(v),
-            });
+            return Ok(Spanned { id: self.alloc_id(), span, node: TimeExpr::Seconds(v) });
         }
-        Ok(Spanned {
-            id: self.alloc_id(),
-            span,
-            node: TimeExpr::AbsoluteBeats(expr),
-        })
+        Ok(Spanned { id: self.alloc_id(), span, node: TimeExpr::AbsoluteBeats(expr) })
     }
 
     fn parse_expr(&mut self) -> Result<Spanned<Expr>, DslError> {
@@ -605,15 +507,8 @@ impl Parser {
                 _ => unreachable!(),
             };
             let rhs = self.parse_term()?;
-            let span = Span {
-                start: lhs.span.start,
-                end: rhs.span.end,
-            };
-            lhs = Spanned {
-                id: self.alloc_id(),
-                span,
-                node: Expr::Binary(Box::new(lhs), op, Box::new(rhs)),
-            };
+            let span = Span { start: lhs.span.start, end: rhs.span.end };
+            lhs = Spanned { id: self.alloc_id(), span, node: Expr::Binary(Box::new(lhs), op, Box::new(rhs)) };
         }
         Ok(lhs)
     }
@@ -627,15 +522,8 @@ impl Parser {
                 _ => unreachable!(),
             };
             let rhs = self.parse_unary()?;
-            let span = Span {
-                start: lhs.span.start,
-                end: rhs.span.end,
-            };
-            lhs = Spanned {
-                id: self.alloc_id(),
-                span,
-                node: Expr::Binary(Box::new(lhs), op, Box::new(rhs)),
-            };
+            let span = Span { start: lhs.span.start, end: rhs.span.end };
+            lhs = Spanned { id: self.alloc_id(), span, node: Expr::Binary(Box::new(lhs), op, Box::new(rhs)) };
         }
         Ok(lhs)
     }
@@ -652,15 +540,8 @@ impl Parser {
         if matches!(self.peek().kind, TokenKind::Minus) {
             let m_span = self.bump().span;
             let inner = self.parse_unary()?;
-            let span = Span {
-                start: m_span.start,
-                end: inner.span.end,
-            };
-            return Ok(Spanned {
-                id: self.alloc_id(),
-                span,
-                node: Expr::Neg(Box::new(inner)),
-            });
+            let span = Span { start: m_span.start, end: inner.span.end };
+            return Ok(Spanned { id: self.alloc_id(), span, node: Expr::Neg(Box::new(inner)) });
         }
         self.parse_primary()
     }
@@ -706,11 +587,9 @@ impl Parser {
                     node: Expr::Number(n, unit),
                 })
             }
-            TokenKind::TimecodeSec(sec) => Ok(Spanned {
-                id: self.alloc_id(),
-                span: tok.span,
-                node: Expr::Number(sec, Unit::Seconds),
-            }),
+            TokenKind::TimecodeSec(sec) => {
+                Ok(Spanned { id: self.alloc_id(), span: tok.span, node: Expr::Number(sec, Unit::Seconds) })
+            }
             TokenKind::Ident(s) if s == "bar" => {
                 let num_tok = self.bump();
                 match num_tok.kind {
@@ -721,10 +600,7 @@ impl Parser {
                         let total_beats = (bar - 1.0) * 4.0 + (beat - 1.0);
                         Ok(Spanned {
                             id: self.alloc_id(),
-                            span: Span {
-                                start: tok.span.start,
-                                end: num_tok.span.end,
-                            },
+                            span: Span { start: tok.span.start, end: num_tok.span.end },
                             node: Expr::Number(total_beats, Unit::Beats),
                         })
                     }
@@ -735,16 +611,8 @@ impl Parser {
                     }),
                 }
             }
-            TokenKind::Ident(s) => Ok(Spanned {
-                id: self.alloc_id(),
-                span: tok.span,
-                node: Expr::Ident(s),
-            }),
-            TokenKind::StringLit(s) => Ok(Spanned {
-                id: self.alloc_id(),
-                span: tok.span,
-                node: Expr::StringLit(s),
-            }),
+            TokenKind::Ident(s) => Ok(Spanned { id: self.alloc_id(), span: tok.span, node: Expr::Ident(s) }),
+            TokenKind::StringLit(s) => Ok(Spanned { id: self.alloc_id(), span: tok.span, node: Expr::StringLit(s) }),
             TokenKind::LParen => {
                 let inner = self.parse_expr()?;
                 self.expect_kind(&TokenKind::RParen)?;
@@ -810,11 +678,7 @@ mod tests {
         let mix = crate::compile_script(&ast, &Default::default()).unwrap();
         assert_eq!(mix.markers.len(), 1);
         assert_eq!(mix.markers[0].title, "a");
-        let xf = mix
-            .automations
-            .iter()
-            .find(|a| a.target == mix_types::ParamTarget::Crossfader)
-            .unwrap();
+        let xf = mix.automations.iter().find(|a| a.target == mix_types::ParamTarget::Crossfader).unwrap();
         assert!((xf.keyframes[0].time.beat - 13.0).abs() < 1e-9);
     }
 }

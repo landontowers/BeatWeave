@@ -131,7 +131,11 @@ pub fn auto_transition(from_hash: &str, from: &SongInfo, to_hash: &str, to: &Son
             ],
             vec![
                 format!("ramp fader from 0% at 0b to 100% at {} curve s_curve", fmt_beats(half)),
-                format!("ramp eq.low from 0% at 0b to 0% at {} to 100% at {}", fmt_beats(half - 1.0), fmt_beats(half + 1.0)),
+                format!(
+                    "ramp eq.low from 0% at 0b to 0% at {} to 100% at {}",
+                    fmt_beats(half - 1.0),
+                    fmt_beats(half + 1.0)
+                ),
             ],
         )
     } else {
@@ -274,10 +278,8 @@ pub(crate) fn clip_play(id: &str, deck: &str, zero: f64, c: &Clip) -> Result<Str
 /// A v1 identifier for a song's track declaration.
 pub(crate) fn track_id(file: &str, taken: &mut BTreeSet<String>) -> String {
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-    let mut base: String = stem
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
-        .collect();
+    let mut base: String =
+        stem.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
     base = base.split('_').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("_");
     if base.is_empty() || !base.starts_with(|c: char| c.is_ascii_alphabetic()) {
         base = format!("song_{base}");
@@ -318,7 +320,11 @@ fn misfit(t: &Transition, in_end: f64, to_total: f64) -> Option<String> {
 /// does not fit (it would start before the previous one ends, or run past the end of the song
 /// coming in) is
 /// replaced by the auto transition, with a warning.
-pub fn compile_setlist(set: &Setlist, store: &TransitionStore, songs: &dyn SongSource) -> Result<CompiledSet, SetError> {
+pub fn compile_setlist(
+    set: &Setlist,
+    store: &TransitionStore,
+    songs: &dyn SongSource,
+) -> Result<CompiledSet, SetError> {
     if set.entries.is_empty() {
         return Err(SetError::Invalid("the setlist has no songs".into()));
     }
@@ -366,11 +372,17 @@ pub fn compile_setlist(set: &Setlist, store: &TransitionStore, songs: &dyn SongS
             JointChoice::Transition(id) => match store.get(id) {
                 Some(t) if t.is_for(&entry.hash, &next.hash) => Some(t),
                 Some(_) => {
-                    warnings.push(format!("transition {id} is not for {} into {}: using the default", entry.file, next.file));
+                    warnings.push(format!(
+                        "transition {id} is not for {} into {}: using the default",
+                        entry.file, next.file
+                    ));
                     store.default_for(&entry.hash, &next.hash)
                 }
                 None => {
-                    warnings.push(format!("transition {id} ({} into {}) is not in the library: using the default", entry.file, next.file));
+                    warnings.push(format!(
+                        "transition {id} ({} into {}) is not in the library: using the default",
+                        entry.file, next.file
+                    ));
                     store.default_for(&entry.hash, &next.hash)
                 }
             },
@@ -397,7 +409,10 @@ pub fn compile_setlist(set: &Setlist, store: &TransitionStore, songs: &dyn SongS
             }
         }
         if kind != JointKind::Saved && transition.length < 4.0 {
-            warnings.push(format!("no room for a transition from {} into {}: it cuts straight over", entry.file, next.file));
+            warnings.push(format!(
+                "no room for a transition from {} into {}: it cuts straight over",
+                entry.file, next.file
+            ));
         }
         let at_beat = start + transition.exit - cue;
         positions.push(EntryPosition {
@@ -445,7 +460,8 @@ fn write_script(
             }
         }
     }
-    let spans: Vec<(f64, f64)> = clips.iter().map(|(zero, c, _)| (zero + c.start, zero + c.start + c.duration)).collect();
+    let spans: Vec<(f64, f64)> =
+        clips.iter().map(|(zero, c, _)| (zero + c.start, zero + c.start + c.duration)).collect();
     let clip_decks = clip_decks(&spans);
     let deck_count = 2 + clip_decks.iter().collect::<BTreeSet<_>>().len();
     let mut out = format!(
@@ -513,7 +529,9 @@ fn write_script(
     let fx_keys: BTreeSet<&str> = joints.iter().flat_map(|j| j.transition.fx.iter().map(|(k, _)| k.as_str())).collect();
     for key in &fx_keys {
         if fx_param(key, &fx_defaults).is_none() {
-            warnings.push(format!("the effect setting `{key}` applies to the whole set: put it in the setlist's `fx`, not a transition's"));
+            warnings.push(format!(
+                "the effect setting `{key}` applies to the whole set: put it in the setlist's `fx`, not a transition's"
+            ));
         }
     }
 
@@ -546,12 +564,11 @@ fn write_script(
 
         for key in &fx_keys {
             let Some((param, default)) = fx_param(key, &fx_defaults) else { continue };
-            let value = t
-                .fx
-                .iter()
-                .chain(set.fx.iter())
-                .find(|(k, _)| k == key)
-                .map_or_else(|| format!("{default}"), |(_, v)| v.clone());
+            let value =
+                t.fx.iter()
+                    .chain(set.fx.iter())
+                    .find(|(k, _)| k == key)
+                    .map_or_else(|| format!("{default}"), |(_, v)| v.clone());
             for deck in decks {
                 emit(format!("set deck[{deck}].{param} = {value} at {}", fmt_beats(joint.at_beat)));
             }
@@ -597,12 +614,15 @@ pub(crate) mod tests {
         ["a", "b", "c", "d", "e"]
             .into_iter()
             .map(|h| {
-                (h.to_string(), SongInfo {
-                    path: PathBuf::from(format!("/music/{h}.flac")),
-                    bpm: 120.0,
-                    downbeat_sec: 0.0,
-                    duration_sec: beats / 2.0,
-                })
+                (
+                    h.to_string(),
+                    SongInfo {
+                        path: PathBuf::from(format!("/music/{h}.flac")),
+                        bpm: 120.0,
+                        downbeat_sec: 0.0,
+                        duration_sec: beats / 2.0,
+                    },
+                )
             })
             .collect()
     }
@@ -662,10 +682,18 @@ pub(crate) mod tests {
         let mix = compiles_in_v1(&compiled.script);
         assert_eq!(mix.placements.len(), 3);
         // The saved transition's effects landed on the right decks at the right beats.
-        assert!(compiled.script.contains("ramp deck[A].fader from 100% at 72b to 0% at 80b curve s_curve"), "{}", compiled.script);
+        assert!(
+            compiled.script.contains("ramp deck[A].fader from 100% at 72b to 0% at 80b curve s_curve"),
+            "{}",
+            compiled.script
+        );
         assert!(compiled.script.contains("ramp deck[B].fader from 0% at 64b to 100% at 72b"));
         assert!(compiled.script.contains("set deck[B].stem.vocals = 0% at 64b"));
-        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckStem { deck: "B".into(), stem: StemKind::Vocals }));
+        assert!(
+            mix.automations
+                .iter()
+                .any(|a| a.target == ParamTarget::DeckStem { deck: "B".into(), stem: StemKind::Vocals })
+        );
         // riser_style is set at every joint: 1 for a→b, the default for the auto transition.
         assert!(compiled.script.contains("set deck[A].riser.style = 1 at 64b"));
         assert!(compiled.script.contains("set deck[B].riser.style = 0 at 256b"));
@@ -706,7 +734,11 @@ pub(crate) mod tests {
         let store = TransitionStore::default();
         let compiled = compile_setlist(&set, &store, &songs).unwrap();
         assert!(compiled.script.contains("initial_bpm = 120.000"));
-        assert!(compiled.script.contains("ramp tempo from 120.000 at 192b to 128.000 at 256b curve s_curve"), "{}", compiled.script);
+        assert!(
+            compiled.script.contains("ramp tempo from 120.000 at 192b to 128.000 at 256b curve s_curve"),
+            "{}",
+            compiled.script
+        );
         let mix = compiles_in_v1(&compiled.script);
         assert!((mix.tempo_map.bpm_at_beat(300.0) - 128.0).abs() < 1e-6);
 

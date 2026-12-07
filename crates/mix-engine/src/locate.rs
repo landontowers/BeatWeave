@@ -38,10 +38,7 @@ impl TrackLocator {
             .into_iter()
             .map(|e| (PathBuf::from(e.path), e.content_hash))
             .collect();
-        Self {
-            files,
-            stems_root: Some(cache_dir.join("stems")),
-        }
+        Self { files, stems_root: Some(cache_dir.join("stems")) }
     }
 
     pub fn new(files: Vec<(PathBuf, Option<String>)>, stems_root: Option<PathBuf>) -> Self {
@@ -58,14 +55,10 @@ impl TrackLocator {
         if let Some(found) = self.locate_stem(wanted) {
             return Some(found);
         }
-        if let Some(hash) = hash {
-            if let Some((path, _)) = self
-                .files
-                .iter()
-                .find(|(path, h)| h.as_deref() == Some(hash) && path.is_file())
-            {
-                return Some(path.clone());
-            }
+        if let Some(hash) = hash
+            && let Some((path, _)) = self.files.iter().find(|(path, h)| h.as_deref() == Some(hash) && path.is_file())
+        {
+            return Some(path.clone());
         }
 
         let name = wanted.file_name()?.to_string_lossy().to_lowercase();
@@ -75,33 +68,27 @@ impl TrackLocator {
             if path.file_name().map(|n| n.to_string_lossy().to_lowercase()) != Some(name.clone()) {
                 continue;
             }
-            if let (Some(want), Some(have)) = (hash, file_hash.as_deref()) {
-                if want != have {
-                    continue;
-                }
+            if let (Some(want), Some(have)) = (hash, file_hash.as_deref())
+                && want != have
+            {
+                continue;
             }
             if !path.is_file() {
                 continue;
             }
             let parts = lowercase_components(path);
-            let shared = wanted_parts
-                .iter()
-                .rev()
-                .zip(parts.iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
+            let shared = wanted_parts.iter().rev().zip(parts.iter().rev()).take_while(|(a, b)| a == b).count();
             if best.is_none_or(|(n, _)| shared > n) {
                 best = Some((shared, path));
             }
         }
         let found = best?.1.clone();
         // A fingerprint the library has not recorded is still checked against the file itself.
-        if let Some(hash) = hash {
-            if self.files.iter().any(|(p, h)| p == &found && h.is_none())
-                && fingerprint_file(&found).ok().as_deref() != Some(hash)
-            {
-                return None;
-            }
+        if let Some(hash) = hash
+            && self.files.iter().any(|(p, h)| p == &found && h.is_none())
+            && fingerprint_file(&found).ok().as_deref() != Some(hash)
+        {
+            return None;
         }
         Some(found)
     }
@@ -124,9 +111,7 @@ impl TrackLocator {
 }
 
 fn lowercase_components(path: &Path) -> Vec<String> {
-    path.components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect()
+    path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
 }
 
 #[cfg(test)]
@@ -140,8 +125,8 @@ mod tests {
 
     #[test]
     fn finds_moved_songs_and_stems_through_the_library() {
-        let base = std::env::temp_dir().join(format!("djms_locate_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let tmp = tempfile::Builder::new().prefix("djmix-locate-").tempdir().unwrap();
+        let base = tmp.path();
         let here = base.join("Music/YALL BEST BE DANCIN/Kungs - Nasty.flac");
         let other = base.join("Old/Kungs - Nasty.flac");
         let renamed = base.join("Renamed/nasty (final).flac");
@@ -169,13 +154,10 @@ mod tests {
         let other_hash = fingerprint_file(&other).unwrap();
         assert_eq!(locator.locate(Path::new("/x/Kungs - Nasty.flac"), Some(&other_hash)), Some(other));
         // Stems from another machine's cache, in this one's.
-        let far_stem = PathBuf::from("../../../../.cache/djmixscripter/stems")
-            .join("a".repeat(64))
-            .join("vocals.flac");
+        let far_stem = PathBuf::from("../../../../.cache/djmixscripter/stems").join("a".repeat(64)).join("vocals.flac");
         assert_eq!(locator.locate(&far_stem, None), Some(stem));
         // Not in the library (or no longer on disk): not found.
         assert_eq!(locator.locate(Path::new("/x/Unknown.flac"), None), None);
         assert_eq!(locator.locate(Path::new("/x/missing.flac"), None), None);
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

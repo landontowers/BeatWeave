@@ -17,3 +17,6 @@ mix-set = { path = "../mix-set" }
 mix-engine = { path = "../mix-engine" }
 clap.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

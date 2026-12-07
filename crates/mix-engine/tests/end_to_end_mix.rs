@@ -1,18 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use mix_analysis::{decode_flac_stereo, encode_flac_24bit, read_flac_info};
-use mix_dsp::db_to_lin;
 use mix_dsl::AstPatch;
+use mix_dsp::db_to_lin;
 use mix_engine::{EngineService, RenderOptions};
 
-fn temp_dir(name: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("djmix_e2e_{name}_{nanos}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new().prefix(&format!("djmix-e2e-{name}-")).tempdir().unwrap()
 }
 
 fn write_pulse_flac(path: &std::path::Path, bpm: f64, sr: u32, secs: usize, freq_hz: f64) {
@@ -23,8 +15,7 @@ fn write_pulse_flac(path: &std::path::Path, bpm: f64, sr: u32, secs: usize, freq
     for (i, (sl, sr_val)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
         let p = i % spb;
         let v = if p < 1500 {
-            0.5 * (-(p as f64) / 400.0).exp()
-                * (2.0 * std::f64::consts::PI * freq_hz * p as f64 / sr as f64).sin()
+            0.5 * (-(p as f64) / 400.0).exp() * (2.0 * std::f64::consts::PI * freq_hz * p as f64 / sr as f64).sin()
         } else {
             0.0
         };
@@ -36,7 +27,8 @@ fn write_pulse_flac(path: &std::path::Path, bpm: f64, sr: u32, secs: usize, freq
 
 #[test]
 fn end_to_end_scripted_mix_render_patch_and_metadata() {
-    let dir = temp_dir("full");
+    let tmp = temp_dir("full");
+    let dir = tmp.path();
     let t1_path = dir.join("track_124.flac");
     let t2_path = dir.join("track_126.flac");
     write_pulse_flac(&t1_path, 124.0, 48_000, 14, 110.0);
@@ -101,22 +93,13 @@ timeline {
         })
         .unwrap();
     let origin = echo_track.keyframes[1].origin.clone().unwrap();
-    let patched_snap = svc
-        .apply_ast_patch(AstPatch::UpdateKeyframe {
-            origin,
-            replacement: "55% at +4b".into(),
-        })
-        .unwrap();
+    let patched_snap =
+        svc.apply_ast_patch(AstPatch::UpdateKeyframe { origin, replacement: "55% at +4b".into() }).unwrap();
     assert!(patched_snap.script_text.contains("55% at +4b"));
 
     // Render full mix to 24-bit FLAC
     let out_flac = dir.join("final_mix.flac");
-    let opts = RenderOptions {
-        block_size: 512,
-        click_track: false,
-        solo_deck: None,
-        muted_decks: Vec::new(),
-    };
+    let opts = RenderOptions { block_size: 512, click_track: false, solo_deck: None, muted_decks: Vec::new() };
     svc.render_full(&out_flac, &opts, None).unwrap();
 
     let info = read_flac_info(&out_flac).unwrap();
@@ -124,23 +107,16 @@ timeline {
     assert_eq!(info.bits_per_sample, 24);
 
     let rendered = decode_flac_stereo(&out_flac).unwrap();
-    let peak = rendered
-        .left
-        .iter()
-        .chain(rendered.right.iter())
-        .fold(0.0_f64, |m, &x| m.max(x.abs()));
+    let peak = rendered.left.iter().chain(rendered.right.iter()).fold(0.0_f64, |m, &x| m.max(x.abs()));
     assert!(peak > 0.01, "rendered mix should not be silent");
-    assert!(
-        peak <= db_to_lin(-1.0) + 1e-4,
-        "rendered mix exceeded -1 dBTP ceiling: {peak}"
-    );
+    assert!(peak <= db_to_lin(-1.0) + 1e-4, "rendered mix exceeded -1 dBTP ceiling: {peak}");
 
     // A cancelled render fails and leaves no file, partial or otherwise.
     let cancelled_flac = dir.join("cancelled.flac");
     let cancel = std::sync::atomic::AtomicBool::new(true);
     let err = svc.render_to_flac(0.0, None, &cancelled_flac, &opts, None, Some(&cancel)).unwrap_err();
     assert!(err.to_string().contains(mix_engine::RENDER_CANCELLED), "{err}");
-    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -157,23 +133,16 @@ timeline {
     let cue_path = dir.join("final_mix.cue");
     let json_path = dir.join("tracklist.json");
     let txt_path = dir.join("tracklist.txt");
-    svc.export_metadata(
-        "final_mix.flac",
-        Some(&cue_path),
-        Some(&json_path),
-        Some(&txt_path),
-    )
-    .unwrap();
+    svc.export_metadata("final_mix.flac", Some(&cue_path), Some(&json_path), Some(&txt_path)).unwrap();
     let cue_text = std::fs::read_to_string(&cue_path).unwrap();
     assert!(cue_text.contains("TRACK 01 AUDIO"));
     assert!(cue_text.contains("TRACK 02 AUDIO"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn mixes_mismatched_sample_rates_44100_and_48000_into_48000() {
-    let dir = temp_dir("src");
+    let tmp = temp_dir("src");
+    let dir = tmp.path();
     let t1_path = dir.join("t1_44100.flac");
     let t2_path = dir.join("t2_48000.flac");
     write_pulse_flac(&t1_path, 124.0, 44_100, 10, 110.0);
@@ -195,17 +164,11 @@ timeline {
     svc.load_script(&script_path).unwrap();
 
     let out_flac = dir.join("out_48000.flac");
-    svc.render_full(&out_flac, &RenderOptions::default(), None)
-        .unwrap();
+    svc.render_full(&out_flac, &RenderOptions::default(), None).unwrap();
 
     let info = read_flac_info(&out_flac).unwrap();
     assert_eq!(info.sample_rate, 48_000);
     let rendered = decode_flac_stereo(&out_flac).unwrap();
-    let peak = rendered
-        .left
-        .iter()
-        .fold(0.0_f64, |m, &x| m.max(x.abs()));
+    let peak = rendered.left.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
     assert!(peak > 0.01);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

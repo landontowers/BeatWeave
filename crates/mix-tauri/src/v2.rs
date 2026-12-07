@@ -17,9 +17,9 @@ use mix_types::Relock;
 
 use mix_engine::LibrarySongs;
 use mix_set::{
-    ClipFiles, CompiledSet, FoundSong, GridOverrides, JointChoice, JointKind, Keep, ResizeRoom, SetError, Setlist, SongSource,
-    Transition, TransitionStore, WithGrids, check_live_edit, compile_setlist, default_data_dir, import_mix, is_rendered,
-    read_workspace, resize_workspace, transition_workspace_with,
+    ClipFiles, CompiledSet, FoundSong, GridOverrides, JointChoice, JointKind, Keep, ResizeRoom, SetError, Setlist,
+    SongSource, Transition, TransitionStore, WithGrids, check_live_edit, compile_setlist, default_data_dir, import_mix,
+    is_rendered, read_workspace, resize_workspace, transition_workspace_with,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -284,10 +284,8 @@ struct Library {
 
 fn library(app: &dyn AppAccess) -> Result<Library, String> {
     let tracks = app.entries()?;
-    let names = tracks
-        .iter()
-        .filter_map(|e| Some((e.content_hash.clone()?, (e.title.clone(), e.artist.clone()))))
-        .collect();
+    let names =
+        tracks.iter().filter_map(|e| Some((e.content_hash.clone()?, (e.title.clone(), e.artist.clone())))).collect();
     let songs = LibrarySongs::from_entries(tracks).with_cache_dir(&app.cache_dir());
     Ok(Library { songs, names })
 }
@@ -337,39 +335,41 @@ fn build_view(v2: &V2State, loaded: &Loaded, path: &Path) -> Result<SetlistView,
     });
     let secs = |beat: f64| tempo.as_ref().map_or(0.0, |t| t.beat_to_seconds(beat.max(0.0)));
     let songs_src = loaded.songs();
-    let songs = loaded
-        .set
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let info = songs_src.song(&e.hash);
-            let pos = compiled.as_ref().and_then(|c| c.positions.get(i));
-            let (title, artist) = loaded.lib.names.get(&e.hash).cloned().unwrap_or_else(|| {
-                (e.file.rsplit_once('.').map_or(e.file.as_str(), |(s, _)| s).to_string(), None)
-            });
-            let start = pos.map_or(0.0, |p| p.start_beat);
-            let dur = pos.map_or(0.0, |p| p.duration_beats);
-            SongView {
-                uid: e.uid,
-                hash: e.hash.clone(),
-                file: e.file.clone(),
-                path: info.as_ref().map(|i| i.path.to_string_lossy().into_owned()),
-                title,
-                artist,
-                found: info.is_some(),
-                rendered: info.as_ref().is_some_and(|i| is_rendered(&i.path.to_string_lossy())),
-                bpm: info.map(|i| i.bpm),
-                body_bpm: pos.map(|p| p.bpm),
-                bpm_override: e.bpm,
-                deck: pos.map_or_else(String::new, |p| p.deck.clone()),
-                start_beat: start,
-                start_sec: secs(start),
-                duration_beats: dur,
-                duration_sec: secs(start + dur) - secs(start),
-            }
-        })
-        .collect();
+    let songs =
+        loaded
+            .set
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let info = songs_src.song(&e.hash);
+                let pos = compiled.as_ref().and_then(|c| c.positions.get(i));
+                let (title, artist) =
+                    loaded.lib.names.get(&e.hash).cloned().unwrap_or_else(|| {
+                        (e.file.rsplit_once('.').map_or(e.file.as_str(), |(s, _)| s).to_string(), None)
+                    });
+                let start = pos.map_or(0.0, |p| p.start_beat);
+                let dur = pos.map_or(0.0, |p| p.duration_beats);
+                SongView {
+                    uid: e.uid,
+                    hash: e.hash.clone(),
+                    file: e.file.clone(),
+                    path: info.as_ref().map(|i| i.path.to_string_lossy().into_owned()),
+                    title,
+                    artist,
+                    found: info.is_some(),
+                    rendered: info.as_ref().is_some_and(|i| is_rendered(&i.path.to_string_lossy())),
+                    bpm: info.map(|i| i.bpm),
+                    body_bpm: pos.map(|p| p.bpm),
+                    bpm_override: e.bpm,
+                    deck: pos.map_or_else(String::new, |p| p.deck.clone()),
+                    start_beat: start,
+                    start_sec: secs(start),
+                    duration_beats: dur,
+                    duration_sec: secs(start + dur) - secs(start),
+                }
+            })
+            .collect();
     let joints = compiled.as_ref().map_or_else(Vec::new, |c| {
         c.joints
             .iter()
@@ -391,7 +391,12 @@ fn build_view(v2: &V2State, loaded: &Loaded, path: &Path) -> Result<SetlistView,
                     transition: TransitionSummary::of(&j.transition),
                     at_beat: j.at_beat,
                     at_sec: secs(j.at_beat),
-                    variants: loaded.store.variants(&entry.hash, &next.hash).into_iter().map(TransitionSummary::of).collect(),
+                    variants: loaded
+                        .store
+                        .variants(&entry.hash, &next.hash)
+                        .into_iter()
+                        .map(TransitionSummary::of)
+                        .collect(),
                 }
             })
             .collect()
@@ -445,16 +450,12 @@ fn live_check(live: &Live, set: &Setlist, store: &TransitionStore, songs: &WithG
 
 /// Runs a command's blocking work (reading and writing files, analysing songs, rendering) without
 /// stalling the async runtime: the worker hands its other tasks to other threads first.
-fn blocking<R>(work: impl FnOnce() -> R) -> R {
-    tokio::task::block_in_place(work)
+fn blocking<R>(work: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    tokio::task::block_in_place(|| crate::catch_command(work))
 }
 
 fn current_path(v2: &V2State) -> Result<PathBuf, String> {
-    v2.session
-        .relock()
-        .path
-        .clone()
-        .ok_or_else(|| "no setlist is open".to_string())
+    v2.session.relock().path.clone().ok_or_else(|| "no setlist is open".to_string())
 }
 
 fn open_path(v2: &V2State, app: &dyn AppAccess, path: PathBuf) -> Result<SetlistView, String> {
@@ -491,11 +492,21 @@ fn identify(app: &dyn AppAccess, lib: &mut Library, flac_path: &str) -> Result<(
 // Commands
 
 #[tauri::command]
-pub fn setlist_new(v2: State<'_, V2State>, app: State<'_, AppState>, path: String, name: String) -> Result<SetlistView, String> {
-    setlist_new_impl(&v2, &*app, path, name)
+pub fn setlist_new(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<SetlistView, String> {
+    crate::catch_command(|| setlist_new_impl(&v2, &*app, path, name))
 }
 
-pub(crate) fn setlist_new_impl(v2: &V2State, app: &dyn AppAccess, path: String, name: String) -> Result<SetlistView, String> {
+pub(crate) fn setlist_new_impl(
+    v2: &V2State,
+    app: &dyn AppAccess,
+    path: String,
+    name: String,
+) -> Result<SetlistView, String> {
     let path = PathBuf::from(path);
     write_setlist(&path, &Setlist::new(&name))?;
     open_path(v2, app, path)
@@ -512,11 +523,21 @@ pub struct SetlistImported {
 
 /// Imports a v1 mix as a new setlist at `setlist_path`, saving its transitions to the library.
 #[tauri::command]
-pub async fn setlist_import(v2: State<'_, V2State>, app: State<'_, AppState>, mix_path: String, setlist_path: String) -> Result<SetlistImported, String> {
+pub async fn setlist_import(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    mix_path: String,
+    setlist_path: String,
+) -> Result<SetlistImported, String> {
     blocking(|| setlist_import_impl(&v2, &*app, mix_path, setlist_path))
 }
 
-pub(crate) fn setlist_import_impl(v2: &V2State, app: &dyn AppAccess, mix_path: String, setlist_path: String) -> Result<SetlistImported, String> {
+pub(crate) fn setlist_import_impl(
+    v2: &V2State,
+    app: &dyn AppAccess,
+    mix_path: String,
+    setlist_path: String,
+) -> Result<SetlistImported, String> {
     let cache_dir = app.cache_dir();
     let cache = mix_analysis::AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
     let mut lib = library(app)?;
@@ -533,7 +554,7 @@ pub(crate) fn setlist_import_impl(v2: &V2State, app: &dyn AppAccess, mix_path: S
 
 #[tauri::command]
 pub fn setlist_open(v2: State<'_, V2State>, app: State<'_, AppState>, path: String) -> Result<SetlistView, String> {
-    setlist_open_impl(&v2, &*app, path)
+    crate::catch_command(|| setlist_open_impl(&v2, &*app, path))
 }
 
 pub(crate) fn setlist_open_impl(v2: &V2State, app: &dyn AppAccess, path: String) -> Result<SetlistView, String> {
@@ -543,7 +564,7 @@ pub(crate) fn setlist_open_impl(v2: &V2State, app: &dyn AppAccess, path: String)
 /// The open setlist, else the last one opened (if it still exists).
 #[tauri::command]
 pub fn setlist_current(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<Option<SetlistView>, String> {
-    setlist_current_impl(&v2, &*app)
+    crate::catch_command(|| setlist_current_impl(&v2, &*app))
 }
 
 pub(crate) fn setlist_current_impl(v2: &V2State, app: &dyn AppAccess) -> Result<Option<SetlistView>, String> {
@@ -562,16 +583,38 @@ pub(crate) fn setlist_current_impl(v2: &V2State, app: &dyn AppAccess) -> Result<
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SetlistEdit {
     /// Adds songs from files at `index` (the end if past it).
-    Insert { index: usize, flac_paths: Vec<String> },
-    Remove { uid: u64 },
-    Replace { uid: u64, flac_path: String },
+    Insert {
+        index: usize,
+        flac_paths: Vec<String>,
+    },
+    Remove {
+        uid: u64,
+    },
+    Replace {
+        uid: u64,
+        flac_path: String,
+    },
     /// Moves the songs from `first` to `last` before `before` (the end when absent).
-    MoveRange { first: u64, last: u64, before: Option<u64> },
+    MoveRange {
+        first: u64,
+        last: u64,
+        before: Option<u64>,
+    },
     /// `resolve`, `auto`, or a transition id.
-    SetJoint { uid: u64, choice: String },
-    SetMasterBpm { bpm: Option<f64> },
-    SetSongBpm { uid: u64, bpm: Option<f64> },
-    Rename { name: String },
+    SetJoint {
+        uid: u64,
+        choice: String,
+    },
+    SetMasterBpm {
+        bpm: Option<f64>,
+    },
+    SetSongBpm {
+        uid: u64,
+        bpm: Option<f64>,
+    },
+    Rename {
+        name: String,
+    },
 }
 
 fn apply_edit(app: &dyn AppAccess, loaded: &mut Loaded, edit: SetlistEdit) -> Result<(), String> {
@@ -588,7 +631,9 @@ fn apply_edit(app: &dyn AppAccess, loaded: &mut Loaded, edit: SetlistEdit) -> Re
             let (hash, file) = identify(app, &mut loaded.lib, &flac_path)?;
             set.replace(uid, &hash, &file).map_err(|e| e.to_string())?;
         }
-        SetlistEdit::MoveRange { first, last, before } => set.move_range(first, last, before).map_err(|e| e.to_string())?,
+        SetlistEdit::MoveRange { first, last, before } => {
+            set.move_range(first, last, before).map_err(|e| e.to_string())?
+        }
         SetlistEdit::SetJoint { uid, choice } => {
             let choice = match choice.as_str() {
                 "resolve" => JointChoice::Resolve,
@@ -624,7 +669,11 @@ fn commit(v2: &V2State, path: &Path, before: String, loaded: &Loaded) -> Result<
 }
 
 #[tauri::command]
-pub async fn setlist_edit(v2: State<'_, V2State>, app: State<'_, AppState>, edit: SetlistEdit) -> Result<SetlistView, String> {
+pub async fn setlist_edit(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    edit: SetlistEdit,
+) -> Result<SetlistView, String> {
     blocking(|| setlist_edit_impl(&v2, &*app, edit))
 }
 
@@ -702,7 +751,8 @@ pub(crate) fn setlist_fold_renders_impl(v2: &V2State, app: &dyn AppAccess) -> Re
     }
     // The generated mix's own tempo lines come back as "outside every song": the setlist keeps
     // its tempo already, so only the rest is worth reporting.
-    let mut notes: Vec<String> = imported.notes.into_iter().filter(|n| !n.starts_with("not imported (outside every song)")).collect();
+    let mut notes: Vec<String> =
+        imported.notes.into_iter().filter(|n| !n.starts_with("not imported (outside every song)")).collect();
     // Joints that had renders between them get the new transition; the rest are left alone.
     let mut joins = Vec::new();
     for k in 0..kept.len().saturating_sub(1) {
@@ -752,7 +802,8 @@ pub struct SetlistExported {
 
 /// A file name made safe: no path separators, never empty.
 fn safe_file_name(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw.trim().chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect();
+    let cleaned: String =
+        raw.trim().chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." { fallback.to_string() } else { cleaned }
 }
 
@@ -809,7 +860,14 @@ pub(crate) fn setlist_export_impl(
     }
     let flac_name = format!("{safe}.flac");
     let rendered = engine
-        .render_to_flac(0.0, None, &dir.join(&flac_name), &mix_engine::RenderOptions::default(), Some(progress), Some(cancel))
+        .render_to_flac(
+            0.0,
+            None,
+            &dir.join(&flac_name),
+            &mix_engine::RenderOptions::default(),
+            Some(progress),
+            Some(cancel),
+        )
         .map_err(|e| match e.to_string() {
             e if e.contains(mix_engine::RENDER_CANCELLED) => mix_engine::RENDER_CANCELLED.to_string(),
             e => format!("rendering failed: {e}"),
@@ -849,18 +907,20 @@ pub(crate) fn setlist_export_impl(
 /// Shows a file or folder in the system's file manager (on Linux, opens its folder).
 #[tauri::command]
 pub fn reveal_path(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if !p.exists() {
-        return Err(format!("{path} no longer exists"));
-    }
-    #[cfg(target_os = "macos")]
-    let spawned = std::process::Command::new("open").arg("-R").arg(p).spawn();
-    #[cfg(not(target_os = "macos"))]
-    let spawned = {
-        let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
-        std::process::Command::new("xdg-open").arg(dir).spawn()
-    };
-    spawned.map(|_| ()).map_err(|e| format!("couldn't open the file manager: {e}"))
+    crate::catch_command(|| {
+        let p = Path::new(&path);
+        if !p.exists() {
+            return Err(format!("{path} no longer exists"));
+        }
+        #[cfg(target_os = "macos")]
+        let spawned = std::process::Command::new("open").arg("-R").arg(p).spawn();
+        #[cfg(not(target_os = "macos"))]
+        let spawned = {
+            let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+            std::process::Command::new("xdg-open").arg(dir).spawn()
+        };
+        spawned.map(|_| ()).map_err(|e| format!("couldn't open the file manager: {e}"))
+    })
 }
 
 fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<SetlistView, String> {
@@ -895,7 +955,7 @@ fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<Setlist
 
 #[tauri::command]
 pub fn setlist_undo(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<SetlistView, String> {
-    setlist_undo_impl(&v2, &*app)
+    crate::catch_command(|| setlist_undo_impl(&v2, &*app))
 }
 
 pub(crate) fn setlist_undo_impl(v2: &V2State, app: &dyn AppAccess) -> Result<SetlistView, String> {
@@ -904,7 +964,7 @@ pub(crate) fn setlist_undo_impl(v2: &V2State, app: &dyn AppAccess) -> Result<Set
 
 #[tauri::command]
 pub fn setlist_redo(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<SetlistView, String> {
-    setlist_redo_impl(&v2, &*app)
+    crate::catch_command(|| setlist_redo_impl(&v2, &*app))
 }
 
 pub(crate) fn setlist_redo_impl(v2: &V2State, app: &dyn AppAccess) -> Result<SetlistView, String> {
@@ -914,7 +974,7 @@ pub(crate) fn setlist_redo_impl(v2: &V2State, app: &dyn AppAccess) -> Result<Set
 /// Writes the setlist's generated mix and returns its path, for the timeline to open and play.
 #[tauri::command]
 pub fn setlist_preview(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<String, String> {
-    setlist_preview_impl(&v2, &*app)
+    crate::catch_command(|| setlist_preview_impl(&v2, &*app))
 }
 
 pub(crate) fn setlist_preview_impl(v2: &V2State, app: &dyn AppAccess) -> Result<String, String> {
@@ -932,22 +992,18 @@ pub(crate) fn setlist_preview_impl(v2: &V2State, app: &dyn AppAccess) -> Result<
 #[tauri::command]
 pub async fn song_art(app: State<'_, AppState>, hash: String, path: String) -> Result<Option<String>, String> {
     let cache = app.cache_dir();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::spawn_command(move || {
         mix_engine::song_thumbnail_url(&cache, &hash, Path::new(&path)).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 /// The song's art at cover size (the Now Playing card), as a `data:` URL; `None` when it has none.
 #[tauri::command]
 pub async fn song_cover(app: State<'_, AppState>, hash: String, path: String) -> Result<Option<String>, String> {
     let cache = app.cache_dir();
-    tauri::async_runtime::spawn_blocking(move || {
-        mix_engine::song_cover_url(&cache, &hash, Path::new(&path)).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    crate::spawn_command(move || mix_engine::song_cover_url(&cache, &hash, Path::new(&path)).map_err(|e| e.to_string()))
+        .await
 }
 
 /// Opens transition `joint` (0 = first song into the second) in a working mix and returns its
@@ -987,11 +1043,19 @@ pub(crate) fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usi
 /// Saves the transition open in the editor. `variant_name` saves it as a new variant of its
 /// pair instead of over the one it was opened from, and picks the new variant at the joint.
 #[tauri::command]
-pub async fn transition_save(v2: State<'_, V2State>, app: State<'_, AppState>, variant_name: Option<String>) -> Result<TransitionSaved, String> {
+pub async fn transition_save(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    variant_name: Option<String>,
+) -> Result<TransitionSaved, String> {
     blocking(|| transition_save_impl(&v2, &*app, variant_name))
 }
 
-pub(crate) fn transition_save_impl(v2: &V2State, app: &dyn AppAccess, variant_name: Option<String>) -> Result<TransitionSaved, String> {
+pub(crate) fn transition_save_impl(
+    v2: &V2State,
+    app: &dyn AppAccess,
+    variant_name: Option<String>,
+) -> Result<TransitionSaved, String> {
     let _one = v2.one_change();
     let editing = v2.session.relock().editing.clone().ok_or("no transition is being edited")?;
     let mut loaded = Loaded::open(v2, app, &editing.setlist)?;
@@ -1012,7 +1076,10 @@ pub(crate) fn transition_save_impl(v2: &V2State, app: &dyn AppAccess, variant_na
     let mut notes: Vec<String> = edited.moved.into_iter().chain(edited.notes).collect();
     for (hash, grid) in &edited.grids {
         loaded.grids.set(hash, grid.clone()).map_err(|e| e.to_string())?;
-        notes.push(format!("{}: song grid set to {:.2} BPM, first downbeat {:.3}s, for every setlist", grid.file, grid.bpm, grid.downbeat_sec));
+        notes.push(format!(
+            "{}: song grid set to {:.2} BPM, first downbeat {:.3}s, for every setlist",
+            grid.file, grid.bpm, grid.downbeat_sec
+        ));
     }
 
     let mut t = edited.transition;
@@ -1067,7 +1134,9 @@ pub(crate) fn transition_save_impl(v2: &V2State, app: &dyn AppAccess, variant_na
             loaded.set.entries[at].bpm = Some(tempo);
         }
     } else {
-        notes.push("the setlist changed while editing: the transition is saved, but the setlist was left as it is".into());
+        notes.push(
+            "the setlist changed while editing: the transition is saved, but the setlist was left as it is".into(),
+        );
     }
     commit(v2, &editing.setlist, before, &loaded)?;
     let current = {
@@ -1124,7 +1193,18 @@ pub(crate) fn transition_resize_impl(
     let room = ResizeRoom { a_from, b_until };
     let keep = if keep_end { Keep::End } else { Keep::Start };
     with_clip_files(&loaded.store, &editing.workspace, |files| {
-        resize_workspace(script, &editing.original, &loaded.set, a_bpm, b_bpm, &loaded.songs(), files, room, length, keep)
+        resize_workspace(
+            script,
+            &editing.original,
+            &loaded.set,
+            a_bpm,
+            b_bpm,
+            &loaded.songs(),
+            files,
+            room,
+            length,
+            keep,
+        )
     })
     .map_err(|e| e.to_string())
 }
@@ -1139,7 +1219,7 @@ fn with_clip_files<R>(store: &TransitionStore, workspace: &Path, f: impl FnOnce(
 
 #[tauri::command]
 pub fn transition_cancel(v2: State<'_, V2State>) -> Result<(), String> {
-    transition_cancel_impl(&v2)
+    crate::catch_command(|| transition_cancel_impl(&v2))
 }
 
 pub(crate) fn transition_cancel_impl(v2: &V2State) -> Result<(), String> {
@@ -1148,11 +1228,19 @@ pub(crate) fn transition_cancel_impl(v2: &V2State) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn transition_set_default(v2: State<'_, V2State>, app: State<'_, AppState>, id: String) -> Result<SetlistView, String> {
-    transition_set_default_impl(&v2, &*app, id)
+pub fn transition_set_default(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    id: String,
+) -> Result<SetlistView, String> {
+    crate::catch_command(|| transition_set_default_impl(&v2, &*app, id))
 }
 
-pub(crate) fn transition_set_default_impl(v2: &V2State, app: &dyn AppAccess, id: String) -> Result<SetlistView, String> {
+pub(crate) fn transition_set_default_impl(
+    v2: &V2State,
+    app: &dyn AppAccess,
+    id: String,
+) -> Result<SetlistView, String> {
     let path = current_path(v2)?;
     change_store_live(v2, app, &path, |store| store.set_default(&id))?;
     open_path(v2, app, path)
@@ -1177,11 +1265,21 @@ fn change_store_live(
 }
 
 #[tauri::command]
-pub fn transition_rename(v2: State<'_, V2State>, app: State<'_, AppState>, id: String, name: String) -> Result<SetlistView, String> {
-    transition_rename_impl(&v2, &*app, id, name)
+pub fn transition_rename(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<SetlistView, String> {
+    crate::catch_command(|| transition_rename_impl(&v2, &*app, id, name))
 }
 
-pub(crate) fn transition_rename_impl(v2: &V2State, app: &dyn AppAccess, id: String, name: String) -> Result<SetlistView, String> {
+pub(crate) fn transition_rename_impl(
+    v2: &V2State,
+    app: &dyn AppAccess,
+    id: String,
+    name: String,
+) -> Result<SetlistView, String> {
     let _one = v2.one_change();
     let mut store = v2.store()?;
     let mut t = store.get(&id).cloned().ok_or("no such transition")?;
@@ -1194,7 +1292,7 @@ pub(crate) fn transition_rename_impl(v2: &V2State, app: &dyn AppAccess, id: Stri
 /// Deletes a saved transition from the library (every setlist that used it falls back).
 #[tauri::command]
 pub fn transition_delete(v2: State<'_, V2State>, app: State<'_, AppState>, id: String) -> Result<SetlistView, String> {
-    transition_delete_impl(&v2, &*app, id)
+    crate::catch_command(|| transition_delete_impl(&v2, &*app, id))
 }
 
 pub(crate) fn transition_delete_impl(v2: &V2State, app: &dyn AppAccess, id: String) -> Result<SetlistView, String> {
@@ -1240,9 +1338,9 @@ mod tests {
     }
 
     /// Three 256-beat songs at 120 BPM (the files only need to exist).
-    fn setup(name: &str) -> (PathBuf, V2State, FakeLibrary) {
-        let dir = std::env::temp_dir().join(format!("djmix-v2-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn setup(name: &str) -> (tempfile::TempDir, V2State, FakeLibrary) {
+        let tmp = tempfile::Builder::new().prefix(&format!("djmix-v2-{name}-")).tempdir().unwrap();
+        let dir = tmp.path();
         std::fs::create_dir_all(dir.join("music")).unwrap();
         let entries = ["aa", "bb", "cc"]
             .iter()
@@ -1261,8 +1359,13 @@ mod tests {
         let set = "setlist \"t\" { }\nsong \"aa.flac\" { uid = 1 hash = \"aa\" }\nsong \"bb.flac\" { uid = 2 hash = \"bb\" }\nsong \"cc.flac\" { uid = 3 hash = \"cc\" }\n";
         std::fs::write(dir.join("t.set"), set).unwrap();
         let v2 = V2State::with_dir(dir.join("data"));
-        let lib = FakeLibrary { entries, cache: dir.join("cache"), playing: Mutex::new(None), published: Mutex::new(Vec::new()) };
-        (dir, v2, lib)
+        let lib = FakeLibrary {
+            entries,
+            cache: dir.join("cache"),
+            playing: Mutex::new(None),
+            published: Mutex::new(Vec::new()),
+        };
+        (tmp, v2, lib)
     }
 
     /// Writes the analysis the cache would hold for `flac`, so a test skips the (slow) analyser.
@@ -1283,7 +1386,8 @@ mod tests {
 
     #[test]
     fn a_transition_being_edited_stays_with_its_own_setlist() {
-        let (dir, v2, lib) = setup("other-set");
+        let (tmp, v2, lib) = setup("other-set");
+        let dir = tmp.path();
         let first = dir.join("t.set").to_string_lossy().into_owned();
         let second = dir.join("u.set");
         std::fs::copy(dir.join("t.set"), &second).unwrap();
@@ -1300,12 +1404,12 @@ mod tests {
         let saved = transition_save_impl(&v2, &lib, None).unwrap();
         assert_eq!(saved.view.path, second);
         assert!(saved.view.editing.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_tempo_changed_in_the_editor_is_carried_back_to_the_setlist() {
-        let (dir, v2, lib) = setup("tempo");
+        let (tmp, v2, lib) = setup("tempo");
+        let dir = tmp.path();
         setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
         let view = setlist_edit_impl(&v2, &lib, SetlistEdit::SetSongBpm { uid: 2, bpm: Some(124.0) }).unwrap();
         assert_eq!(view.songs[1].body_bpm, Some(124.0));
@@ -1324,12 +1428,12 @@ mod tests {
         // Opened again, there is no tempo change left to make.
         let ws = transition_edit_impl(&v2, &lib, 0).unwrap();
         assert!(!std::fs::read_to_string(&ws).unwrap().contains("ramp tempo"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn edit_save_variant_default_and_undo() {
-        let (dir, v2, lib) = setup("flow");
+        let (tmp, v2, lib) = setup("flow");
+        let dir = tmp.path();
         let view = setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
         assert_eq!(view.error, None);
         let kinds: Vec<&str> = view.joints.iter().map(|j| j.kind).collect();
@@ -1375,12 +1479,12 @@ mod tests {
         let order: Vec<u64> = view.songs.iter().map(|s| s.uid).collect();
         assert_eq!(order, vec![1, 2, 3]);
         assert!(view.can_redo);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_transition_is_made_longer_or_shorter_in_the_editor() {
-        let (dir, v2, lib) = setup("resize");
+        let (tmp, v2, lib) = setup("resize");
+        let dir = tmp.path();
         let view = setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
         let auto = view.joints[0].transition.clone();
         assert_eq!(auto.length, 64.0);
@@ -1403,12 +1507,12 @@ mod tests {
         let saved = transition_save_impl(&v2, &lib, None).unwrap();
         let t = &saved.view.joints[0].transition;
         assert_eq!((t.exit, t.length), (auto.exit - 16.0, 48.0));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_rendered_file_on_deck_c_is_kept_with_the_transition() {
-        let (dir, v2, lib) = setup("clips");
+        let (tmp, v2, lib) = setup("clips");
+        let dir = tmp.path();
         setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
         let ws = transition_edit_impl(&v2, &lib, 0).unwrap();
         // A file made in the editor, beside the working mix, with no fingerprint declared.
@@ -1444,12 +1548,12 @@ mod tests {
         // Opening it again puts the clip back on deck C.
         let ws = transition_edit_impl(&v2, &lib, 0).unwrap();
         assert!(std::fs::read_to_string(&ws).unwrap().contains("on deck C at 36b"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rendered_songs_fold_into_the_transition_around_them() {
-        let (dir, v2, mut lib) = setup("fold");
+        let (tmp, v2, mut lib) = setup("fold");
+        let dir = tmp.path();
         // Song bb is a Combine-into-file render, listed as a song (as an imported mix has it).
         let combined = dir.join("combined");
         std::fs::create_dir_all(&combined).unwrap();
@@ -1491,25 +1595,28 @@ mod tests {
         let view = setlist_undo_impl(&v2, &lib).unwrap();
         let view = if view.songs.len() == 2 { setlist_undo_impl(&v2, &lib).unwrap() } else { view };
         assert_eq!(view.songs.len(), 3);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_setlist_exports_to_flac_with_a_cue_sheet_and_tracklist() {
-        let (dir, v2, lib) = setup("export");
+        let (tmp, v2, lib) = setup("export");
+        let dir = tmp.path();
         // Real audio this time: 128 s of a quiet tone for each song, at the render's 48 kHz so
         // nothing is resampled, with the analysis pre-seeded so the analyser doesn't run.
         const SR: u32 = 48_000;
         for (h, hz) in [("aa", 220.0), ("bb", 330.0), ("cc", 440.0)] {
             let frames = SR as usize * 128;
-            let tone: Vec<f64> = (0..frames).map(|i| (i as f64 * hz * std::f64::consts::TAU / SR as f64).sin() * 0.1).collect();
+            let tone: Vec<f64> =
+                (0..frames).map(|i| (i as f64 * hz * std::f64::consts::TAU / SR as f64).sin() * 0.1).collect();
             let flac = dir.join("music").join(format!("{h}.flac"));
             mix_analysis::encode_flac_24bit(&flac, SR, &tone, &tone).unwrap();
             seed_analysis(&lib.cache, &flac, 120.0, frames as u64, SR);
         }
         let view = setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
         let mut last = 0.0;
-        let done = setlist_export_impl(&v2, &lib, "My set: take 1".into(), true, &mut |f| last = f, &Default::default()).unwrap();
+        let done =
+            setlist_export_impl(&v2, &lib, "My set: take 1".into(), true, &mut |f| last = f, &Default::default())
+                .unwrap();
         assert_eq!(last, 1.0);
         let out = dir.join("exports").join("My set_ take 1");
         assert_eq!(PathBuf::from(&done.dir), out);
@@ -1521,12 +1628,12 @@ mod tests {
         assert!(cue.contains("TRACK 03 AUDIO") && cue.contains("TITLE \"Song cc\""), "{cue}");
         let txt = std::fs::read_to_string(out.join("My set_ take 1 tracklist.txt")).unwrap();
         assert!(txt.contains("00:00:00  Song aa") && txt.contains("00:01:36  Song bb"), "{txt}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn importing_a_v1_mix_saves_its_transitions() {
-        let (dir, v2, lib) = setup("import");
+        let (tmp, v2, lib) = setup("import");
+        let dir = tmp.path();
         let music = dir.join("music");
         let mix = format!(
             "set {{ initial_bpm = 120 }}\ntrack a \"{a}\" {{ bpm = 120 downbeat = 0s hash = \"aa\" }}\ntrack b \"{b}\" {{ bpm = 120 downbeat = 0s hash = \"bb\" }}\ntimeline {{\n  play a on deck A at 0b {{ cue_in = 0b duration = 128b\n    ramp fader from 100% at 112b to 0% at 128b }}\n  play b on deck B at 96b {{ cue_in = 0b duration = 128b }}\n}}\n",
@@ -1535,18 +1642,19 @@ mod tests {
         );
         std::fs::write(dir.join("old.mix"), mix).unwrap();
         let set = dir.join("old.set").to_string_lossy().into_owned();
-        let done = setlist_import_impl(&v2, &lib, dir.join("old.mix").to_string_lossy().into_owned(), set.clone()).unwrap();
+        let done =
+            setlist_import_impl(&v2, &lib, dir.join("old.mix").to_string_lossy().into_owned(), set.clone()).unwrap();
         assert_eq!((done.saved, done.reused, done.grids_set), (1, 0, 0));
         assert_eq!(done.view.joints[0].kind, "saved");
         assert_eq!((done.view.joints[0].transition.exit, done.view.joints[0].transition.length), (96.0, 32.0));
         assert_eq!(done.view.joints[0].transition.effects, 1);
         let again = setlist_import_impl(&v2, &lib, dir.join("old.mix").to_string_lossy().into_owned(), set).unwrap();
         assert_eq!((again.saved, again.reused), (0, 1));
-        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn a_playing_setlist_takes_edits_ahead_of_the_playhead() {
-        let (dir, v2, lib) = setup("live");
+        let (tmp, v2, lib) = setup("live");
+        let dir = tmp.path();
         let set_path = dir.join("t.set");
         setlist_open_impl(&v2, &lib, set_path.to_string_lossy().into_owned()).unwrap();
         // Auto transitions: bb starts at 192, cc at 384.
@@ -1584,6 +1692,5 @@ mod tests {
         lib.play("/elsewhere/other.mix", 100.0);
         setlist_edit_impl(&v2, &lib, SetlistEdit::Remove { uid: 1 }).unwrap();
         assert_eq!(lib.published(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -74,28 +74,20 @@ impl TempoMap {
                 end_bpm: bpm,
                 curve: TempoCurveKind::Linear,
             }],
-            lut: vec![SamplePoint {
-                beat: 0.0,
-                time_sec: 0.0,
-                bpm,
-            }],
+            lut: vec![SamplePoint { beat: 0.0, time_sec: 0.0, bpm }],
         }
     }
 
     pub fn from_segments(mut segments: Vec<TempoSegment>) -> Result<Self, MixError> {
         if segments.is_empty() {
-            return Err(MixError::InvalidTempoMap(
-                "tempo map must contain at least one segment".into(),
-            ));
+            return Err(MixError::InvalidTempoMap("tempo map must contain at least one segment".into()));
         }
 
         segments.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
 
         for (idx, seg) in segments.iter().enumerate() {
             if seg.start_bpm <= 0.0 || seg.end_bpm <= 0.0 {
-                return Err(MixError::InvalidTempoMap(format!(
-                    "segment {idx} has non-positive BPM"
-                )));
+                return Err(MixError::InvalidTempoMap(format!("segment {idx} has non-positive BPM")));
             }
             if let Some(end) = seg.end_beat {
                 if end <= seg.start_beat {
@@ -105,9 +97,7 @@ impl TempoMap {
                     )));
                 }
             } else if idx + 1 != segments.len() {
-                return Err(MixError::InvalidTempoMap(
-                    "only the final tempo segment may be open-ended".into(),
-                ));
+                return Err(MixError::InvalidTempoMap("only the final tempo segment may be open-ended".into()));
             }
         }
 
@@ -115,11 +105,7 @@ impl TempoMap {
         let mut cursor_time = 0.0_f64;
 
         for seg in &segments {
-            lut.push(SamplePoint {
-                beat: seg.start_beat,
-                time_sec: cursor_time,
-                bpm: seg.start_bpm,
-            });
+            lut.push(SamplePoint { beat: seg.start_beat, time_sec: cursor_time, bpm: seg.start_bpm });
 
             if let Some(end_beat) = seg.end_beat {
                 let span = end_beat - seg.start_beat;
@@ -128,8 +114,7 @@ impl TempoMap {
                         cursor_time += integrate_linear(seg.start_bpm, seg.end_bpm, span);
                     }
                     TempoCurveKind::SCurve => {
-                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize)
-                            .max(16);
+                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize).max(16);
                         let db = span / steps as f64;
                         let mut prev_bpm = seg.start_bpm;
                         for step in 1..=steps {
@@ -148,8 +133,7 @@ impl TempoMap {
                         }
                     }
                     TempoCurveKind::SCurveWeighted(tension) => {
-                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize)
-                            .max(16);
+                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize).max(16);
                         let db = span / steps as f64;
                         let mut prev_bpm = seg.start_bpm;
                         let curve = crate::automation::CurveType::SCurveWeighted { tension };
@@ -169,11 +153,7 @@ impl TempoMap {
                         }
                     }
                 }
-                lut.push(SamplePoint {
-                    beat: end_beat,
-                    time_sec: cursor_time,
-                    bpm: seg.end_bpm,
-                });
+                lut.push(SamplePoint { beat: end_beat, time_sec: cursor_time, bpm: seg.end_bpm });
             }
         }
 
@@ -224,10 +204,7 @@ impl TempoMap {
             return last.time_sec + (beat - last.beat) * 60.0 / tail_bpm;
         }
 
-        let idx = self
-            .lut
-            .partition_point(|p| p.beat <= beat)
-            .saturating_sub(1);
+        let idx = self.lut.partition_point(|p| p.beat <= beat).saturating_sub(1);
         let p0 = &self.lut[idx];
         let p1 = &self.lut[(idx + 1).min(self.lut.len() - 1)];
 
@@ -253,10 +230,7 @@ impl TempoMap {
             return last.beat + (time_sec - last.time_sec) * tail_bpm / 60.0;
         }
 
-        let idx = self
-            .lut
-            .partition_point(|p| p.time_sec <= time_sec)
-            .saturating_sub(1);
+        let idx = self.lut.partition_point(|p| p.time_sec <= time_sec).saturating_sub(1);
         let p0 = &self.lut[idx];
         let p1 = &self.lut[(idx + 1).min(self.lut.len() - 1)];
 
@@ -310,9 +284,27 @@ mod tests {
     #[test]
     fn a_tempo_map_is_sent_as_its_segments_and_rebuilt() {
         let map = TempoMap::from_segments(vec![
-            TempoSegment { start_beat: 0.0, end_beat: Some(64.0), start_bpm: 120.0, end_bpm: 120.0, curve: TempoCurveKind::Linear },
-            TempoSegment { start_beat: 64.0, end_beat: Some(128.0), start_bpm: 120.0, end_bpm: 128.0, curve: TempoCurveKind::SCurve },
-            TempoSegment { start_beat: 128.0, end_beat: None, start_bpm: 128.0, end_bpm: 128.0, curve: TempoCurveKind::Linear },
+            TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(64.0),
+                start_bpm: 120.0,
+                end_bpm: 120.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 64.0,
+                end_beat: Some(128.0),
+                start_bpm: 120.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::SCurve,
+            },
+            TempoSegment {
+                start_beat: 128.0,
+                end_beat: None,
+                start_bpm: 128.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::Linear,
+            },
         ])
         .unwrap();
         let json = serde_json::to_string(&map).unwrap();
@@ -391,49 +383,52 @@ mod tests {
             let b = i as f64 * 0.5;
             let t = tm.beat_to_seconds(b);
             let b_back = tm.seconds_to_beat(t);
-            assert!(
-                (b - b_back).abs() < 1e-4,
-                "s-curve round-trip failed at beat {b}: got {b_back}"
-            );
+            assert!((b - b_back).abs() < 1e-4, "s-curve round-trip failed at beat {b}: got {b_back}");
         }
     }
 
     #[test]
     fn from_segments_validates_errors_and_handles_negative_and_tail() {
         assert!(TempoMap::from_segments(vec![]).is_err());
-        assert!(TempoMap::from_segments(vec![TempoSegment {
-            start_beat: 0.0,
-            end_beat: None,
-            start_bpm: 0.0,
-            end_bpm: 120.0,
-            curve: TempoCurveKind::Linear,
-        }])
-        .is_err());
-        assert!(TempoMap::from_segments(vec![TempoSegment {
-            start_beat: 8.0,
-            end_beat: Some(4.0),
-            start_bpm: 120.0,
-            end_bpm: 120.0,
-            curve: TempoCurveKind::Linear,
-        }])
-        .is_err());
-        assert!(TempoMap::from_segments(vec![
-            TempoSegment {
+        assert!(
+            TempoMap::from_segments(vec![TempoSegment {
                 start_beat: 0.0,
                 end_beat: None,
+                start_bpm: 0.0,
+                end_bpm: 120.0,
+                curve: TempoCurveKind::Linear,
+            }])
+            .is_err()
+        );
+        assert!(
+            TempoMap::from_segments(vec![TempoSegment {
+                start_beat: 8.0,
+                end_beat: Some(4.0),
                 start_bpm: 120.0,
                 end_bpm: 120.0,
                 curve: TempoCurveKind::Linear,
-            },
-            TempoSegment {
-                start_beat: 8.0,
-                end_beat: None,
-                start_bpm: 125.0,
-                end_bpm: 125.0,
-                curve: TempoCurveKind::Linear,
-            },
-        ])
-        .is_err());
+            }])
+            .is_err()
+        );
+        assert!(
+            TempoMap::from_segments(vec![
+                TempoSegment {
+                    start_beat: 0.0,
+                    end_beat: None,
+                    start_bpm: 120.0,
+                    end_bpm: 120.0,
+                    curve: TempoCurveKind::Linear,
+                },
+                TempoSegment {
+                    start_beat: 8.0,
+                    end_beat: None,
+                    start_bpm: 125.0,
+                    end_bpm: 125.0,
+                    curve: TempoCurveKind::Linear,
+                },
+            ])
+            .is_err()
+        );
 
         let tm = TempoMap::constant(120.0);
         assert_eq!(tm.segments().len(), 1);

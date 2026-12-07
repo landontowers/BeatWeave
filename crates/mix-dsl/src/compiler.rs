@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use mix_types::{
-    AstOrigin, AutomationTrack, BeatGrid, CompiledMix, CurveType, EqBand, FilterMode, FilterParam,
-    FxDefaults, Keyframe, ParamTarget, PitchMode, StemKind, SyncMode, TempoCurveKind, TempoMap,
-    TempoMode, TempoSegment, TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
+    AstOrigin, AutomationTrack, BeatGrid, CompiledMix, CurveType, EqBand, FilterMode, FilterParam, FxDefaults,
+    Keyframe, ParamTarget, PitchMode, StemKind, SyncMode, TempoCurveKind, TempoMap, TempoMode, TempoSegment,
+    TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
 };
 
 use std::cell::Cell;
@@ -80,7 +80,13 @@ impl EvalContext {
 }
 
 /// `expr`'s value, refused unless it is finite and within `lo..=hi`.
-fn eval_within(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>, lo: f64, hi: f64, what: &str) -> Result<f64, DslError> {
+fn eval_within(
+    expr: &Spanned<Expr>,
+    vars: &HashMap<String, Expr>,
+    lo: f64,
+    hi: f64,
+    what: &str,
+) -> Result<f64, DslError> {
     let v = eval_number(expr, vars)?;
     if v.is_finite() && (lo..=hi).contains(&v) {
         Ok(v)
@@ -93,11 +99,7 @@ fn eval_within(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>, lo: f64, hi: 
 const MAX_BEATS: f64 = 1_000_000.0;
 
 fn compile_error(span: Span, msg: impl Into<String>) -> DslError {
-    DslError::Compile {
-        start: span.start,
-        end: span.end,
-        msg: msg.into(),
-    }
+    DslError::Compile { start: span.start, end: span.end, msg: msg.into() }
 }
 
 /// Compiles a parsed `MixScript` into a `CompiledMix` Timeline IR.
@@ -121,8 +123,8 @@ pub fn compile_script(
                 for a in assigns {
                     match a.key.as_str() {
                         "sample_rate" => {
-                            mix.sample_rate =
-                                eval_within(&a.value, &HashMap::new(), 8_000.0, 384_000.0, "sample_rate")?.round() as u32;
+                            mix.sample_rate = eval_within(&a.value, &HashMap::new(), 8_000.0, 384_000.0, "sample_rate")?
+                                .round() as u32;
                         }
                         "target_lufs" => {
                             mix.target_lufs = eval_within(&a.value, &HashMap::new(), -70.0, 0.0, "target_lufs")?;
@@ -146,8 +148,7 @@ pub fn compile_script(
                             default_pitch_mode = eval_pitch_mode(&a.value)?;
                         }
                         "deck_count" => {
-                            let count = (eval_number(&a.value, &HashMap::new())?.round() as usize)
-                                .clamp(1, 4);
+                            let count = (eval_number(&a.value, &HashMap::new())?.round() as usize).clamp(1, 4);
                             let names = ["A", "B", "C", "D"];
                             mix.decks = names[..count].iter().map(|s| s.to_string()).collect();
                         }
@@ -161,56 +162,46 @@ pub fn compile_script(
                                 eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
                         }
                         "gate_duty" => {
-                            mix.fx_defaults.gate_duty =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.9);
+                            mix.fx_defaults.gate_duty = eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.9);
                         }
                         "roll_beats" => {
-                            mix.fx_defaults.roll_beats =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
+                            mix.fx_defaults.roll_beats = eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
                         }
                         "crush_bits" => {
-                            mix.fx_defaults.crush_bits =
-                                eval_number(&a.value, &HashMap::new())?.clamp(2.0, 24.0);
+                            mix.fx_defaults.crush_bits = eval_number(&a.value, &HashMap::new())?.clamp(2.0, 24.0);
                         }
                         "crush_downsample" => {
                             mix.fx_defaults.crush_downsample =
                                 eval_number(&a.value, &HashMap::new())?.clamp(1.0, 32.0).round();
                         }
                         "drive_amount" => {
-                            mix.fx_defaults.drive_amount =
-                                eval_number(&a.value, &HashMap::new())?.clamp(1.0, 10.0);
+                            mix.fx_defaults.drive_amount = eval_number(&a.value, &HashMap::new())?.clamp(1.0, 10.0);
                         }
                         "flanger_rate" => {
-                            mix.fx_defaults.flanger_rate_hz =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
+                            mix.fx_defaults.flanger_rate_hz = eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
                         }
                         "flanger_feedback" => {
                             mix.fx_defaults.flanger_feedback =
                                 eval_number(&a.value, &HashMap::new())?.clamp(-0.85, 0.85);
                         }
                         "phaser_rate" => {
-                            mix.fx_defaults.phaser_rate_hz =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
+                            mix.fx_defaults.phaser_rate_hz = eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
                         }
                         "phaser_feedback" => {
                             mix.fx_defaults.phaser_feedback =
                                 eval_number(&a.value, &HashMap::new())?.clamp(-0.85, 0.85);
                         }
                         "chorus_rate" => {
-                            mix.fx_defaults.chorus_rate_hz =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
+                            mix.fx_defaults.chorus_rate_hz = eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
                         }
                         "chorus_depth" => {
-                            mix.fx_defaults.chorus_depth_ms =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 12.0);
+                            mix.fx_defaults.chorus_depth_ms = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 12.0);
                         }
                         "duck_rate" => {
-                            mix.fx_defaults.duck_rate_beats =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.25, 4.0);
+                            mix.fx_defaults.duck_rate_beats = eval_number(&a.value, &HashMap::new())?.clamp(0.25, 4.0);
                         }
                         "duck_release" => {
-                            mix.fx_defaults.duck_release =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.15, 0.95);
+                            mix.fx_defaults.duck_release = eval_number(&a.value, &HashMap::new())?.clamp(0.15, 0.95);
                         }
                         "autopan_rate" => {
                             mix.fx_defaults.autopan_rate_beats =
@@ -221,52 +212,41 @@ pub fn compile_script(
                                 eval_number(&a.value, &HashMap::new())?.clamp(0.125, 4.0);
                         }
                         "echo_feedback" => {
-                            mix.fx_defaults.echo_feedback =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                            mix.fx_defaults.echo_feedback = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
                         }
                         "echo_damping" => {
-                            mix.fx_defaults.echo_damping =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                            mix.fx_defaults.echo_damping = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
                         }
                         "reverb_size" => {
-                            mix.fx_defaults.reverb_size =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.96);
+                            mix.fx_defaults.reverb_size = eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.96);
                         }
                         "reverb_damping" => {
-                            mix.fx_defaults.reverb_damping =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                            mix.fx_defaults.reverb_damping = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
                         }
                         "shimmer_beats" => {
-                            mix.fx_defaults.shimmer_beats =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
+                            mix.fx_defaults.shimmer_beats = eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
                         }
                         "shimmer_feedback" => {
-                            mix.fx_defaults.shimmer_feedback =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
+                            mix.fx_defaults.shimmer_feedback = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
                         }
                         "riser_res" => {
-                            mix.fx_defaults.riser_res =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
+                            mix.fx_defaults.riser_res = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
                         }
                         "riser_style" => {
                             mix.fx_defaults.riser_style =
                                 eval_number(&a.value, &HashMap::new())?.round().clamp(0.0, 5.0);
                         }
                         "riser_pitch" => {
-                            mix.fx_defaults.riser_pitch =
-                                eval_number(&a.value, &HashMap::new())?.clamp(-24.0, 24.0);
+                            mix.fx_defaults.riser_pitch = eval_number(&a.value, &HashMap::new())?.clamp(-24.0, 24.0);
                         }
                         "riser_range" => {
-                            mix.fx_defaults.riser_range =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0, 48.0);
+                            mix.fx_defaults.riser_range = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 48.0);
                         }
                         "lpf_res" => {
-                            mix.fx_defaults.lpf_res =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
+                            mix.fx_defaults.lpf_res = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
                         }
                         "hpf_res" => {
-                            mix.fx_defaults.hpf_res =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
+                            mix.fx_defaults.hpf_res = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
                         }
                         other => {
                             return Err(DslError::Compile {
@@ -324,8 +304,7 @@ pub fn compile_script(
                     asset.beatgrid.bpm = bpm;
                 }
                 "downbeat" => {
-                    asset.beatgrid.first_downbeat_sec =
-                        eval_seconds(&prop.value, &HashMap::new())?;
+                    asset.beatgrid.first_downbeat_sec = eval_seconds(&prop.value, &HashMap::new())?;
                 }
                 "gain_trim" => {
                     // Handled via DeckGain or stored; for now validate numeric dB
@@ -361,13 +340,7 @@ pub fn compile_script(
     let base_ctx = EvalContext::new();
 
     let mut tempo_ramps: Vec<(f64, f64, f64, f64, TempoCurveKind)> = Vec::new();
-    collect_tempo_ramps(
-        &timeline_stmts,
-        &templates,
-        &base_ctx,
-        initial_bpm,
-        &mut tempo_ramps,
-    )?;
+    collect_tempo_ramps(&timeline_stmts, &templates, &base_ctx, initial_bpm, &mut tempo_ramps)?;
 
     mix.tempo_map = build_tempo_map(initial_bpm, &tempo_ramps).map_err(|e| DslError::Compile {
         start: 0,
@@ -443,9 +416,7 @@ pub fn compile_script(
         .map(|s| (s.span.start, s.span.end))
         .collect();
     for mut track in auto_map.into_values() {
-        track
-            .keyframes
-            .sort_by_key(|k| k.time.sample);
+        track.keyframes.sort_by_key(|k| k.time.sample);
         if track.target.is_contained_effect() {
             disconnect_across_scopes(&mut track.keyframes, &blocks);
         }
@@ -489,17 +460,11 @@ type TempoRamp = (f64, f64, f64, f64, TempoCurveKind);
 
 /// The tempo the songs set in AutoCrossfade mode: Master `initial_bpm` by default, with any
 /// per-song `target_bpm` overrides smoothly auto-ramped from song to song.
-fn auto_crossfade_ramps(
-    mix: &CompiledMix,
-    initial_bpm: f64,
-) -> (f64, Vec<TempoRamp>) {
+fn auto_crossfade_ramps(mix: &CompiledMix, initial_bpm: f64) -> (f64, Vec<TempoRamp>) {
     let mut ordered = mix.placements.clone();
     ordered.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat).then(a.id.cmp(&b.id)));
     let bpm_of = |p: &TrackPlacement| p.target_bpm.unwrap_or(initial_bpm);
-    let first_bpm = ordered
-        .first()
-        .map(bpm_of)
-        .unwrap_or(initial_bpm);
+    let first_bpm = ordered.first().map(bpm_of).unwrap_or(initial_bpm);
 
     let mut ramps = Vec::new();
     let mut cursor_end = 0.0_f64;
@@ -619,13 +584,7 @@ fn build_tempo_map(
                 curve: TempoCurveKind::Linear,
             });
         }
-        segs.push(TempoSegment {
-            start_beat: b0,
-            end_beat: Some(b1),
-            start_bpm: v0,
-            end_bpm: v1,
-            curve: kind,
-        });
+        segs.push(TempoSegment { start_beat: b0, end_beat: Some(b1), start_bpm: v0, end_bpm: v1, curve: kind });
         cursor_beat = b1;
         cursor_bpm = v1;
     }
@@ -665,16 +624,7 @@ fn compile_stmt(
                 budget: ctx.budget.clone(),
             };
             for s in &at_blk.body {
-                compile_stmt(
-                    s,
-                    templates,
-                    presets,
-                    &sub_ctx,
-                    default_pitch_mode,
-                    next_placement_id,
-                    mix,
-                    auto_map,
-                )?;
+                compile_stmt(s, templates, presets, &sub_ctx, default_pitch_mode, next_placement_id, mix, auto_map)?;
             }
         }
         TimelineStmt::Play(play) => {
@@ -760,25 +710,12 @@ fn compile_stmt(
                 vars: ctx.vars.clone(),
                 anchor_beat: zero_beat,
                 template_call_id: ctx.template_call_id,
-                song: Some(SongScope {
-                    placement_id: id,
-                    deck: play.deck.clone(),
-                    zero_beat,
-                }),
+                song: Some(SongScope { placement_id: id, deck: play.deck.clone(), zero_beat }),
                 templates: ctx.templates.clone(),
                 budget: ctx.budget.clone(),
             };
             for s in &play.effects {
-                compile_stmt(
-                    s,
-                    templates,
-                    presets,
-                    &song_ctx,
-                    default_pitch_mode,
-                    next_placement_id,
-                    mix,
-                    auto_map,
-                )?;
+                compile_stmt(s, templates, presets, &song_ctx, default_pitch_mode, next_placement_id, mix, auto_map)?;
             }
         }
         TimelineStmt::Ramp(ramp) => {
@@ -789,9 +726,8 @@ fn compile_stmt(
                 let track = auto_map
                     .entry(ParamTarget::MasterTempoBpm)
                     .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, v0));
-                let first_curve = parse_curve_type(
-                    ramp.legs.first().and_then(|l| l.curve.as_ref()).map(|c| c.node.as_str()),
-                )?;
+                let first_curve =
+                    parse_curve_type(ramp.legs.first().and_then(|l| l.curve.as_ref()).map(|c| c.node.as_str()))?;
                 track.keyframes.push(Keyframe {
                     time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
                     value: v0,
@@ -860,9 +796,9 @@ fn compile_stmt(
                 });
             }
 
-            let track = auto_map
-                .entry(target.clone())
-                .or_insert_with(|| AutomationTrack::new(target.clone(), default_param_value(&target, &mix.fx_defaults)));
+            let track = auto_map.entry(target.clone()).or_insert_with(|| {
+                AutomationTrack::new(target.clone(), default_param_value(&target, &mix.fx_defaults))
+            });
             track.keyframes.extend(compiled_kfs);
         }
         TimelineStmt::SetParam(sp) => {
@@ -872,9 +808,9 @@ fn compile_stmt(
                 None => ctx.anchor_beat,
             };
             let val = eval_param_value(&target, &sp.value, &ctx.vars)?;
-            let track = auto_map
-                .entry(target.clone())
-                .or_insert_with(|| AutomationTrack::new(target.clone(), default_param_value(&target, &mix.fx_defaults)));
+            let track = auto_map.entry(target.clone()).or_insert_with(|| {
+                AutomationTrack::new(target.clone(), default_param_value(&target, &mix.fx_defaults))
+            });
             let span_end = sp.at.as_ref().map(|t| t.span.end).unwrap_or(sp.value.span.end);
             let is_discrete = match &target {
                 ParamTarget::DeckFilterMode { .. } => true,
@@ -884,11 +820,7 @@ fn compile_stmt(
             track.keyframes.push(Keyframe {
                 time: TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
                 value: val,
-                curve: if is_discrete {
-                    CurveType::Step
-                } else {
-                    CurveType::Linear
-                },
+                curve: if is_discrete { CurveType::Step } else { CurveType::Linear },
                 origin: Some(ctx.origin(stmt, sp.value.id, sp.value.span.start, span_end)),
                 connect_prev: !sp.isolated,
                 connect_next: !sp.isolated,
@@ -920,21 +852,10 @@ fn compile_stmt(
             if preset.kind == "filter" {
                 for prop in &preset.props {
                     let target = match prop.key.as_str() {
-                        "mode" => ParamTarget::DeckFilterMode {
-                            deck: deck.clone(),
-                        },
-                        "cutoff" => ParamTarget::DeckFilter {
-                            deck: deck.clone(),
-                            param: FilterParam::CutoffHz,
-                        },
-                        "resonance" => ParamTarget::DeckFilter {
-                            deck: deck.clone(),
-                            param: FilterParam::ResonanceQ,
-                        },
-                        "mix" => ParamTarget::DeckFilter {
-                            deck: deck.clone(),
-                            param: FilterParam::Mix,
-                        },
+                        "mode" => ParamTarget::DeckFilterMode { deck: deck.clone() },
+                        "cutoff" => ParamTarget::DeckFilter { deck: deck.clone(), param: FilterParam::CutoffHz },
+                        "resonance" => ParamTarget::DeckFilter { deck: deck.clone(), param: FilterParam::ResonanceQ },
+                        "mix" => ParamTarget::DeckFilter { deck: deck.clone(), param: FilterParam::Mix },
                         other => {
                             return Err(DslError::Compile {
                                 start: prop.span.start,
@@ -947,9 +868,7 @@ fn compile_stmt(
                     // The track's default is the parameter's own "no effect" value, not the
                     // preset's: outside its points an effect is absent.
                     let default = default_param_value(&target, &mix.fx_defaults);
-                    let track = auto_map
-                        .entry(target.clone())
-                        .or_insert_with(|| AutomationTrack::new(target, default));
+                    let track = auto_map.entry(target.clone()).or_insert_with(|| AutomationTrack::new(target, default));
                     track.keyframes.push(Keyframe::connected(
                         TimelineTime::from_beat(b, &mix.tempo_map, mix.sample_rate),
                         val,
@@ -966,25 +885,14 @@ fn compile_stmt(
                     "templates name their decks, so they cannot go inside a song: apply them outside",
                 ));
             }
-            let tpl = templates
-                .get(&app.template_name)
-                .ok_or_else(|| DslError::Compile {
-                    start: stmt.span.start,
-                    end: stmt.span.end,
-                    msg: format!("unknown template '{}'", app.template_name),
-                })?;
+            let tpl = templates.get(&app.template_name).ok_or_else(|| DslError::Compile {
+                start: stmt.span.start,
+                end: stmt.span.end,
+                msg: format!("unknown template '{}'", app.template_name),
+            })?;
             let sub_ctx = bind_template_args(tpl, app, ctx, stmt.id, stmt.span)?;
             for s in &tpl.body {
-                compile_stmt(
-                    s,
-                    templates,
-                    presets,
-                    &sub_ctx,
-                    default_pitch_mode,
-                    next_placement_id,
-                    mix,
-                    auto_map,
-                )?;
+                compile_stmt(s, templates, presets, &sub_ctx, default_pitch_mode, next_placement_id, mix, auto_map)?;
             }
         }
     }
@@ -996,18 +904,9 @@ fn default_param_value(target: &ParamTarget, fx: &FxDefaults) -> f64 {
         ParamTarget::DeckFader { .. }
         | ParamTarget::DeckEq { .. }
         | ParamTarget::DeckStem { .. }
-        | ParamTarget::DeckFilter {
-            param: FilterParam::Mix,
-            ..
-        } => 1.0,
-        ParamTarget::DeckFilter {
-            param: FilterParam::CutoffHz,
-            ..
-        } => 1_000.0,
-        ParamTarget::DeckFilter {
-            param: FilterParam::ResonanceQ,
-            ..
-        } => 0.707,
+        | ParamTarget::DeckFilter { param: FilterParam::Mix, .. } => 1.0,
+        ParamTarget::DeckFilter { param: FilterParam::CutoffHz, .. } => 1_000.0,
+        ParamTarget::DeckFilter { param: FilterParam::ResonanceQ, .. } => 0.707,
         ParamTarget::DeckInsertFx { fx_id, param, .. } => match (fx_id.as_str(), param.as_str()) {
             ("echo", "time") => fx.echo_beats,
             ("echo", "feedback") => fx.echo_feedback,
@@ -1057,14 +956,11 @@ fn bind_template_args(
     call_id: NodeId,
     span: Span,
 ) -> Result<EvalContext, DslError> {
-    if parent_ctx.templates.iter().any(|t| *t == app.template_name) {
-        return Err(compile_error(span, &format!("template '{}' applies itself", app.template_name)));
+    if parent_ctx.templates.contains(&app.template_name) {
+        return Err(compile_error(span, format!("template '{}' applies itself", app.template_name)));
     }
     if parent_ctx.templates.len() >= MAX_TEMPLATE_DEPTH {
-        return Err(compile_error(
-            span,
-            &format!("templates apply templates more than {MAX_TEMPLATE_DEPTH} deep"),
-        ));
+        return Err(compile_error(span, format!("templates apply templates more than {MAX_TEMPLATE_DEPTH} deep")));
     }
     // Arguments mean what they mean where the template is applied: resolved in the caller's
     // scope before the template's own names exist (so `apply t(bars = bars)` passes the caller's
@@ -1118,11 +1014,7 @@ fn reject_global_target_in_song(t: &TargetExpr, ctx: &EvalContext, span: Span) -
     Err(compile_error(span, msg))
 }
 
-fn resolve_target(
-    t: &TargetExpr,
-    ctx: &EvalContext,
-    span: Span,
-) -> Result<ParamTarget, DslError> {
+fn resolve_target(t: &TargetExpr, ctx: &EvalContext, span: Span) -> Result<ParamTarget, DslError> {
     reject_global_target_in_song(t, ctx, span)?;
     match t {
         TargetExpr::Tempo => Ok(ParamTarget::MasterTempoBpm),
@@ -1150,10 +1042,7 @@ fn resolve_target(
             let bus_name = match bus {
                 ExprOrIdent::Ident(id) => id.clone(),
             };
-            Ok(ParamTarget::BusParam {
-                bus: bus_name,
-                param: path.join("."),
-            })
+            Ok(ParamTarget::BusParam { bus: bus_name, param: path.join(".") })
         }
     }
 }
@@ -1163,140 +1052,48 @@ fn deck_param(deck_name: String, path: &[String], span: Span) -> Result<ParamTar
     match joined.as_str() {
         "fader" => Ok(ParamTarget::DeckFader { deck: deck_name }),
         "gain" => Ok(ParamTarget::DeckGain { deck: deck_name }),
-        "eq.low" => Ok(ParamTarget::DeckEq {
-            deck: deck_name,
-            band: EqBand::Low,
-        }),
-        "eq.mid" => Ok(ParamTarget::DeckEq {
-            deck: deck_name,
-            band: EqBand::Mid,
-        }),
-        "eq.high" => Ok(ParamTarget::DeckEq {
-            deck: deck_name,
-            band: EqBand::High,
-        }),
-        "stem.vocals" | "vocals" => Ok(ParamTarget::DeckStem {
-            deck: deck_name,
-            stem: StemKind::Vocals,
-        }),
-        "stem.drums" | "drums" => Ok(ParamTarget::DeckStem {
-            deck: deck_name,
-            stem: StemKind::Drums,
-        }),
-        "stem.bass" | "bass" => Ok(ParamTarget::DeckStem {
-            deck: deck_name,
-            stem: StemKind::Bass,
-        }),
-        "stem.other" | "other" => Ok(ParamTarget::DeckStem {
-            deck: deck_name,
-            stem: StemKind::Other,
-        }),
-        "filter.cutoff" => Ok(ParamTarget::DeckFilter {
-            deck: deck_name,
-            param: FilterParam::CutoffHz,
-        }),
-        "filter.resonance" => Ok(ParamTarget::DeckFilter {
-            deck: deck_name,
-            param: FilterParam::ResonanceQ,
-        }),
-        "filter.mix" => Ok(ParamTarget::DeckFilter {
-            deck: deck_name,
-            param: FilterParam::Mix,
-        }),
+        "eq.low" => Ok(ParamTarget::DeckEq { deck: deck_name, band: EqBand::Low }),
+        "eq.mid" => Ok(ParamTarget::DeckEq { deck: deck_name, band: EqBand::Mid }),
+        "eq.high" => Ok(ParamTarget::DeckEq { deck: deck_name, band: EqBand::High }),
+        "stem.vocals" | "vocals" => Ok(ParamTarget::DeckStem { deck: deck_name, stem: StemKind::Vocals }),
+        "stem.drums" | "drums" => Ok(ParamTarget::DeckStem { deck: deck_name, stem: StemKind::Drums }),
+        "stem.bass" | "bass" => Ok(ParamTarget::DeckStem { deck: deck_name, stem: StemKind::Bass }),
+        "stem.other" | "other" => Ok(ParamTarget::DeckStem { deck: deck_name, stem: StemKind::Other }),
+        "filter.cutoff" => Ok(ParamTarget::DeckFilter { deck: deck_name, param: FilterParam::CutoffHz }),
+        "filter.resonance" => Ok(ParamTarget::DeckFilter { deck: deck_name, param: FilterParam::ResonanceQ }),
+        "filter.mix" => Ok(ParamTarget::DeckFilter { deck: deck_name, param: FilterParam::Mix }),
         "filter.mode" => Ok(ParamTarget::DeckFilterMode { deck: deck_name }),
-        s if s.starts_with("send.") => Ok(ParamTarget::DeckSend {
-            deck: deck_name,
-            bus: s.trim_start_matches("send.").to_string(),
-        }),
-        "color_filter" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "color_filter".into(),
-            param: "amount".into(),
-        }),
-        "pan" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "pan".into(),
-            param: "amount".into(),
-        }),
-        "gate.mix" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "gate".into(),
-            param: "mix".into(),
-        }),
-        "crush.mix" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "crush".into(),
-            param: "mix".into(),
-        }),
-        "drive.mix" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "drive".into(),
-            param: "mix".into(),
-        }),
-        "flanger.mix" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "flanger".into(),
-            param: "mix".into(),
-        }),
-        "roll.active" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "roll".into(),
-            param: "active".into(),
-        }),
-        "echo.time" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "echo".into(),
-            param: "time".into(),
-        }),
-        "lpf" | "lpf.mix" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "lpf".into(),
-            param: "mix".into(),
-        }),
-        "hpf" | "hpf.mix" => Ok(ParamTarget::DeckInsertFx {
-            deck: deck_name,
-            fx_id: "hpf".into(),
-            param: "mix".into(),
-        }),
-        "pitch.shift"
-        | "phaser.mix"
-        | "chorus.mix"
-        | "duck.mix"
-        | "autopan.mix"
-        | "tremolo.mix"
-        | "riser.mix"
-        | "lpf.res"
-        | "hpf.res"
-        | "echo.feedback"
-        | "echo.damping"
-        | "gate.rate"
-        | "gate.duty"
-        | "roll.beats"
-        | "crush.bits"
-        | "crush.downsample"
-        | "drive.amount"
-        | "flanger.rate"
-        | "flanger.feedback"
-        | "phaser.rate"
-        | "phaser.feedback"
-        | "chorus.rate"
-        | "chorus.depth"
-        | "duck.rate"
-        | "duck.release"
-        | "autopan.rate"
-        | "tremolo.rate"
-        | "shimmer.beats"
-        | "shimmer.feedback"
-        | "riser.res"
-        | "riser.style"
-        | "riser.pitch"
+        s if s.starts_with("send.") => {
+            Ok(ParamTarget::DeckSend { deck: deck_name, bus: s.trim_start_matches("send.").to_string() })
+        }
+        "color_filter" => {
+            Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "color_filter".into(), param: "amount".into() })
+        }
+        "pan" => Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "pan".into(), param: "amount".into() }),
+        "gate.mix" => Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "gate".into(), param: "mix".into() }),
+        "crush.mix" => Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "crush".into(), param: "mix".into() }),
+        "drive.mix" => Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "drive".into(), param: "mix".into() }),
+        "flanger.mix" => {
+            Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "flanger".into(), param: "mix".into() })
+        }
+        "roll.active" => {
+            Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "roll".into(), param: "active".into() })
+        }
+        "echo.time" => Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "echo".into(), param: "time".into() }),
+        "lpf" | "lpf.mix" => {
+            Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "lpf".into(), param: "mix".into() })
+        }
+        "hpf" | "hpf.mix" => {
+            Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: "hpf".into(), param: "mix".into() })
+        }
+        "pitch.shift" | "phaser.mix" | "chorus.mix" | "duck.mix" | "autopan.mix" | "tremolo.mix" | "riser.mix"
+        | "lpf.res" | "hpf.res" | "echo.feedback" | "echo.damping" | "gate.rate" | "gate.duty" | "roll.beats"
+        | "crush.bits" | "crush.downsample" | "drive.amount" | "flanger.rate" | "flanger.feedback" | "phaser.rate"
+        | "phaser.feedback" | "chorus.rate" | "chorus.depth" | "duck.rate" | "duck.release" | "autopan.rate"
+        | "tremolo.rate" | "shimmer.beats" | "shimmer.feedback" | "riser.res" | "riser.style" | "riser.pitch"
         | "riser.range" => {
             let (fx, param) = joined.split_once('.').unwrap_or((joined.as_str(), ""));
-            Ok(ParamTarget::DeckInsertFx {
-                deck: deck_name,
-                fx_id: fx.to_string(),
-                param: param.to_string(),
-            })
+            Ok(ParamTarget::DeckInsertFx { deck: deck_name, fx_id: fx.to_string(), param: param.to_string() })
         }
         _ => Err(DslError::Compile {
             start: span.start,
@@ -1306,11 +1103,7 @@ fn deck_param(deck_name: String, path: &[String], span: Span) -> Result<ParamTar
     }
 }
 
-fn eval_time_beat(
-    te: &Spanned<TimeExpr>,
-    ctx: &EvalContext,
-    tempo_map: &TempoMap,
-) -> Result<f64, DslError> {
+fn eval_time_beat(te: &Spanned<TimeExpr>, ctx: &EvalContext, tempo_map: &TempoMap) -> Result<f64, DslError> {
     // Inside a song, `bar X.Y` and `Nb` are on the song's own beat grid.
     let zero = ctx.song.as_ref().map_or(0.0, |s| s.zero_beat);
     match &te.node {
@@ -1340,12 +1133,7 @@ pub(crate) fn eval_number(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) ->
     eval_raw_expr(&expr.node, expr.span, vars, 0)
 }
 
-fn eval_raw_expr(
-    expr: &Expr,
-    span: Span,
-    vars: &HashMap<String, Expr>,
-    depth: u32,
-) -> Result<f64, DslError> {
+fn eval_raw_expr(expr: &Expr, span: Span, vars: &HashMap<String, Expr>, depth: u32) -> Result<f64, DslError> {
     if depth > MAX_EVAL_DEPTH {
         return Err(compile_error(span, "a value refers to itself (or nests too deeply)"));
     }
@@ -1386,11 +1174,9 @@ fn eval_raw_expr(
                 }
             })
         }
-        Expr::StringLit(_) => Err(DslError::Compile {
-            start: span.start,
-            end: span.end,
-            msg: "expected number, got string".into(),
-        }),
+        Expr::StringLit(_) => {
+            Err(DslError::Compile { start: span.start, end: span.end, msg: "expected number, got string".into() })
+        }
     }
 }
 
@@ -1418,29 +1204,25 @@ fn eval_sync_mode(expr: &Spanned<Expr>) -> Result<SyncMode, DslError> {
     }
 }
 
-fn eval_param_value(
-    target: &ParamTarget,
-    expr: &Spanned<Expr>,
-    vars: &HashMap<String, Expr>,
-) -> Result<f64, DslError> {
-    if matches!(target, ParamTarget::DeckFilterMode { .. }) {
-        if let Expr::Ident(s) = &expr.node {
-            let mode = match s.as_str() {
-                "bypass" => FilterMode::Bypass,
-                "lpf" => FilterMode::LowPass,
-                "hpf" => FilterMode::HighPass,
-                "bpf" => FilterMode::BandPass,
-                "notch" => FilterMode::Notch,
-                _ => {
-                    return Err(DslError::Compile {
-                        start: expr.span.start,
-                        end: expr.span.end,
-                        msg: format!("unknown filter mode '{s}'"),
-                    });
-                }
-            };
-            return Ok(mode as u8 as f64);
-        }
+fn eval_param_value(target: &ParamTarget, expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
+    if matches!(target, ParamTarget::DeckFilterMode { .. })
+        && let Expr::Ident(s) = &expr.node
+    {
+        let mode = match s.as_str() {
+            "bypass" => FilterMode::Bypass,
+            "lpf" => FilterMode::LowPass,
+            "hpf" => FilterMode::HighPass,
+            "bpf" => FilterMode::BandPass,
+            "notch" => FilterMode::Notch,
+            _ => {
+                return Err(DslError::Compile {
+                    start: expr.span.start,
+                    end: expr.span.end,
+                    msg: format!("unknown filter mode '{s}'"),
+                });
+            }
+        };
+        return Ok(mode as u8 as f64);
     }
     eval_number(expr, vars)
 }
@@ -1449,37 +1231,37 @@ fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
     let Some(raw) = name else {
         return Ok(CurveType::Linear);
     };
-    if let Some((base, rest)) = raw.split_once('(') {
-        if let Some(arg) = rest.strip_suffix(')') {
-            let tension = arg.trim().parse::<f64>().map_err(|_| DslError::Compile {
+    if let Some((base, rest)) = raw.split_once('(')
+        && let Some(arg) = rest.strip_suffix(')')
+    {
+        let tension = arg.trim().parse::<f64>().map_err(|_| DslError::Compile {
+            start: 0,
+            end: 0,
+            msg: format!("invalid curve tension in '{raw}'"),
+        })?;
+        if !tension.is_finite() || tension <= 0.0 {
+            return Err(DslError::Compile {
                 start: 0,
                 end: 0,
-                msg: format!("invalid curve tension in '{raw}'"),
-            })?;
-            if !tension.is_finite() || tension <= 0.0 {
-                return Err(DslError::Compile {
-                    start: 0,
-                    end: 0,
-                    msg: format!("curve tension must be positive in '{raw}'"),
-                });
-            }
-            return match base.trim() {
-                "s_curve" => {
-                    if (tension - 1.0).abs() < 1e-6 {
-                        Ok(CurveType::Linear)
-                    } else {
-                        Ok(CurveType::SCurveWeighted { tension })
-                    }
-                }
-                "exp" => Ok(CurveType::Exponential { tension }),
-                "log" => Ok(CurveType::Logarithmic { tension }),
-                other => Err(DslError::Compile {
-                    start: 0,
-                    end: 0,
-                    msg: format!("curve type '{other}' does not accept a tension argument"),
-                }),
-            };
+                msg: format!("curve tension must be positive in '{raw}'"),
+            });
         }
+        return match base.trim() {
+            "s_curve" => {
+                if (tension - 1.0).abs() < 1e-6 {
+                    Ok(CurveType::Linear)
+                } else {
+                    Ok(CurveType::SCurveWeighted { tension })
+                }
+            }
+            "exp" => Ok(CurveType::Exponential { tension }),
+            "log" => Ok(CurveType::Logarithmic { tension }),
+            other => Err(DslError::Compile {
+                start: 0,
+                end: 0,
+                msg: format!("curve type '{other}' does not accept a tension argument"),
+            }),
+        };
     }
     match raw {
         "linear" => Ok(CurveType::Linear),
@@ -1487,11 +1269,7 @@ fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
         "exp" => Ok(CurveType::Exponential { tension: 2.0 }),
         "log" => Ok(CurveType::Logarithmic { tension: 2.0 }),
         "step" => Ok(CurveType::Step),
-        other => Err(DslError::Compile {
-            start: 0,
-            end: 0,
-            msg: format!("unknown curve type '{other}'"),
-        }),
+        other => Err(DslError::Compile { start: 0, end: 0, msg: format!("unknown curve type '{other}'") }),
     }
 }
 
@@ -1601,7 +1379,9 @@ mod tests {
         assert!((mix.tempo_map.bpm_at_beat(56.0) - 125.0).abs() < 1e-6);
         assert!((mix.tempo_map.bpm_at_beat(64.0) - 126.0).abs() < 1e-6);
         assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckFader { deck: "B".into() }));
-        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckEq { deck: "A".into(), band: EqBand::Low }));
+        assert!(
+            mix.automations.iter().any(|a| a.target == ParamTarget::DeckEq { deck: "A".into(), band: EqBand::Low })
+        );
     }
 
     #[test]
@@ -1668,20 +1448,11 @@ mod tests {
         let rev = mix
             .automations
             .iter()
-            .find(|a| {
-                a.target
-                    == ParamTarget::DeckSend {
-                        deck: "A".into(),
-                        bus: "reverb".into(),
-                    }
-            })
+            .find(|a| a.target == ParamTarget::DeckSend { deck: "A".into(), bus: "reverb".into() })
             .unwrap();
         // At 120 BPM, 1 beat = 0.5s = 24,000 samples at 48kHz; beat 24 = 576,000 samples
         let mid_val = rev.evaluate_at_sample(24 * 24_000);
-        assert!(
-            (mid_val - 0.40).abs() < 1e-6,
-            "expected 0.40 halfway along reverb ramp, got {mid_val}"
-        );
+        assert!((mid_val - 0.40).abs() < 1e-6, "expected 0.40 halfway along reverb ramp, got {mid_val}");
     }
 
     #[test]
@@ -1927,7 +1698,9 @@ mod tests {
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "pitch" && param == "shift")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "phaser" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "chorus" && param == "mix")));
-        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "duck" && param == "mix")));
+        assert!(mix.automations.iter().any(
+            |a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "duck" && param == "mix")
+        ));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "autopan" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "tremolo" && param == "mix")));
         assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "riser" && param == "mix")));
@@ -1943,12 +1716,30 @@ mod tests {
             (mix.fx_defaults.riser_style, mix.fx_defaults.riser_pitch, mix.fx_defaults.riser_range),
             (3.0, -5.0, 48.0)
         );
-        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "lpf" && param == "mix")));
-        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "hpf" && param == "mix")));
-        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Vocals }));
-        assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Drums }));
-        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckSend { bus, .. } if bus == "shimmer")));
-        assert!(mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::BusParam { bus, param } if bus == "reverb" && param == "size")));
+        assert!(mix.automations.iter().any(
+            |a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "lpf" && param == "mix")
+        ));
+        assert!(mix.automations.iter().any(
+            |a| matches!(&a.target, ParamTarget::DeckInsertFx { fx_id, param, .. } if fx_id == "hpf" && param == "mix")
+        ));
+        assert!(
+            mix.automations
+                .iter()
+                .any(|a| a.target == ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Vocals })
+        );
+        assert!(
+            mix.automations
+                .iter()
+                .any(|a| a.target == ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Drums })
+        );
+        assert!(
+            mix.automations.iter().any(|a| matches!(&a.target, ParamTarget::DeckSend { bus, .. } if bus == "shimmer"))
+        );
+        assert!(
+            mix.automations.iter().any(
+                |a| matches!(&a.target, ParamTarget::BusParam { bus, param } if bus == "reverb" && param == "size")
+            )
+        );
 
         for bad in [
             "timeline { play missing on deck A at 0b { duration = 8b } }",

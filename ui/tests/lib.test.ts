@@ -168,6 +168,7 @@ test('effectRuns splits runs at resting stretches and selectEffectsInRange respe
 
   const mix = {
     sample_rate: 48000,
+    initial_bpm: 128,
     target_lufs: -14,
     true_peak_ceiling_db: -1,
     tempo_mode: 'Manual' as const,
@@ -186,6 +187,22 @@ test('effectRuns splits runs at resting stretches and selectEffectsInRange respe
       drive_amount: 3,
       flanger_rate_hz: 0.4,
       flanger_feedback: 0.4,
+      phaser_rate_hz: 0.4,
+      phaser_feedback: 0.4,
+      chorus_rate_hz: 0.5,
+      chorus_depth_ms: 4.0,
+      duck_rate_beats: 1.0,
+      duck_release: 0.5,
+      autopan_rate_beats: 1.0,
+      tremolo_rate_beats: 0.5,
+      shimmer_beats: 0.5,
+      shimmer_feedback: 0.4,
+      riser_res: 2.0,
+      riser_style: 0,
+      riser_pitch: 0,
+      riser_range: 12,
+      lpf_res: 0.7,
+      hpf_res: 0.7,
     },
     decks: ['A', 'B'],
     fx_buses: ['echo', 'reverb'],
@@ -271,6 +288,7 @@ test('selectEffectsForSongs targets a specific song and optionally a specific ef
 
   const mix = {
     sample_rate: 48000,
+    initial_bpm: 128,
     target_lufs: -14,
     true_peak_ceiling_db: -1,
     tempo_mode: 'Manual' as const,
@@ -679,6 +697,7 @@ test('findNearestKeyframeHit selects the closest point even when points sit with
     valToY,
   );
   assert.ok(hit);
+  if (!hit) throw new Error('expected keyframe hit');
   assert.equal(hit.kfIndex, 1);
 
   const bounds = keyframeDragBounds(
@@ -711,6 +730,7 @@ test('findNearestKeyframeHit selects the closest point even when points sit with
     valToY,
   );
   assert.ok(closeHit);
+  if (!closeHit) throw new Error('expected close keyframe hit');
   assert.equal(closeHit.kfIndex, 1);
 
   // Farther than maxDist (12px) returns null.
@@ -755,6 +775,7 @@ test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> l
         first_downbeat_sec: 0.1,
         time_signature: [4, 4],
         key: '8A',
+        custom_beats_sec: null,
       },
     },
     mixBpm: 140.0,
@@ -780,6 +801,7 @@ test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> l
         first_downbeat_sec: 0.1,
         time_signature: [4, 4],
         key: '8A',
+        custom_beats_sec: null,
       },
     },
     mixBpm: 124.0,
@@ -815,7 +837,7 @@ test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> l
         duration_samples: 0,
         sample_rate: 44100,
         integrated_lufs: -14,
-        beatgrid: { bpm: 128, first_downbeat_sec: 0, time_signature: [4, 4], key: null },
+        beatgrid: { bpm: 128, first_downbeat_sec: 0, time_signature: [4, 4], key: null, custom_beats_sec: null },
       },
     }),
     'Untitled Jam',
@@ -864,6 +886,7 @@ test('clipSplitSeam identifies continuous split pairs and ignores looped or mism
 
   const hit = findHitSplitSeam([left, right, loopRepeat], 'A', 324, (b) => b * 10, 8);
   assert.ok(hit);
+  if (!hit) throw new Error('expected split seam hit');
   assert.equal(hit.left.id, 1);
   assert.equal(hit.right.id, 2);
   assert.equal(findHitSplitSeam([left, right], 'A', 340, (b) => b * 10, 8), null);

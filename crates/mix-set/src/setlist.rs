@@ -87,8 +87,14 @@ impl Setlist {
                         for a in props.iter().filter(|a| OUTPUT_KEYS.contains(&a.key.as_str())) {
                             set.output.push((a.key.clone(), text::value_text(src, body, a, "set {".len()).to_string()));
                         }
-                        if let Some(a) = props.iter().find(|a| !OUTPUT_KEYS.contains(&a.key.as_str()) && a.key != "master_bpm" && a.key != "start") {
-                            return Err(SetError::at(src, body.start + a.span.start - "set {".len(), format!("unknown setlist setting `{}`", a.key)));
+                        if let Some(a) = props.iter().find(|a| {
+                            !OUTPUT_KEYS.contains(&a.key.as_str()) && a.key != "master_bpm" && a.key != "start"
+                        }) {
+                            return Err(SetError::at(
+                                src,
+                                body.start + a.span.start - "set {".len(),
+                                format!("unknown setlist setting `{}`", a.key),
+                            ));
                         }
                     }
                 }
@@ -120,7 +126,13 @@ impl Setlist {
                     let choice = match item.args.first().map(|t| &t.kind) {
                         Some(mix_dsl::lexer::TokenKind::StringLit(id)) => JointChoice::Transition(id.clone()),
                         Some(mix_dsl::lexer::TokenKind::Ident(w)) if w == "auto" => JointChoice::Auto,
-                        _ => return Err(SetError::at(src, item.at, "write `then \"<transition id>\"` or `then auto`".into())),
+                        _ => {
+                            return Err(SetError::at(
+                                src,
+                                item.at,
+                                "write `then \"<transition id>\"` or `then auto`".into(),
+                            ));
+                        }
                     };
                     let last = set
                         .entries
@@ -199,11 +211,7 @@ impl Setlist {
     /// changed: a saved transition is for one pair only.
     fn edit(&mut self, edit: impl FnOnce(&mut Vec<SetEntry>)) {
         let next_of = |entries: &[SetEntry]| -> HashMap<u64, Option<u64>> {
-            entries
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.uid, entries.get(i + 1).map(|n| n.uid)))
-                .collect()
+            entries.iter().enumerate().map(|(i, e)| (e.uid, entries.get(i + 1).map(|n| n.uid))).collect()
         };
         let before = next_of(&self.entries);
         edit(&mut self.entries);
@@ -345,7 +353,8 @@ mod tests {
         let text = set.to_text();
         assert_eq!(Setlist::parse(&text).unwrap(), set, "{text}");
         assert!(Setlist::parse("then auto\n").is_err());
-        let fresh = Setlist::parse("song \"x.flac\" { hash = \"x\" }\nsong \"y.flac\" { hash = \"y\" uid = 1 }\n").unwrap();
+        let fresh =
+            Setlist::parse("song \"x.flac\" { hash = \"x\" }\nsong \"y.flac\" { hash = \"y\" uid = 1 }\n").unwrap();
         let uids: Vec<u64> = fresh.entries.iter().map(|e| e.uid).collect();
         assert_eq!(uids, vec![2, 1], "missing uids are filled in without clashing");
     }
