@@ -3,6 +3,7 @@
 
 import type { GlossaryKey } from '../glossary.ts';
 import type { Term, Tutorial } from '../types.ts';
+import { modKey, modKeyName } from '../../lib/platform.ts';
 
 /** Terms only this screen's cards use (shared terms live in glossary.ts). */
 export const consoleTerms = {
@@ -152,17 +153,17 @@ export const consoleTutorials = {
   'console.clip': {
     title: 'Selected Clip',
     what: 'Shows the settings of the song selected on the timeline.',
-    how: 'Click a song to select it. `Ctrl`+click adds more; `Ctrl+A` selects all.',
+    how: `Click a song to select it. \`${modKeyName}\`+click adds more; \`${modKey}A\` selects all.`,
   },
   'console.select-all': {
     title: 'All',
     what: 'Selects every song on the timeline.',
-    how: 'Click, or press `Ctrl+A`. Drag any selected song to move them all together.',
+    how: `Click, or press \`${modKey}A\`. Drag any selected song to move them all together.`,
   },
   'console.multi-select': {
     title: 'Songs selected',
     what: 'Shows how many songs are selected together.',
-    how: 'Drag any of them to move all in step. `Ctrl`+click a song to add or drop it.',
+    how: `Drag any of them to move all in step. \`${modKeyName}\`+click a song to add or drop it.`,
   },
   'console.clear-selection': {
     title: 'Clear',

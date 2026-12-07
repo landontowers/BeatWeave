@@ -137,8 +137,12 @@ impl V2State {
         GridOverrides::open(self.data_dir.join("song_grids.txt")).map_err(|e| e.to_string())
     }
 
-    fn workspace_dir(&self) -> PathBuf {
+    pub(crate) fn workspace_dir(&self) -> PathBuf {
         self.data_dir.join("workspace")
+    }
+
+    pub(crate) fn current_setlist_dir(&self) -> Option<PathBuf> {
+        self.session.relock().path.as_deref().and_then(Path::parent).map(Path::to_path_buf)
     }
 }
 
@@ -904,7 +908,7 @@ pub(crate) fn setlist_export_impl(
     Ok(SetlistExported { dir: dir.to_string_lossy().into_owned(), files, warnings: compiled.warnings })
 }
 
-/// Shows a file or folder in the system's file manager (on Linux, opens its folder).
+/// Shows a file or folder in the system's file manager, reaping the spawned helper so no zombie stays.
 #[tauri::command]
 pub fn reveal_path(path: String) -> Result<(), String> {
     crate::catch_command(|| {
@@ -913,13 +917,54 @@ pub fn reveal_path(path: String) -> Result<(), String> {
             return Err(format!("{path} no longer exists"));
         }
         #[cfg(target_os = "macos")]
-        let spawned = std::process::Command::new("open").arg("-R").arg(p).spawn();
+        {
+            let mut child = std::process::Command::new("open")
+                .arg("-R")
+                .arg(p)
+                .spawn()
+                .map_err(|e| format!("couldn't open Finder: {e}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(());
+        }
         #[cfg(not(target_os = "macos"))]
-        let spawned = {
-            let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
-            std::process::Command::new("xdg-open").arg(dir).spawn()
-        };
-        spawned.map(|_| ()).map_err(|e| format!("couldn't open the file manager: {e}"))
+        {
+            let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) }.to_path_buf();
+            let abs = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            let file_uri = format!("file://{}", abs.to_string_lossy().replace('%', "%25").replace(' ', "%20"));
+            if let Ok(mut child) = std::process::Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "--print-reply=literal",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{file_uri}"),
+                    "string:",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                std::thread::spawn(move || {
+                    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                    if !ok && let Ok(mut x) = std::process::Command::new("xdg-open").arg(&dir).spawn() {
+                        let _ = x.wait();
+                    }
+                });
+                return Ok(());
+            }
+            let mut child = std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("couldn't open the file manager: {e}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
     })
 }
 

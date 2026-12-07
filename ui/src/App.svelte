@@ -178,15 +178,18 @@
       void projectStore.redo();
       return;
     }
+    if (inTextInput) return;
+
     if (mod && keyLower === 'e') {
       e.preventDefault();
       topBarRef?.toggleExportPopover();
       return;
     }
 
-    if (inTextInput) return;
-
     if (e.code === 'Space') {
+      if (target?.tagName === 'BUTTON' || target?.tagName === 'SUMMARY' || target?.getAttribute('role') === 'button') {
+        return;
+      }
       e.preventDefault();
       if (e.shiftKey) {
         void projectStore.stop();

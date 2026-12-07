@@ -1,5 +1,6 @@
 import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
 import { findCombinableChains, findPlacementsStraddlingBeat } from '../lib/clipSplitSeam';
+import { modKey } from '../lib/platform';
 import { stemIsolationSteps } from '../lib/stemIsolation';
 import type {
   AstPatchPayload,
@@ -59,6 +60,7 @@ class ProjectStore {
   isExporting = $state(false);
   /** The mix export's progress, 0 to 1, while one renders. */
   exportProgress = $state<number | null>(null);
+  lastExportDir = $state<string | null>(null);
   cursorSec = $state(0);
   cursorBeat = $state(0);
   currentBpm = $state(128.0);
@@ -1032,7 +1034,7 @@ class ProjectStore {
         (manualBpm !== null
           ? `Manual tempo lock: ${manualBpm.toFixed(1)} BPM (auto crossfade off)`
           : 'Auto tempo crossfade enabled') +
-        (dropped > 0 ? ` · removed ${dropped} scripted tempo change${dropped === 1 ? '' : 's'} (Ctrl+Z to undo)` : '');
+        (dropped > 0 ? ` · removed ${dropped} scripted tempo change${dropped === 1 ? '' : 's'} (${modKey}Z to undo)` : '');
     } catch (e) {
       this.error = String(e);
     }
@@ -1150,34 +1152,41 @@ class ProjectStore {
     return true;
   }
 
-  async undo() {
-    if (this.undoStack.length === 0 || !this.snapshot) return;
-    const prev = this.undoStack[this.undoStack.length - 1];
-    this.undoStack = this.undoStack.slice(0, -1);
-    this.redoStack = [...this.redoStack, this.snapshot.script_text];
+  private historyBusy = false;
+
+  private async stepHistory(direction: 'undo' | 'redo') {
+    if (this.historyBusy || !this.snapshot) return;
+    const source = direction === 'undo' ? this.undoStack : this.redoStack;
+    if (source.length === 0) return;
+    const targetText = source[source.length - 1];
+    const currentText = this.snapshot.script_text;
+    this.historyBusy = true;
     this.error = null;
     try {
-      const snap = await backendIpc.updateScriptText(prev, true);
+      const snap = await backendIpc.updateScriptText(targetText, true);
+      if (direction === 'undo') {
+        this.undoStack = this.undoStack.slice(0, -1);
+        this.redoStack = [...this.redoStack, currentText];
+        this.statusMessage = 'Undid last edit';
+      } else {
+        this.redoStack = this.redoStack.slice(0, -1);
+        this.undoStack = [...this.undoStack, currentText];
+        this.statusMessage = 'Redid edit';
+      }
       await this.applySnapshot(snap);
-      this.statusMessage = 'Undid last edit';
     } catch (e) {
       this.error = String(e);
+    } finally {
+      this.historyBusy = false;
     }
   }
 
+  async undo() {
+    await this.stepHistory('undo');
+  }
+
   async redo() {
-    if (this.redoStack.length === 0 || !this.snapshot) return;
-    const next = this.redoStack[this.redoStack.length - 1];
-    this.redoStack = this.redoStack.slice(0, -1);
-    this.undoStack = [...this.undoStack, this.snapshot.script_text];
-    this.error = null;
-    try {
-      const snap = await backendIpc.updateScriptText(next, true);
-      await this.applySnapshot(snap);
-      this.statusMessage = 'Redid edit';
-    } catch (e) {
-      this.error = String(e);
-    }
+    await this.stepHistory('redo');
   }
 
   /** What the last effect edit's automatic stem isolation did, for the status line. */
@@ -1347,6 +1356,7 @@ class ProjectStore {
     this.error = null;
     this.isExporting = true;
     this.exportProgress = 0;
+    this.lastExportDir = null;
     this.statusMessage = `Rendering 24-bit FLAC for "${cleanName}"...`;
     const unlisten = await backendIpc.onRenderProgress((f) => {
       if (this.isExporting) this.exportProgress = f;
@@ -1367,6 +1377,7 @@ class ProjectStore {
         this.renderOptions,
         exportCue,
       );
+      this.lastExportDir = dir;
       this.statusMessage = `Exported bundle to ${dir}`;
     } catch (e) {
       if (String(e).includes(EXPORT_CANCELLED)) {
@@ -1459,8 +1470,11 @@ class ProjectStore {
   }
 
   /** Takes a snapshot the backend sent unasked (a playing setlist was edited), with waveforms
-   * for any songs it adds. */
+   * for any songs it adds. Clears the previous script's undo/redo history so undoing cannot
+   * revert the timeline behind the regenerated setlist. */
   async adoptSnapshot(snap: ProjectSnapshot) {
+    this.undoStack = [];
+    this.redoStack = [];
     await this.applySnapshot(snap);
   }
 

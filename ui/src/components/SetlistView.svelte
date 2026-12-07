@@ -4,6 +4,9 @@
   import type { LibraryEntry, SetlistJoint, SetlistSong } from '../ipc/types';
   import { projectStore } from '../stores/project.svelte';
   import { runAround, type LiveZone } from '../lib/setlistMoves';
+  import { MIX_FILTER, SETLIST_FILTER } from '../lib/dialogFilters';
+  import { parseNumberField } from '../lib/numberField';
+  import { modKey, revealLabel } from '../lib/platform';
   import { setlistStore } from '../stores/setlist.svelte';
   import { libraryStore } from '../stores/library.svelte';
   import { folderPath } from '../lib/libraryOrg';
@@ -110,22 +113,26 @@
 
   let nameDraft = $state('');
   let tempoDraft = $state('');
+  let editingName = $state(false);
+  let editingTempo = $state(false);
   $effect(() => {
-    nameDraft = view?.name ?? '';
-    tempoDraft = view?.master_bpm != null ? bpm(view.master_bpm) : '';
+    if (!editingName) nameDraft = view?.name ?? '';
+    if (!editingTempo) tempoDraft = view?.master_bpm != null ? bpm(view.master_bpm) : '';
   });
 
   function commitName() {
+    editingName = false;
     const name = nameDraft.trim();
     if (view && name && name !== view.name) void setlistStore.edit({ kind: 'rename', name });
     else nameDraft = view?.name ?? '';
   }
 
   function commitTempo() {
+    editingTempo = false;
     if (!view) return;
     const raw = tempoDraft.trim();
-    const value = raw === '' ? null : Number(raw);
-    if (value !== null && (!Number.isFinite(value) || value < 40 || value > 240)) {
+    const value = parseNumberField(raw);
+    if (raw !== '' && (value === null || value < 40 || value > 240)) {
       tempoDraft = view.master_bpm != null ? bpm(view.master_bpm) : '';
       return;
     }
@@ -135,10 +142,12 @@
   // ---- A song's tempo in this setlist
 
   let bpmEditing = $state<number | null>(null);
+  let bpmInitialDraft = $state('');
   let bpmDraft = $state('');
 
   function startSongBpm(song: { uid: number; body_bpm: number | null; bpm: number | null }) {
-    bpmDraft = bpm(song.body_bpm ?? song.bpm).replace('—', '');
+    bpmInitialDraft = bpm(song.body_bpm ?? song.bpm).replace('—', '');
+    bpmDraft = bpmInitialDraft;
     bpmEditing = song.uid;
   }
 
@@ -147,8 +156,9 @@
     if (bpmEditing !== song.uid) return;
     bpmEditing = null;
     const raw = bpmDraft.trim();
-    const value = raw === '' ? null : Number(raw);
-    if (value !== null && (!Number.isFinite(value) || value < 40 || value > 240)) return;
+    if (raw === bpmInitialDraft.trim()) return;
+    const value = parseNumberField(raw);
+    if (raw !== '' && (value === null || value < 40 || value > 240)) return;
     if (value === song.bpm_override) return;
     void setlistStore.edit({ kind: 'set_song_bpm', uid: song.uid, bpm: value }, 'Setting tempo');
   }
@@ -159,20 +169,20 @@
   }
 
   async function newSetlist() {
-    const path = await save({ filters: [{ name: 'Setlist', extensions: ['set'] }], defaultPath: 'setlist.set' });
+    const path = await save({ filters: [SETLIST_FILTER], defaultPath: 'setlist.set' });
     if (typeof path === 'string') await setlistStore.create(path.endsWith('.set') ? path : `${path}.set`);
   }
 
   async function importMix() {
-    const mix = await open({ multiple: false, filters: [{ name: 'Mix Script (v1)', extensions: ['mix'] }] });
+    const mix = await open({ multiple: false, filters: [MIX_FILTER] });
     if (typeof mix !== 'string') return;
     const stem = mix.split(/[\\/]/).pop()?.replace(/\.mix$/i, '') ?? 'setlist';
-    const path = await save({ filters: [{ name: 'Setlist', extensions: ['set'] }], defaultPath: `${stem}.set` });
+    const path = await save({ filters: [SETLIST_FILTER], defaultPath: `${stem}.set` });
     if (typeof path === 'string') await setlistStore.importMix(mix, path.endsWith('.set') ? path : `${path}.set`);
   }
 
   async function openSetlist() {
-    const path = await open({ multiple: false, filters: [{ name: 'Setlist', extensions: ['set'] }] });
+    const path = await open({ multiple: false, filters: [SETLIST_FILTER] });
     if (typeof path === 'string') await setlistStore.open(path);
   }
 
@@ -248,10 +258,40 @@
 
   // ---- Joints
 
-  /** The joint whose actions row is open. */
-  let actionsFor = $state<number | null>(null);
+  /** The joint whose actions row is open, keyed by identity rather than array index. */
+  interface JointActionTarget {
+    fromUid: number;
+    toUid: number;
+    transitionId: string;
+  }
+  let actionsFor = $state<JointActionTarget | null>(null);
   let renameDraft = $state('');
   let confirmDelete = $state(false);
+
+  function isActionsOpen(j: SetlistJoint): boolean {
+    return (
+      actionsFor !== null &&
+      j.kind === 'saved' &&
+      actionsFor.fromUid === j.from_uid &&
+      actionsFor.toUid === j.to_uid &&
+      actionsFor.transitionId === j.transition.id
+    );
+  }
+
+  $effect(() => {
+    if (!actionsFor) return;
+    const stillValid = joints.some(
+      (j) =>
+        j.kind === 'saved' &&
+        j.from_uid === actionsFor!.fromUid &&
+        j.to_uid === actionsFor!.toUid &&
+        j.transition.id === actionsFor!.transitionId,
+    );
+    if (!stillValid) {
+      actionsFor = null;
+      confirmDelete = false;
+    }
+  });
 
   function jointValue(j: SetlistJoint): string {
     return j.choice === 'pinned' ? (j.pinned_id ?? 'resolve') : j.choice;
@@ -262,14 +302,21 @@
     return j.variants.length > 0 ? 'Default' : 'Default (auto)';
   }
 
-  function pickJoint(j: SetlistJoint, value: string) {
-    void setlistStore.edit({ kind: 'set_joint', uid: j.from_uid, choice: value }, 'Switching transition');
+  async function pickJoint(select: HTMLSelectElement, j: SetlistJoint, value: string) {
+    const ok = await setlistStore.edit({ kind: 'set_joint', uid: j.from_uid, choice: value }, 'Switching transition');
+    if (!ok) {
+      const current = setlistStore.setlist?.joints.find((x) => x.from_uid === j.from_uid && x.to_uid === j.to_uid) ?? j;
+      select.value = jointValue(current);
+    }
   }
 
-  function toggleActions(i: number) {
-    actionsFor = actionsFor === i ? null : i;
+  function toggleActions(j: SetlistJoint) {
+    if (j.kind !== 'saved') return;
+    actionsFor = isActionsOpen(j)
+      ? null
+      : { fromUid: j.from_uid, toUid: j.to_uid, transitionId: j.transition.id };
     confirmDelete = false;
-    renameDraft = joints[i]?.transition.name ?? '';
+    renameDraft = j.transition.name;
   }
 
   function kindLabel(j: SetlistJoint): string {
@@ -408,6 +455,19 @@
   function replacing(s: SetlistSong): boolean {
     return setlistStore.replacingUid === s.uid;
   }
+
+  function songRowKeyDown(e: KeyboardEvent, i: number) {
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+    if (songZone(i) !== 'future') return;
+    const nextIdx = e.key === 'ArrowUp' ? i - 1 : i + 1;
+    if (nextIdx < firstFreeGap || nextIdx >= songs.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setlistStore.moveSongs(i, i, e.key === 'ArrowUp' ? i - 1 : i + 2);
+  }
 </script>
 
 <svelte:window onresize={keepLibInWindow} />
@@ -439,9 +499,15 @@
           class="name-input"
           aria-label="Setlist name" use:tutorial={'setlist.name'}
           bind:value={nameDraft}
+          onfocus={() => (editingName = true)}
           onblur={commitName}
           onkeydown={(e) => {
-            if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) (e.currentTarget as HTMLInputElement).blur();
+            if (e.key === 'Escape') {
+              nameDraft = view?.name ?? '';
+              editingName = false;
+              (e.currentTarget as HTMLInputElement).blur();
+            }
           }}
         />
         <span class="meta tabular">
@@ -455,9 +521,15 @@
             placeholder="per song"
             title="One tempo for the whole set. Leave empty to play each song at its own tempo."
             bind:value={tempoDraft}
+            onfocus={() => (editingTempo = true)}
             onblur={commitTempo}
             onkeydown={(e) => {
-              if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) (e.currentTarget as HTMLInputElement).blur();
+              if (e.key === 'Escape') {
+                tempoDraft = view?.master_bpm != null ? bpm(view.master_bpm) : '';
+                editingTempo = false;
+                (e.currentTarget as HTMLInputElement).blur();
+              }
             }}
           />
           BPM
@@ -468,14 +540,14 @@
           type="button"
           class="ui-btn"
           aria-disabled={!view.can_undo}
-          title="Undo (Ctrl+Z)" use:tutorial={'setlist.history'}
+          title={`Undo (${modKey}Z)`} use:tutorial={'setlist.history'}
           onclick={() => void setlistStore.undo()}>Undo</button
         >
         <button
           type="button"
           class="ui-btn"
           aria-disabled={!view.can_redo}
-          title="Redo (Ctrl+Shift+Z)" use:tutorial={'setlist.history'}
+          title={`Redo (${modKey}Shift+Z)`} use:tutorial={'setlist.history'}
           onclick={() => void setlistStore.redo()}>Redo</button
         >
         <span class="sep" aria-hidden="true"></span>
@@ -487,7 +559,7 @@
           type="button"
           class="ui-btn"
           aria-disabled={songs.length === 0 || Boolean(view.error)}
-          title="See the whole set in the timeline (Ctrl+3)" use:tutorial={'setlist.timeline'}
+          title={`See the whole set in the timeline (${modKey}3)`} use:tutorial={'setlist.timeline'}
           onclick={() => {
             if (songs.length > 0 && !view.error) void setlistStore.openInTimeline();
           }}>Set timeline</button
@@ -542,7 +614,7 @@
               <strong>Exported to {done.dir}</strong>
               <span>
                 <button type="button" class="ui-btn small" onclick={() => void setlistStore.reveal(done.dir)}>
-                  Show in Finder
+                  {revealLabel}
                 </button>
                 <button
                   type="button"
@@ -674,9 +746,10 @@
         if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) dropGap = null;
       }}>
         {#each songs as song, i (song.uid)}
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
           <li
             class="song"
+            tabindex={songZone(i) === 'future' ? 0 : undefined}
             use:tutorial={songZone(i) === 'future' ? 'setlist.song' : 'setlist.song-locked'}
             class:missing={!song.found}
             class:replacing={replacing(song)}
@@ -691,6 +764,7 @@
             ondragend={endDrag}
             ondragover={(e) => overSong(e, i)}
             ondrop={dropAt}
+            onkeydown={(e) => songRowKeyDown(e, i)}
           >
             {#if current === i}
               <NowPlaying {songs} {joints} index={i} {playing} />
@@ -823,7 +897,7 @@
                     ? lockedWhy(jointZone(i))
                     : 'Pick which transition plays here'}
                   value={jointValue(j)}
-                  onchange={(e) => pickJoint(j, (e.currentTarget as HTMLSelectElement).value)}
+                  onchange={(e) => void pickJoint(e.currentTarget as HTMLSelectElement, j, (e.currentTarget as HTMLSelectElement).value)}
                 >
                   <option value="resolve">{defaultLabel(j)}</option>
                   {#each j.variants as v (v.id)}
@@ -844,14 +918,14 @@
                   type="button"
                   class="ui-btn small icon"
                   aria-label="More transition actions" use:tutorial={'setlist.joint-more'}
-                  aria-expanded={actionsFor === i}
+                  aria-expanded={isActionsOpen(j)}
                   disabled={j.kind !== 'saved'}
                   title={j.kind === 'saved' ? 'Make default, rename or delete' : 'Save the transition first'}
-                  onclick={() => toggleActions(i)}>⋯</button
+                  onclick={() => toggleActions(j)}>⋯</button
                 >
               </div>
             </li>
-            {#if actionsFor === i && j.kind === 'saved'}
+            {#if isActionsOpen(j)}
               <li class="joint-actions">
                 <button
                   type="button"
@@ -1018,6 +1092,12 @@
             }}
             ondblclick={() => {
               if (setlistStore.replacingUid === null) useTrack(t);
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                useTrack(t);
+              }
             }}
           >
             <span class="in-set-slot">

@@ -83,10 +83,19 @@
     node.select();
   }
 
+  function commitRename(kind: 'folder' | 'crate', id: string, value: string) {
+    if (libraryStore.editing?.kind !== kind || libraryStore.editing.id !== id) return;
+    void libraryStore.rename(kind, id, value);
+  }
+
   function renameKeys(e: KeyboardEvent, kind: 'folder' | 'crate', id: string) {
     const input = e.currentTarget as HTMLInputElement;
-    if (e.key === 'Enter') void libraryStore.rename(kind, id, input.value);
-    if (e.key === 'Escape') libraryStore.editing = null;
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      commitRename(kind, id, input.value);
+    } else if (e.key === 'Escape') {
+      libraryStore.editing = null;
+    }
     e.stopPropagation();
   }
 
@@ -113,6 +122,7 @@
     <span class="name">Not in a folder</span><span class="count tabular">{unfiled}</span>
   </button>
 
+  <div class="tree-body" role="tree" aria-label="Folders and crates">
   <div
     class="head"
     class:drop={dropTarget === 'folders'}
@@ -158,8 +168,23 @@
         ondrop={(e) => void dropOnFolder(e, folder.id)}
         onclick={() => libraryStore.select({ kind: 'folder', id: folder.id })} use:tutorial={'library.folder'}
         onkeydown={(e) => {
-          if (e.key === 'Enter') libraryStore.select({ kind: 'folder', id: folder.id });
-          if (e.key === 'F2') libraryStore.editing = { kind: 'folder', id: folder.id };
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            libraryStore.select({ kind: 'folder', id: folder.id });
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            if (hasChildren && !libraryStore.isOpen(folder.id)) libraryStore.toggleOpen(folder.id);
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            if (hasChildren && libraryStore.isOpen(folder.id)) {
+              libraryStore.toggleOpen(folder.id);
+            } else if (folder.parent) {
+              libraryStore.select({ kind: 'folder', id: folder.parent });
+            }
+          } else if (e.key === 'F2') {
+            libraryStore.editing = { kind: 'folder', id: folder.id };
+          }
         }}
       >
         <button
@@ -181,7 +206,7 @@
             use:autofocus
             onclick={(e) => e.stopPropagation()}
             onkeydown={(e) => renameKeys(e, 'folder', folder.id)}
-            onblur={(e) => void libraryStore.rename('folder', folder.id, e.currentTarget.value)}
+            onblur={(e) => commitRename('folder', folder.id, e.currentTarget.value)}
           />
         {:else}
           <span
@@ -243,8 +268,13 @@
         ondrop={(e) => void dropOnCrate(e, c.id)}
         onclick={() => libraryStore.select({ kind: 'crate', id: c.id })} use:tutorial={'library.crate'}
         onkeydown={(e) => {
-          if (e.key === 'Enter') libraryStore.select({ kind: 'crate', id: c.id });
-          if (e.key === 'F2') libraryStore.editing = { kind: 'crate', id: c.id };
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            libraryStore.select({ kind: 'crate', id: c.id });
+          } else if (e.key === 'F2') {
+            libraryStore.editing = { kind: 'crate', id: c.id };
+          }
         }}
       >
         <span class="crate-mark" aria-hidden="true">▤</span>
@@ -256,7 +286,7 @@
             use:autofocus
             onclick={(e) => e.stopPropagation()}
             onkeydown={(e) => renameKeys(e, 'crate', c.id)}
-            onblur={(e) => void libraryStore.rename('crate', c.id, e.currentTarget.value)}
+            onblur={(e) => commitRename('crate', c.id, e.currentTarget.value)}
           />
         {:else}
           <span
@@ -283,6 +313,7 @@
   {:else}
     <p class="empty">No crates yet. A song can be in any number of crates: drag songs onto one.</p>
   {/each}
+  </div>
 
   {#if libraryStore.error}
     <p class="error" role="alert">
@@ -299,6 +330,10 @@
     gap: 1px;
     font-size: 11px;
     padding: 2px 6px 6px;
+  }
+
+  .tree-body {
+    display: contents;
   }
 
   .row {

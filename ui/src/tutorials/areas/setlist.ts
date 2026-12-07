@@ -3,6 +3,7 @@
 
 import type { GlossaryKey } from '../glossary.ts';
 import type { Tutorial } from '../types.ts';
+import { modKey, revealLabel } from '../../lib/platform.ts';
 
 export const setlistTutorials = {
   // ---- Header
@@ -20,7 +21,7 @@ export const setlistTutorials = {
   'setlist.history': {
     title: 'Undo and Redo',
     what: 'Steps back or forward through your changes to this setlist.',
-    how: 'Click, or press `Ctrl+Z` to undo and `Ctrl+Shift+Z` to redo.',
+    how: `Click, or press \`${modKey}Z\` to undo and \`${modKey}Shift+Z\` to redo.`,
   },
   'setlist.new': {
     title: 'New',
@@ -41,12 +42,12 @@ export const setlistTutorials = {
   'setlist.timeline': {
     title: 'Set timeline',
     what: 'Opens the whole set on the timeline, to look at it beat by beat.',
-    how: 'Click, or press `Ctrl+3`. Changes made there are not kept: edit transitions with their Edit button.',
+    how: `Click, or press \`${modKey}3\`. Changes made there are not kept: edit transitions with their Edit button.`,
   },
   'setlist.export': {
     title: 'Export…',
     what: 'Renders the whole set to one audio file you can share or upload.',
-    how: ['Click Export…', 'Name it and click Export', 'Show in Finder opens the folder'],
+    how: ['Click Export…', 'Name it and click Export', `${revealLabel} opens the folder`],
     terms: ['flac', 'cue-sheet'],
   },
   'setlist.export-cue': {

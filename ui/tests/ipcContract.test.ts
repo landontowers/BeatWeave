@@ -147,7 +147,8 @@ function parseRegisteredHandlers(mainRs: string): Set<string> {
 
 function parseTauriCommands(sources: string[]): Map<string, RustCommandSpec> {
   const commands = new Map<string, RustCommandSpec>();
-  const attrRe = /#\[tauri::command\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(/g;
+  const attrRe =
+    /#\[tauri::command\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(/g;
   for (const src of sources) {
     for (const match of src.matchAll(attrRe)) {
       const name = match[1];

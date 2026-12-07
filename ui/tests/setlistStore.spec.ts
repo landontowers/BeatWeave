@@ -283,4 +283,94 @@ describe('setlistStore', () => {
     expect(setlistStore.error).toBeNull();
     expect(setlistStore.setlist?.name).toBe('Recovered');
   });
+
+  test('playFrom while editing in timeline preserves transition editor undo/redo stacks (UI-14)', async () => {
+    resetStores();
+    const editing = {
+      setlist: '/sets/s.set',
+      from_uid: 1,
+      to_uid: 2,
+      kind: 'auto' as const,
+      name: 'Auto',
+      id: 't1',
+      workspace: '/ws/tr.mix',
+    };
+    let wsText = 'ws v1';
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === 'setlist_open') return makeSetlist({ editing });
+      if (cmd === 'setlist_preview') return '/sets/preview.mix';
+      if (cmd === 'open_project') {
+        const path = String(a.path);
+        return makeSnapshot(path, path === '/ws/tr.mix' ? wsText : 'preview');
+      }
+      if (cmd === 'update_script_text') {
+        wsText = String(a.text);
+        return makeSnapshot('/ws/tr.mix', wsText);
+      }
+      if (cmd === 'play_range' || cmd === 'stop_playback') return undefined;
+      return null;
+    });
+
+    await setlistStore.open('/sets/s.set');
+    await setlistStore.show('transition');
+    await projectStore.updateScript('ws v2', true);
+    expect(projectStore.undoStack).toEqual(['ws v1']);
+
+    // Simulate switching to setlist and clicking Play from the setlist view.
+    setlistStore.setView('setlist');
+    await setlistStore.playFrom(0);
+    expect(projectStore.snapshot?.script_path).toBe('/sets/preview.mix');
+
+    // Returning to Transition restores the saved editor history.
+    await setlistStore.show('transition');
+    expect(projectStore.snapshot?.script_path).toBe('/ws/tr.mix');
+    expect(projectStore.undoStack).toEqual(['ws v1']);
+  });
+
+  test('timeline undo/redo drops key-repeat calls while busy, preserves stacks on failure, and clears on adoptSnapshot (UI-9, UI-15)', async () => {
+    resetStores();
+    let releaseFirst: ((snap: ProjectSnapshot) => void) | null = null;
+    let calls = 0;
+
+    mockIPC((cmd, args) => {
+      if (cmd !== 'update_script_text') return null;
+      calls += 1;
+      const text = String((args as { text: string }).text);
+      if (text === 'bad step') throw 'compile error';
+      return new Promise<ProjectSnapshot>((resolve) => {
+        releaseFirst = resolve;
+      });
+    });
+
+    projectStore.snapshot = makeSnapshot('/ws/tr.mix', 'v3');
+    projectStore.undoStack = ['v1', 'v2'];
+    projectStore.redoStack = [];
+
+    const u1 = projectStore.undo();
+    const u2 = projectStore.undo(); // key-repeat while u1 is still in flight
+    await Promise.resolve();
+    expect(calls).toBe(1);
+    expect(projectStore.undoStack).toEqual(['v1', 'v2']);
+    expect(projectStore.redoStack).toEqual([]);
+
+    releaseFirst!(makeSnapshot('/ws/tr.mix', 'v2'));
+    await Promise.all([u1, u2]);
+    expect(projectStore.undoStack).toEqual(['v1']);
+    expect(projectStore.redoStack).toEqual(['v3']);
+    expect(projectStore.snapshot?.script_text).toBe('v2');
+
+    // Failed undo leaves stacks untouched.
+    projectStore.undoStack = ['v1', 'bad step'];
+    await projectStore.undo();
+    expect(projectStore.error).toContain('compile error');
+    expect(projectStore.undoStack).toEqual(['v1', 'bad step']);
+    expect(projectStore.redoStack).toEqual(['v3']);
+
+    // Live setlist reload replaces the script and clears stale undo/redo history.
+    await projectStore.adoptSnapshot(makeSnapshot('/sets/preview.mix', 'live set'));
+    expect(projectStore.undoStack).toEqual([]);
+    expect(projectStore.redoStack).toEqual([]);
+  });
 });

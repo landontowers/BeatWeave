@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { FLAC_FILTER, MIX_FILTER, SETLIST_FILTER } from '../src/lib/dialogFilters.ts';
+import { parseNumberField } from '../src/lib/numberField.ts';
+
 import {
   childFolders,
   folderAndDescendants,
@@ -1068,4 +1071,19 @@ test('library folders show their subfolders\' songs, crates keep their order', (
   assert.deepEqual(Object.fromEntries(folderCounts(lib)), { house: 2, deep: 1, acid: 1 });
   assert.equal(selectionExists(lib, { kind: 'crate', id: 'gone' }), false);
   assert.equal(freeName('New folder', ['new folder', 'New folder 2']), 'New folder 3');
+});
+
+test('parseNumberField rejects blank or invalid inputs and dialog filters cover upper/lower extensions', () => {
+  assert.equal(parseNumberField(''), null);
+  assert.equal(parseNumberField('   \t '), null);
+  assert.equal(parseNumberField('abc'), null);
+  assert.equal(parseNumberField('NaN'), null);
+  assert.equal(parseNumberField('Infinity'), null);
+  assert.equal(parseNumberField('128.5'), 128.5);
+  assert.equal(parseNumberField(' 0 '), 0);
+  assert.equal(parseNumberField('-4'), -4);
+
+  assert.deepEqual(FLAC_FILTER.extensions, ['flac', 'FLAC']);
+  assert.deepEqual(SETLIST_FILTER.extensions, ['set', 'SET']);
+  assert.deepEqual(MIX_FILTER.extensions, ['mix', 'MIX']);
 });

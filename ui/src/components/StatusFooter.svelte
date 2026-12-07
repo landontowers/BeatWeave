@@ -1,5 +1,7 @@
 <script lang="ts">
   import { formatBarBeat } from '../lib/manipSpecs';
+  import { backendIpc } from '../ipc/client';
+  import { revealLabel } from '../lib/platform';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { tutorial } from '../tutorials/tutorial.ts';
@@ -14,6 +16,15 @@
       </span>
     {/if}
     <span role="status">{projectStore.statusMessage}</span>
+    {#if projectStore.lastExportDir && projectStore.statusMessage === `Exported bundle to ${projectStore.lastExportDir}`}
+      <button
+        type="button"
+        class="reveal-pill"
+        onclick={() => void backendIpc.revealPath(projectStore.lastExportDir!)}
+      >
+        {revealLabel}
+      </button>
+    {/if}
     {#if projectStore.error}
       <button
         type="button"
@@ -92,6 +103,22 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  .reveal-pill {
+    height: 18px;
+    padding: 0 7px;
+    background: var(--bg-control);
+    border: 1px solid var(--border-subtle);
+    border-radius: 3px;
+    color: var(--text-primary);
+    font-size: 10px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .reveal-pill:hover {
+    background: var(--bg-control-hover);
   }
 
   .err-pill {

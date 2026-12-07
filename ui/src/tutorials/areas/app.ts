@@ -2,6 +2,7 @@
 
 import type { GlossaryKey } from '../glossary.ts';
 import type { Tutorial } from '../types.ts';
+import { modKey } from '../../lib/platform.ts';
 
 export const appTutorials = {
   'app.tutorials': {
@@ -12,19 +13,19 @@ export const appTutorials = {
   'app.view-setlist': {
     title: 'Setlist',
     what: 'Shows your set as a list: songs in order, with transitions between them.',
-    how: 'Click or press `Ctrl+1`. Start here to build a set.',
+    how: `Click or press \`${modKey}1\`. Start here to build a set.`,
     terms: ['setlist', 'transition'],
   },
   'app.view-transition': {
     title: 'Transition',
     what: 'Edits one transition on the timeline: its two songs, effects and extra audio.',
-    how: 'Open one with Edit in the setlist first. Then click here, or press `Ctrl+2`, to come back to it.',
+    how: `Open one with Edit in the setlist first. Then click here, or press \`${modKey}2\`, to come back to it.`,
     terms: ['transition', 'deck'],
   },
   'app.view-set': {
     title: 'Set',
     what: 'Shows the whole set on the timeline, built from your saved transitions.',
-    how: 'Click or press `Ctrl+3`. Try changes freely: they are not kept here.',
+    how: `Click or press \`${modKey}3\`. Try changes freely: they are not kept here.`,
     terms: ['setlist', 'transition'],
   },
   'app.status': {

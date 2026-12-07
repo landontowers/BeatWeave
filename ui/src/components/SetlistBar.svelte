@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tutorial } from '../tutorials/tutorial.ts';
+  import { parseNumberField } from '../lib/numberField';
   import { setlistStore } from '../stores/setlist.svelte';
 
   const editing = $derived(setlistStore.setlist?.editing ?? null);
@@ -18,6 +19,15 @@
   /** Which end moves when the length changes: the end (A plays on) or the start (B comes in sooner). */
   let moveStart = $state(false);
   let resizing = $state(false);
+
+  async function commitLengthInput(input: HTMLInputElement) {
+    const parsed = parseNumberField(input.value);
+    if (parsed === null) {
+      input.value = String(lengthBars);
+      return;
+    }
+    await setLengthBars(parsed);
+  }
 
   async function setLengthBars(bars: number) {
     if (lengthBars === null || !Number.isFinite(bars)) return;
@@ -71,11 +81,11 @@
             value={lengthBars}
             disabled={resizing}
             onkeydown={(e) => {
-              if (e.key === 'Enter') void setLengthBars(Number((e.currentTarget as HTMLInputElement).value));
+              if (e.key === 'Enter') void commitLengthInput(e.currentTarget as HTMLInputElement);
               if (e.key === 'Escape') (e.currentTarget as HTMLInputElement).value = String(lengthBars);
               e.stopPropagation();
             }}
-            onblur={(e) => void setLengthBars(Number(e.currentTarget.value))}
+            onblur={(e) => void commitLengthInput(e.currentTarget)}
           />
         {/key}
         <button

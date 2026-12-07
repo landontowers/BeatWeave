@@ -2,6 +2,7 @@
 
 import { open } from '@tauri-apps/plugin-dialog';
 import { backendIpc } from '../ipc/client';
+import { FLAC_FILTER } from '../lib/dialogFilters';
 import type { LibraryEntry, OrganizeAction } from '../ipc/types';
 import { childFolders, folderPath, freeName, selectionExists, tracksInSelection, type LibrarySelection } from '../lib/libraryOrg';
 import { projectStore } from './project.svelte';
@@ -58,8 +59,7 @@ class LibraryStore {
   async importFiles() {
     const selected = await open({
       multiple: true,
-      // Both cases: GTK's file filter is case-sensitive on Linux.
-      filters: [{ name: 'FLAC Audio', extensions: ['flac', 'FLAC'] }],
+      filters: [FLAC_FILTER],
     });
     if (!selected) return;
     await projectStore.importLibraryPaths(Array.isArray(selected) ? selected : [selected], this.importFolder);

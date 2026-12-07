@@ -281,9 +281,10 @@ class SetlistStore {
     if (view) this.setlist = view;
   }
 
-  async edit(edit: SetlistEdit, label = 'Updating setlist') {
+  async edit(edit: SetlistEdit, label = 'Updating setlist'): Promise<boolean> {
     const view = await this.run(label, () => backendIpc.setlistEdit(edit));
     if (view) this.setlist = view;
+    return Boolean(view);
   }
 
   async undo() {
@@ -326,6 +327,7 @@ class SetlistStore {
 
   /** Builds the setlist's mix and loads it into the engine; returns whether it did. */
   private async load(): Promise<boolean> {
+    if (this.editingInTimeline) this.keepEditorHistory();
     const path = await this.run('Building the set', () => backendIpc.setlistPreview());
     if (!path) return false;
     await projectStore.openProject(path);

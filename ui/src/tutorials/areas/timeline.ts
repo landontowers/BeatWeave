@@ -4,6 +4,7 @@
 
 import type { GlossaryKey } from '../glossary.ts';
 import type { Term, Tutorial } from '../types.ts';
+import { modKey } from '../../lib/platform.ts';
 
 /** Terms only this screen's cards use (shared terms live in glossary.ts). */
 export const timelineTerms = {
@@ -21,7 +22,7 @@ export const timelineTutorials = {
   'timeline.history': {
     title: 'Undo and Redo',
     what: 'Steps back or forward through your changes to the mix.',
-    how: 'Click, or press `Ctrl+Z` to undo and `Ctrl+Shift+Z` to redo.',
+    how: `Click, or press \`${modKey}Z\` to undo and \`${modKey}Shift+Z\` to redo.`,
   },
 
   // ---- Top bar: transport and position
@@ -118,13 +119,13 @@ export const timelineTutorials = {
   'timeline.export': {
     title: 'Export…',
     what: 'Renders the mix, or part of it, to one 24-bit FLAC file.',
-    how: ['Click Export… or press `Ctrl+E`', 'Choose a name and what to export', 'Click Start Export'],
+    how: [`Click Export… or press \`${modKey}E\``, 'Choose a name and what to export', 'Click Start Export'],
     terms: ['flac'],
   },
   'timeline.export-name': {
     title: 'Bundle',
     what: 'Names the export folder and the audio file inside it.',
-    how: 'Type a name. The folder goes in exports, beside your .mix file.',
+    how: 'Type a name. The folder goes in exports beside your setlist file.',
     terms: ['bundle'],
   },
   'timeline.export-scope': {
@@ -283,7 +284,7 @@ export const timelineTutorials = {
   'timeline.menu-clipboard': {
     title: 'Copy, Cut and Paste',
     what: 'Copies or moves songs together with their effects.',
-    how: 'Click, or press `Ctrl+C`, `Ctrl+X` or `Ctrl+V`. Paste at playhead keeps their decks; Paste here puts them where you right-clicked.',
+    how: `Click, or press \`${modKey}C\`, \`${modKey}X\` or \`${modKey}V\`. Paste at playhead keeps their decks; Paste here puts them where you right-clicked.`,
     terms: ['effect'],
   },
   'timeline.menu-insert': {

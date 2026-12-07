@@ -15,6 +15,8 @@
   } from '../lib/effectRange';
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
   import { formatDeckClipLabel } from '../lib/trackLabel';
+  import { parseNumberField } from '../lib/numberField';
+  import { modKey, modKeyName } from '../lib/platform';
   import type { LibraryEntry, StemKind } from '../ipc/types';
   import { libraryStore } from '../stores/library.svelte';
   import { folderPath } from '../lib/libraryOrg';
@@ -40,7 +42,8 @@
     'FX & Sends': 'console.fx-sends',
   };
 
-  let manualBpmInput = $state(128.0);
+  let manualBpmInput = $state('128');
+  let editingManualBpm = $state(false);
   let fxDraft = $state<Record<string, number>>({});
   let libraryQuery = $state('');
   let librarySort = $state<'title' | 'bpm' | 'key'>('title');
@@ -178,8 +181,8 @@
   const masterBpm = $derived(projectStore.snapshot?.compiled.initial_bpm ?? 128.0);
   const isManualTempo = $derived(projectStore.snapshot?.compiled.tempo_mode === 'Manual');
   $effect(() => {
-    if (projectStore.snapshot) {
-      manualBpmInput = Number(masterBpm.toFixed(2));
+    if (projectStore.snapshot && !editingManualBpm) {
+      manualBpmInput = String(Number(masterBpm.toFixed(2)));
     }
   });
   const songColors = $derived(buildSongColorMap(projectStore.snapshot?.compiled));
@@ -861,7 +864,7 @@
                   projectStore.selectedPlacementIds.length ===
                     (projectStore.snapshot?.compiled.placements.length ?? 0)}
                 use:tutorial={'console.select-all'}
-                title="Select all songs on the timeline (Ctrl+A)"
+                title={`Select all songs on the timeline (${modKey}A)`}
                 onclick={() => projectStore.selectAllPlacements()}
               >
                 All ({projectStore.snapshot?.compiled.placements.length ?? 0})
@@ -907,7 +910,7 @@
             <div class="empty-card">
               <p>
                 Drag any selected waveform to move all {projectStore.selectedPlacementIds.length} in
-                sync. Ctrl+Click songs to add or remove from selection.
+                sync. {modKeyName}+Click songs to add or remove from selection.
               </p>
             </div>
           </div>
@@ -1001,11 +1004,15 @@
                   disabled={isManualTempo}
                   value={Number(playBpm.toFixed(2))}
                   aria-label="Selected song playback BPM"
-                  onchange={(e) =>
-                    void projectStore.setPlacementTargetBpm(
-                      selectedPlacement.id,
-                      Number((e.currentTarget as HTMLInputElement).value),
-                    )}
+                  onchange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const val = parseNumberField(input.value);
+                    if (val === null) {
+                      input.value = String(Number(playBpm.toFixed(2)));
+                      return;
+                    }
+                    void projectStore.setPlacementTargetBpm(selectedPlacement.id, val);
+                  }}
                 />
                 <button
                   type="button"
@@ -1080,11 +1087,15 @@
                   step="0.5"
                   value={Number(fileBpm.toFixed(2))}
                   aria-label="Selected song native file BPM"
-                  onchange={(e) =>
-                    void projectStore.setTrackBpm(
-                      selectedPlacement.track_id,
-                      Number((e.currentTarget as HTMLInputElement).value),
-                    )}
+                  onchange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const val = parseNumberField(input.value);
+                    if (val === null) {
+                      input.value = String(Number(fileBpm.toFixed(2)));
+                      return;
+                    }
+                    void projectStore.setTrackBpm(selectedPlacement.track_id, val);
+                  }}
                 />
                 <button
                   type="button"
@@ -1354,7 +1365,7 @@
               </button>
             {:else}
               <p>
-                Click a clip to inspect, Ctrl+Click to multi-select, or Ctrl+A to select all and
+                Click a clip to inspect, {modKeyName}+Click to multi-select, or {modKey}A to select all and
                 move in sync.
               </p>
               <button
@@ -1401,7 +1412,22 @@
               disabled={!projectStore.snapshot}
               bind:value={manualBpmInput}
               aria-label="Master default BPM"
-              onchange={() => void projectStore.setMasterBpm(manualBpmInput)}
+              onfocus={() => (editingManualBpm = true)}
+              onblur={() => {
+                editingManualBpm = false;
+                if (parseNumberField(String(manualBpmInput)) === null) {
+                  manualBpmInput = String(Number(masterBpm.toFixed(2)));
+                }
+              }}
+              onchange={() => {
+                editingManualBpm = false;
+                const val = parseNumberField(String(manualBpmInput));
+                if (val === null) {
+                  manualBpmInput = String(Number(masterBpm.toFixed(2)));
+                  return;
+                }
+                void projectStore.setMasterBpm(val);
+              }}
             />
             <button
               type="button"
@@ -1434,8 +1460,9 @@
             use:tutorial={'console.tempo-lock'}
             title="Lock the entire mix flat to Master BPM (ignores per-song overrides). Replaces any scripted tempo ramps."
             onclick={() => {
-              manualBpmInput = Number(masterBpm.toFixed(2));
-              void projectStore.setTempoMode(manualBpmInput);
+              const bpmVal = Number(masterBpm.toFixed(2));
+              manualBpmInput = String(bpmVal);
+              void projectStore.setTempoMode(bpmVal);
             }}
           >
             Lock All
@@ -1660,8 +1687,15 @@
                     : undefined}
                   step="0.25"
                   value={Number(uiStore.selectedKeyframe.beat.toFixed(4))}
-                  onchange={(e) =>
-                    updateSelectedKfBeat(Number((e.currentTarget as HTMLInputElement).value))}
+                  onchange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const val = parseNumberField(input.value);
+                    if (val === null) {
+                      input.value = String(Number(uiStore.selectedKeyframe!.beat.toFixed(4)));
+                      return;
+                    }
+                    void updateSelectedKfBeat(val);
+                  }}
                 />
                 b
               </label>

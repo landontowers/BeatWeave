@@ -12,6 +12,7 @@
     perpendicularDistToSegmentLine,
   } from '../lib/curves';
   import { draggedDeckHeight, hitDeckBoundary } from '../lib/deckLayout';
+  import { modKey } from '../lib/platform';
   import {
     canDrawInitialPoints,
     connectableNeighbors,
@@ -3087,8 +3088,6 @@
   function closeClipMenu() {
     clipMenu = null;
   }
-
-  const modKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
   /** Sends the user to the Library to pick the song to insert after, or swap in for, `p`. */
   function pickLibrarySongFor(kind: 'insert' | 'replace', p: TrackPlacement) {

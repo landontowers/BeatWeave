@@ -1,5 +1,7 @@
 <script lang="ts">
   import { formatBarBeat, formatTimecode } from '../lib/manipSpecs';
+  import { parseNumberField } from '../lib/numberField';
+  import { modKey } from '../lib/platform';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { setlistStore } from '../stores/setlist.svelte';
@@ -22,8 +24,8 @@
 
   function commitMasterBpm() {
     editingBpm = false;
-    const parsed = Number(bpmDraft);
-    if (!Number.isFinite(parsed) || !projectStore.snapshot) {
+    const parsed = parseNumberField(bpmDraft);
+    if (parsed === null || !projectStore.snapshot) {
       bpmDraft = Number.isInteger(masterBpm) ? `${masterBpm}.0` : Number(masterBpm.toFixed(2)).toString();
       return;
     }
@@ -114,7 +116,7 @@
         type="button"
         class="seg-btn"
         aria-pressed={setlistStore.view === 'setlist'}
-        title="Setlist: songs in order and the transitions between them (Ctrl+1)"
+        title={`Setlist: songs in order and the transitions between them (${modKey}1)`}
         use:tutorial={'app.view-setlist'}
         onclick={() => void setlistStore.show('setlist')}>Setlist</button
       >
@@ -124,7 +126,7 @@
         aria-pressed={setlistStore.view === 'transition'}
         aria-disabled={!setlistStore.canShowTransition}
         title={setlistStore.canShowTransition
-          ? 'Transition: edit the transition you opened (Ctrl+2)'
+          ? `Transition: edit the transition you opened (${modKey}2)`
           : 'Transition: open one first, with Edit on a transition in the setlist'}
         use:tutorial={'app.view-transition'}
         onclick={() => void setlistStore.show('transition')}>Transition</button
@@ -135,7 +137,7 @@
         aria-pressed={setlistStore.view === 'set'}
         aria-disabled={!setlistStore.canShowSet}
         title={setlistStore.canShowSet
-          ? 'Set: the whole set in the timeline, built from its transitions (Ctrl+3)'
+          ? `Set: the whole set in the timeline, built from its transitions (${modKey}3)`
           : 'Set: add songs to a setlist first'}
         use:tutorial={'app.view-set'}
         onclick={() => void setlistStore.show('set')}>Set</button
@@ -148,7 +150,7 @@
       class="ui-btn icon-sq"
       aria-label="Undo"
       aria-disabled={projectStore.undoStack.length === 0}
-      title={`Undo (${projectStore.undoStack.length}) — Ctrl+Z`}
+      title={`Undo (${projectStore.undoStack.length}) — ${modKey}Z`}
       use:tutorial={'timeline.history'}
       onclick={() => {
         if (projectStore.undoStack.length > 0) void projectStore.undo();
@@ -164,7 +166,7 @@
       class="ui-btn icon-sq"
       aria-label="Redo"
       aria-disabled={projectStore.redoStack.length === 0}
-      title={`Redo (${projectStore.redoStack.length}) — Ctrl+Shift+Z`}
+      title={`Redo (${projectStore.redoStack.length}) — ${modKey}Shift+Z`}
       use:tutorial={'timeline.history'}
       onclick={() => {
         if (projectStore.redoStack.length > 0) void projectStore.redo();
@@ -432,7 +434,7 @@
       type="button"
       class="ui-btn primary export-trigger"
       aria-disabled={!projectStore.snapshot}
-      title="Render & Export Mix Bundle (Ctrl+E)"
+      title={`Render & Export Mix Bundle (${modKey}E)`}
       use:tutorial={'timeline.export'}
       {...({ popovertarget: 'djmix-export-popover' } as Record<string, string>)}
     >

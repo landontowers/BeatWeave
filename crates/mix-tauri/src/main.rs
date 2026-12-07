@@ -1910,12 +1910,37 @@ fn sanitize_export_name(raw: &str) -> String {
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "mix_export".to_string() } else { cleaned }
 }
 
-fn resolve_export_dir(app: &tauri::AppHandle, script_path: Option<&Path>, safe_name: &str) -> Result<PathBuf, String> {
-    if let Some(script_parent) = script_path.and_then(Path::parent).filter(|p| !p.as_os_str().is_empty()) {
-        let candidate = script_parent.join("exports").join(safe_name);
-        if std::fs::create_dir_all(&candidate).is_ok() {
-            return Ok(candidate);
-        }
+fn resolve_export_base(
+    setlist_dir: Option<&Path>,
+    workspace_dir: &Path,
+    script_path: Option<&Path>,
+    safe_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(script_parent) =
+        script_path.and_then(Path::parent).filter(|p| !p.as_os_str().is_empty() && !p.starts_with(workspace_dir))
+    {
+        return Ok(Some(
+            mix_types::fsx::create_dir_within(script_parent, &["exports", safe_name]).map_err(|e| e.to_string())?,
+        ));
+    }
+    if let Some(set_dir) = setlist_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(Some(
+            mix_types::fsx::create_dir_within(set_dir, &["exports", safe_name]).map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(None)
+}
+
+fn resolve_export_dir(
+    app: &tauri::AppHandle,
+    v2: &v2::V2State,
+    script_path: Option<&Path>,
+    safe_name: &str,
+) -> Result<PathBuf, String> {
+    if let Some(dir) =
+        resolve_export_base(v2.current_setlist_dir().as_deref(), &v2.workspace_dir(), script_path, safe_name)?
+    {
+        return Ok(dir);
     }
     let user_base = app
         .path()
@@ -1935,10 +1960,12 @@ fn resolve_export_dir(app: &tauri::AppHandle, script_path: Option<&Path>, safe_n
 /// Works from a copy of the mix taken under the engine lock, then renders on a blocking thread:
 /// the window, playback and edits carry on meanwhile. Sends `render-progress` (0 to 1);
 /// `cancel_export` stops it.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn render_bundle(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    v2: State<'_, v2::V2State>,
     name: String,
     from_sec: Option<f64>,
     to_sec: Option<f64>,
@@ -1951,7 +1978,7 @@ async fn render_bundle(
         (mix, eng.stem_cache().clone(), eng.snapshot().ok().and_then(|s| s.script_path))
     };
     let safe_name = sanitize_export_name(&name);
-    let dir = resolve_export_dir(&app, script_path.as_deref(), &safe_name)?;
+    let dir = resolve_export_dir(&app, &v2, script_path.as_deref(), &safe_name)?;
     let opts: RenderOptions = options.into();
     let cancel = Arc::clone(&state.export_cancel);
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2349,5 +2376,30 @@ mod tests {
         assert_eq!(sorted_keys(&view["joints"][0]["transition"]), fixture_keys(&fixture, "transition"));
         assert_eq!(sorted_keys(&view["joints"][0]["variants"][0]), fixture_keys(&fixture, "transition"));
         assert_eq!(sorted_keys(&view["editing"]), fixture_keys(&fixture, "editing"));
+    }
+
+    #[test]
+    fn resolve_export_base_prefers_setlist_dir_for_workspace_scripts() {
+        let tmp = tempfile::Builder::new().prefix("djmix-export-base-").tempdir().unwrap();
+        let data_ws = tmp.path().join("data").join("workspace");
+        let set_dir = tmp.path().join("sets");
+        let standalone_dir = tmp.path().join("standalone");
+        std::fs::create_dir_all(&data_ws).unwrap();
+        std::fs::create_dir_all(&set_dir).unwrap();
+        std::fs::create_dir_all(&standalone_dir).unwrap();
+
+        // Workspace scripts export beside the open setlist, never into app-data workspace/.
+        let ws_script = data_ws.join("transition.mix");
+        let got = resolve_export_base(Some(&set_dir), &data_ws, Some(&ws_script), "friday").unwrap();
+        assert_eq!(got, Some(set_dir.join("exports").join("friday")));
+
+        // Standalone scripts export beside themselves.
+        let standalone_script = standalone_dir.join("club.mix");
+        let got = resolve_export_base(Some(&set_dir), &data_ws, Some(&standalone_script), "club").unwrap();
+        assert_eq!(got, Some(standalone_dir.join("exports").join("club")));
+
+        // Workspace script with no open setlist falls back to the OS user exports dir (`None`).
+        let got = resolve_export_base(None, &data_ws, Some(&ws_script), "scratch").unwrap();
+        assert_eq!(got, None);
     }
 }
