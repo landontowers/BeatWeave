@@ -906,6 +906,17 @@ pub async fn song_art(app: State<'_, AppState>, hash: String, path: String) -> R
     .map_err(|e| e.to_string())?
 }
 
+/// The song's art at cover size (the Now Playing card), as a `data:` URL; `None` when it has none.
+#[tauri::command]
+pub async fn song_cover(app: State<'_, AppState>, hash: String, path: String) -> Result<Option<String>, String> {
+    let cache = app.cache_dir();
+    tauri::async_runtime::spawn_blocking(move || {
+        mix_engine::song_cover_url(&cache, &hash, Path::new(&path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Opens transition `joint` (0 = first song into the second) in a working mix and returns its
 /// path, for the timeline to open.
 #[tauri::command]
@@ -994,6 +1005,28 @@ pub(crate) fn transition_save_impl(v2: &V2State, app: &dyn AppAccess, variant_na
     {
         let is_default = loaded.store.get(&saved_id).is_some_and(|t| t.is_default);
         loaded.set.entries[i].out = if is_default { JointChoice::Resolve } else { JointChoice::Transition(saved_id) };
+        // Song tempos belong to the setlist: one changed in the editor is changed here too.
+        let changed: Vec<(usize, f64)> = {
+            let songs = loaded.songs();
+            edited
+                .tempos
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &tempo)| {
+                    let e = &loaded.set.entries[i + k];
+                    let now = e.bpm.or(loaded.set.master_bpm).or(songs.song(&e.hash).map(|s| s.bpm))?;
+                    if tempo <= 0.0 || (tempo - now).abs() <= 0.005 {
+                        return None;
+                    }
+                    let name = e.file.rsplit_once('.').map_or(e.file.as_str(), |(s, _)| s);
+                    notes.push(format!("{name} now plays at {tempo:.2} BPM in this setlist (it was {now:.2})"));
+                    Some((i + k, (tempo * 1000.0).round() / 1000.0))
+                })
+                .collect()
+        };
+        for (at, tempo) in changed {
+            loaded.set.entries[at].bpm = Some(tempo);
+        }
     } else {
         notes.push("the setlist changed while editing: the transition is saved, but the setlist was left as it is".into());
     }
@@ -1181,6 +1214,30 @@ mod tests {
         let v2 = V2State::with_dir(dir.join("data"));
         let lib = FakeLibrary { entries, cache: dir.join("cache"), playing: Mutex::new(None), published: Mutex::new(Vec::new()) };
         (dir, v2, lib)
+    }
+
+    #[test]
+    fn a_tempo_changed_in_the_editor_is_carried_back_to_the_setlist() {
+        let (dir, v2, lib) = setup("tempo");
+        setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
+        let view = setlist_edit_impl(&v2, &lib, SetlistEdit::SetSongBpm { uid: 2, bpm: Some(124.0) }).unwrap();
+        assert_eq!(view.songs[1].body_bpm, Some(124.0));
+
+        // The editor ramps from A's tempo to B's; hold it at 120 instead.
+        let ws = transition_edit_impl(&v2, &lib, 0).unwrap();
+        let src = std::fs::read_to_string(&ws).unwrap();
+        assert!(src.contains("to 124.000 at"), "{src}");
+        std::fs::write(&ws, src.replace("to 124.000 at", "to 120.000 at")).unwrap();
+        let saved = transition_save_impl(&v2, &lib, None).unwrap();
+        assert_eq!(saved.notes.len(), 1, "{:?}", saved.notes);
+        assert!(saved.notes[0].contains("now plays at 120.00 BPM"), "{:?}", saved.notes);
+        assert_eq!(saved.view.songs[1].body_bpm, Some(120.0));
+        assert_eq!(saved.view.songs[0].bpm_override, None, "A's tempo did not change");
+
+        // Opened again, there is no tempo change left to make.
+        let ws = transition_edit_impl(&v2, &lib, 0).unwrap();
+        assert!(!std::fs::read_to_string(&ws).unwrap().contains("ramp tempo"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

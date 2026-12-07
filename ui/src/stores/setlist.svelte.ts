@@ -26,6 +26,9 @@ class SetlistStore {
   /** Album art thumbnails by song fingerprint: a data URL, or null for none. */
   art = $state<Record<string, string | null>>({});
   private artAsked = new Set<string>();
+  /** Larger art for the Now Playing card, by song fingerprint (null: none). */
+  covers = $state<Record<string, string | null>>({});
+  private coversAsked = new Set<string>();
 
   /** Fetches a song's art once; it lands in `art`. */
   requestArt(song: { hash: string; path: string | null }) {
@@ -35,6 +38,16 @@ class SetlistStore {
       .songArt(song.hash, song.path)
       .then((url) => (this.art[song.hash] = url))
       .catch(() => (this.art[song.hash] = null));
+  }
+
+  /** Fetches a song's cover-size art once; it lands in `covers`. */
+  requestCover(song: { hash: string; path: string | null }) {
+    if (!song.path || this.coversAsked.has(song.hash)) return;
+    this.coversAsked.add(song.hash);
+    backendIpc
+      .songCover(song.hash, song.path)
+      .then((url) => (this.covers[song.hash] = url))
+      .catch(() => (this.covers[song.hash] = null));
   }
 
   setView(view: AppView) {
@@ -243,6 +256,14 @@ class SetlistStore {
       return;
     }
     await this.playFrom(0);
+  }
+
+  /** Moves the playing (or paused) set to `sec`, and plays on from there. */
+  async seek(sec: number) {
+    if (!this.live) return;
+    projectStore.loopRange = false;
+    await projectStore.play(Math.max(0, sec), null);
+    if (projectStore.error) this.error = projectStore.error;
   }
 
   async pause() {

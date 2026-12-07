@@ -3,6 +3,7 @@
   import { formatDeckClipLabel } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
+  import { tutorial } from '../tutorials/tutorial.ts';
 
   let trenchEl = $state<HTMLDivElement | null>(null);
   let dragMode = $state<
@@ -110,6 +111,7 @@
       class="add-deck-btn"
       disabled={!projectStore.snapshot || decks.length >= 4}
       title={decks.length >= 4 ? 'Maximum 4 decks reached' : 'Add a new deck lane'}
+      use:tutorial={'timeline.add-deck'}
       onclick={() => projectStore.setDeckCount(Math.min(4, decks.length + 1))}
     >
       + Add Deck
@@ -127,6 +129,7 @@
     aria-valuemax={Math.round(maxBeats)}
     aria-valuenow={Math.round(uiStore.viewStartBeat)}
     title="Drag lens to pan freely past playhead; drag lens edges to zoom"
+    use:tutorial={'timeline.overview'}
     onpointerdown={handleTrenchPointerDown}
     onpointermove={handleTrenchPointerMove}
     onpointerup={handleTrenchPointerUp}
@@ -195,7 +198,7 @@
   </div>
 
   <!-- Right Logarithmic Zoom Pod -->
-  <div class="zoom-pod tabular">
+  <div class="zoom-pod tabular" use:tutorial={'timeline.zoom'}>
     <button
       type="button"
       class="zoom-step"

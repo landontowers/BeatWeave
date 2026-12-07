@@ -41,6 +41,8 @@
   import { formatDeckClipLabel, formatTrackDisplayName } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
+  import type { TutorialId } from '../tutorials/index.ts';
+  import { tutorial, tutorialRegions } from '../tutorials/tutorial.ts';
   import type { AstOrigin, AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
 
   const RULER_H = 26;
@@ -1696,6 +1698,26 @@
     return null;
   }
 
+  /** Tutorial mode: names the part of the ruler or tempo line at (x, y). Changes nothing. */
+  function headerRegionAt(x: number, y: number): TutorialId {
+    const width = headerCanvasEl?.clientWidth ?? 0;
+    if (width > 0 && projectStore.snapshot) {
+      const pxPerBeat = width / uiStore.visibleBeats;
+      const hit = y <= RULER_H ? cycleHit(x, y, pxPerBeat) : null;
+      if (hit === 'in' || hit === 'out') return 'timeline.loop-range';
+      if (Math.abs(x - beatToX(projectStore.cursorBeat, pxPerBeat)) <= 4) return 'timeline.playhead';
+      if (
+        y <= RULER_H &&
+        projectStore.hasValidInOut &&
+        x > beatToX(projectStore.inBeat!, pxPerBeat) &&
+        x < beatToX(projectStore.outBeat!, pxPerBeat)
+      ) {
+        return 'timeline.loop-range';
+      }
+    }
+    return y > RULER_H ? 'timeline.tempo-strip' : 'timeline.ruler';
+  }
+
   let rulerCursor = $state('pointer');
 
   async function handleHeaderPointerDown(e: PointerEvent) {
@@ -2845,18 +2867,14 @@
     }
   }
 
-  /** The keyframe of a visible lane under the pointer, if any. */
-  function keyframeAtPointer(e: MouseEvent) {
-    if (!lanesCanvasEl || !projectStore.snapshot) return null;
-    const rect = lanesCanvasEl.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const pxPerBeat = rect.width / uiStore.visibleBeats;
+  /** The nearest keyframe of a visible lane to (x, y) in lanes-canvas pixels, if any is close. */
+  function keyframeHitAt(x: number, y: number, pxPerBeat: number) {
+    if (!projectStore.snapshot) return null;
     const decks = projectStore.snapshot.compiled.decks;
     const laneH = uiStore.laneHeight;
     const idx = Math.floor(y / laneH);
     if (idx < 0 || idx >= decks.length) return null;
-    const hit = findNearestKeyframeHit(
+    return findNearestKeyframeHit(
       projectStore.snapshot.compiled.automations,
       visibleSpecs(),
       decks[idx],
@@ -2867,16 +2885,19 @@
       (b) => beatToX(b, pxPerBeat),
       valToY,
     );
+  }
+
+  /** The keyframe of a visible lane under the pointer, if any. */
+  function keyframeAtPointer(e: MouseEvent) {
+    if (!lanesCanvasEl || !projectStore.snapshot) return null;
+    const rect = lanesCanvasEl.getBoundingClientRect();
+    const hit = keyframeHitAt(e.clientX - rect.left, e.clientY - rect.top, rect.width / uiStore.visibleBeats);
     return hit?.kf.origin ? hit : null;
   }
 
-  /** The song clip under the pointer, if any. */
-  function placementAtPointer(e: MouseEvent): TrackPlacement | null {
-    if (!lanesCanvasEl || !projectStore.snapshot) return null;
-    const rect = lanesCanvasEl.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const pxPerBeat = rect.width / uiStore.visibleBeats;
+  /** The song clip at (x, y) in lanes-canvas pixels, if any. */
+  function placementAt(x: number, y: number, pxPerBeat: number): TrackPlacement | null {
+    if (!projectStore.snapshot) return null;
     const decks = projectStore.snapshot.compiled.decks;
     const laneH = uiStore.laneHeight;
     const idx = Math.floor(y / laneH);
@@ -2889,6 +2910,93 @@
         return x >= x0 && x <= x0 + p.duration_beats * pxPerBeat;
       }) ?? null
     );
+  }
+
+  /** The song clip under the pointer, if any. */
+  function placementAtPointer(e: MouseEvent): TrackPlacement | null {
+    if (!lanesCanvasEl || !projectStore.snapshot) return null;
+    const rect = lanesCanvasEl.getBoundingClientRect();
+    return placementAt(e.clientX - rect.left, e.clientY - rect.top, rect.width / uiStore.visibleBeats);
+  }
+
+  /**
+   * Tutorial mode: names the part of the lanes at (x, y), in lanes-canvas pixels. It asks the
+   * same hit tests as the pointer handlers, in the same order as a press would, and changes
+   * nothing, so hovering never affects dragging or selection.
+   */
+  function tutorialRegionAt(x: number, y: number): TutorialId | null {
+    const snap = projectStore.snapshot;
+    const width = lanesCanvasEl?.clientWidth ?? 0;
+    if (!snap || width <= 0) return null;
+    const pxPerBeat = width / uiStore.visibleBeats;
+    const decks = snap.compiled.decks;
+    const placements = snap.compiled.placements;
+    const laneH = uiStore.laneHeight;
+    const idx = Math.floor(y / laneH);
+    const inLane = idx >= 0 && idx < decks.length;
+    const specs = visibleSpecs();
+
+    // Effect points and the lines between them sit on top of everything else.
+    if (keyframeHitAt(x, y, pxPerBeat)) return 'timeline.keyframe';
+    if (inLane) {
+      for (const spec of specs) {
+        const track = snap.compiled.automations.find((a) => spec.matches(a.target, decks[idx]));
+        if (!track) continue;
+        for (let i = 0; i + 1 < track.keyframes.length; i++) {
+          if (!isSegmentConnected(track, i)) continue;
+          const k0 = track.keyframes[i];
+          const k1 = track.keyframes[i + 1];
+          if (distToCurve(x, y, spec, idx * laneH, laneH, k0, k1, pxPerBeat) < 9) {
+            return 'timeline.effect-curve';
+          }
+        }
+      }
+    }
+    if (hitDeckBoundary(y, decks.length, laneH) !== null) return 'timeline.deck-resize';
+    if (!inLane) return null;
+    if (Math.abs(x - beatToX(projectStore.cursorBeat, pxPerBeat)) <= 3) return 'timeline.playhead';
+
+    const deckId = decks[idx];
+    const rawBeat = xToBeat(x, pxPerBeat);
+    // With an effect selected, a click where it can start draws it, even over a song.
+    if (projectStore.activeManipulation !== 'all' && !projectStore.loopSelectMode) {
+      const spec = specs[0];
+      const existing = spec
+        ? snap.compiled.automations.find((a) => spec.matches(a.target, deckId))
+        : undefined;
+      if (
+        spec &&
+        canDrawInitialPoints(spec.kind, existing, placements, deckId, rawBeat, uiStore.totalBeats())
+      ) {
+        return 'timeline.effect-draw';
+      }
+    }
+
+    const p = placementAt(x, y, pxPerBeat);
+    if (!p) return 'timeline.lane';
+    const loop = projectStore.loopRegion;
+    if (
+      loop &&
+      loop.placementId === p.id &&
+      x >= beatToX(loop.startBeat, pxPerBeat) - 8 &&
+      x <= beatToX(loop.endBeat, pxPerBeat) + 8
+    ) {
+      return 'timeline.clip-loop';
+    }
+    if (findHitSplitSeam(placements, deckId, x, (b) => beatToX(b, pxPerBeat))) {
+      return 'timeline.split-seam';
+    }
+    const x0 = beatToX(p.set_start_beat, pxPerBeat);
+    const x1 = x0 + p.duration_beats * pxPerBeat;
+    if (Math.abs(x - x0) < 8 || Math.abs(x - x1) < 8) return 'timeline.clip-edge';
+    // Another deck's song playing at this beat too: the two songs' transition.
+    const overlapped = placements.some(
+      (q) =>
+        q.deck !== p.deck &&
+        rawBeat > q.set_start_beat &&
+        rawBeat < q.set_start_beat + q.duration_beats,
+    );
+    return overlapped ? 'timeline.overlap' : 'timeline.clip';
   }
 
   async function deleteKeyframe(hit: NonNullable<ReturnType<typeof keyframeAtPointer>>) {
@@ -3136,8 +3244,8 @@
   <!-- Pinned 48px Header Strip: 104px Gutter + Sticky Ruler (26px) + Master Tempo Strip (22px) -->
   <div class="header-strip">
     <div class="gutter-stack tabular">
-      <div class="gutter-ruler">BAR.BEAT</div>
-      <div class="gutter-tempo">
+      <div class="gutter-ruler" use:tutorial={'timeline.ruler'}>BAR.BEAT</div>
+      <div class="gutter-tempo" use:tutorial={'timeline.tempo-strip'}>
         <span>BPM</span>
         <span class="mode-tag">
           {projectStore.snapshot?.compiled.tempo_mode === 'Manual' ? 'Man' : 'Auto'}
@@ -3155,6 +3263,7 @@
       onpointerup={handleHeaderPointerUp}
       onpointerleave={() => (uiStore.hoverBeat = null)}
       ondblclick={() => projectStore.clearInOutRange()}
+      use:tutorialRegions={headerRegionAt}
     ></canvas>
   </div>
 
@@ -3180,6 +3289,7 @@
         ondragover={handleLibraryDragOver}
         ondragleave={() => (dropInsertTarget = null)}
         ondrop={handleLibraryDrop}
+        use:tutorialRegions={tutorialRegionAt}
       ></canvas>
       <canvas bind:this={overlayCanvasEl} class="lanes-overlay-canvas" aria-hidden="true"></canvas>
 
@@ -3188,10 +3298,10 @@
           <h2>DjMixScripter</h2>
           <p>Create a new mix script or open an existing <code>.mix</code> file to begin arranging.</p>
           <div class="onboarding-actions">
-            <button type="button" class="ui-btn primary" onclick={handleColdNew}>
+            <button type="button" class="ui-btn primary" use:tutorial={'timeline.new'} onclick={handleColdNew}>
               Create New .mix
             </button>
-            <button type="button" class="ui-btn" onclick={handleColdOpen}>
+            <button type="button" class="ui-btn" use:tutorial={'timeline.open'} onclick={handleColdOpen}>
               Open Existing .mix
             </button>
           </div>
@@ -3222,6 +3332,7 @@
         title={n === 1
           ? `Paste the copied song on Deck ${clipMenu.paste.deck} here`
           : `Paste the copied songs here, the first on Deck ${clipMenu.paste.deck}; the others keep their spacing and decks relative to it`}
+        use:tutorial={'timeline.menu-clipboard'}
         onclick={() => runClipMenu('paste-here')}
       >
         <span>Paste here</span>
@@ -3249,6 +3360,7 @@
         title={menuSplitCount === 0
           ? 'Move the playhead inside a selected song to split it there'
           : 'Split the selected song(s) under the playhead; effects go with their part'}
+        use:tutorial={'timeline.menu-split'}
         onclick={() => runClipMenu('split')}
       >
         <span>{menuSplitCount > 1 ? `Split ${menuSplitCount} songs at playhead` : 'Split at playhead'}</span>
@@ -3263,6 +3375,7 @@
           : joinsSplits
             ? 'Join the touching parts of a split song back into one clip, keeping its effects editable'
             : 'Render the selected songs, as they sound with their effects, into one new file that replaces them'}
+        use:tutorial={'timeline.menu-combine'}
         onclick={() => runClipMenu('combine')}
       >
         <span>{count > 2 ? `Combine ${count} clips` : 'Combine clips'}</span>
@@ -3275,6 +3388,7 @@
         type="button"
         role="menuitem"
         title="Copy the selected song(s) with their effects"
+        use:tutorial={'timeline.menu-clipboard'}
         onclick={() => runClipMenu('copy')}
       >
         <span>{count === 1 ? 'Copy' : `Copy ${count} songs`}</span>
@@ -3284,6 +3398,7 @@
         type="button"
         role="menuitem"
         title="Copy the selected song(s) with their effects, then remove them"
+        use:tutorial={'timeline.menu-clipboard'}
         onclick={() => runClipMenu('cut')}
       >
         <span>{count === 1 ? 'Cut' : `Cut ${count} songs`}</span>
@@ -3296,6 +3411,7 @@
         title={projectStore.clipboard.length === 0
           ? 'Copy a song first'
           : 'Paste the copied song(s) at the playhead, on their own decks where free'}
+        use:tutorial={'timeline.menu-clipboard'}
         onclick={() => runClipMenu('paste')}
       >
         <span>Paste at playhead</span>
@@ -3308,6 +3424,7 @@
           type="button"
           role="menuitem"
           title="Pick a Library song to play right after this one; later songs move back to make room"
+          use:tutorial={'timeline.menu-insert'}
           onclick={() => pickLibrarySongFor('insert', only)}
         >
           <span>Insert song after…</span>
@@ -3320,6 +3437,7 @@
           title={(only.origin?.template_call_id ?? null) !== null
             ? 'This song is played from a template: unroll the template first'
             : "Pick a Library song to take this song's place; this song's effects are removed"}
+          use:tutorial={'timeline.menu-replace'}
           onclick={() => pickLibrarySongFor('replace', only)}
         >
           <span>Replace with…</span>
@@ -3327,7 +3445,13 @@
         </button>
       {/if}
       <div class="clip-menu-sep" role="separator"></div>
-      <button type="button" role="menuitem" class="danger" onclick={() => runClipMenu('delete')}>
+      <button
+        type="button"
+        role="menuitem"
+        class="danger"
+        use:tutorial={'timeline.menu-delete'}
+        onclick={() => runClipMenu('delete')}
+      >
         <span>{count === 1 ? 'Delete song' : `Delete ${count} songs`}</span>
         <span class="clip-menu-hint">Del</span>
       </button>

@@ -4,6 +4,7 @@
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { setlistStore } from '../stores/setlist.svelte';
+  import { tutorial } from '../tutorials/tutorial.ts';
 
   let exportName = $state('mix_export');
   let exportScope = $state<'full' | 'range'>('full');
@@ -117,6 +118,22 @@
   }
 </script>
 
+{#snippet tutorialToggle()}
+  <button
+    type="button"
+    class="tut-toggle"
+    class:on={uiStore.tutorialMode}
+    aria-pressed={uiStore.tutorialMode}
+    aria-label="Tutorials"
+    title={uiStore.tutorialMode ? 'Tutorials on: point at anything to learn about it (?)' : 'Tutorials (?)'}
+    use:tutorial={'app.tutorials'}
+    onclick={() => uiStore.setTutorialMode(!uiStore.tutorialMode)}
+  >
+    <span class="tut-mark" aria-hidden="true">?</span>
+    {#if uiStore.tutorialMode}<span class="tut-word">Tutorials</span>{/if}
+  </button>
+{/snippet}
+
 <header class="topbar" role="toolbar" aria-label="Mix transport and project actions">
   <!-- Left Cluster: Project & Undo/Redo -->
   <div class="cluster" role="group" aria-label="Project and history">
@@ -126,6 +143,7 @@
         class="seg-btn"
         aria-pressed={setlistStore.view === 'setlist'}
         title="Setlist: songs in order and the transitions between them"
+        use:tutorial={'app.view-setlist'}
         onclick={() => setlistStore.setView('setlist')}>Setlist</button
       >
       <button
@@ -133,20 +151,22 @@
         class="seg-btn"
         aria-pressed={setlistStore.view === 'timeline'}
         title="Timeline: play the set, edit a transition, or work on a .mix"
+        use:tutorial={'app.view-timeline'}
         onclick={() => setlistStore.setView('timeline')}>Timeline</button
       >
     </div>
     {#if setlistStore.view === 'timeline'}
     <span class="sep" role="separator" aria-orientation="vertical"></span>
-    <button type="button" class="ui-btn" title="New .mix project (Ctrl+N)" onclick={handleNew}>
+    <button type="button" class="ui-btn" title="New .mix project (Ctrl+N)" use:tutorial={'timeline.new'} onclick={handleNew}>
       New
     </button>
-    <button type="button" class="ui-btn" title="Open .mix project (Ctrl+O)" onclick={handleOpen}>
+    <button type="button" class="ui-btn" title="Open .mix project (Ctrl+O)" use:tutorial={'timeline.open'} onclick={handleOpen}>
       Open
     </button>
     <span
       class="project-pill tabular"
       title={projectStore.snapshot?.script_path ?? 'Create or open a .mix script'}
+      use:tutorial={'timeline.project'}
     >
       {projectBasename()}
     </span>
@@ -157,6 +177,7 @@
       aria-label="Undo"
       aria-disabled={projectStore.undoStack.length === 0}
       title={`Undo (${projectStore.undoStack.length}) — Ctrl+Z`}
+      use:tutorial={'timeline.history'}
       onclick={() => {
         if (projectStore.undoStack.length > 0) void projectStore.undo();
       }}
@@ -172,6 +193,7 @@
       aria-label="Redo"
       aria-disabled={projectStore.redoStack.length === 0}
       title={`Redo (${projectStore.redoStack.length}) — Ctrl+Shift+Z`}
+      use:tutorial={'timeline.history'}
       onclick={() => {
         if (projectStore.redoStack.length > 0) void projectStore.redo();
       }}
@@ -193,6 +215,7 @@
       aria-label="Skip to mix start"
       aria-disabled={!projectStore.snapshot}
       title="Skip to Mix Start (Home)"
+      use:tutorial={'timeline.skip-ends'}
       onclick={() => {
         if (projectStore.snapshot) void projectStore.skipToMixStart();
       }}
@@ -207,6 +230,7 @@
       aria-label="Skip to previous song boundary"
       aria-disabled={!projectStore.snapshot}
       title="Skip Back — Song Start / Previous ([)"
+      use:tutorial={'timeline.skip-song'}
       onclick={() => {
         if (projectStore.snapshot) void projectStore.skipPrevSong();
       }}
@@ -221,6 +245,7 @@
       class="ui-btn primary play-fixed"
       aria-disabled={!projectStore.snapshot}
       title="Play / Pause (Space)"
+      use:tutorial={'timeline.play'}
       onclick={() => {
         if (projectStore.snapshot) void projectStore.togglePlayPause();
       }}
@@ -250,6 +275,7 @@
       aria-label="Stop playback"
       aria-disabled={!projectStore.isPlaying && !projectStore.isPaused}
       title="Stop Playback (Shift+Space)"
+      use:tutorial={'timeline.stop'}
       onclick={() => {
         if (projectStore.isPlaying || projectStore.isPaused) void projectStore.stop();
       }}
@@ -265,6 +291,7 @@
       aria-label="Skip to next song boundary"
       aria-disabled={!projectStore.snapshot}
       title="Skip Forward — Song End / Next (])"
+      use:tutorial={'timeline.skip-song'}
       onclick={() => {
         if (projectStore.snapshot) void projectStore.skipNextSong();
       }}
@@ -279,6 +306,7 @@
       aria-label="Skip to mix end"
       aria-disabled={!projectStore.snapshot}
       title="Skip to Mix End (End)"
+      use:tutorial={'timeline.skip-ends'}
       onclick={() => {
         if (projectStore.snapshot) void projectStore.skipToMixEnd();
       }}
@@ -289,15 +317,16 @@
     </button>
 
     <div class="lcd tabular" aria-label="Playback position and current tempo">
-      <span class="lcd-cell time" title={`${projectStore.cursorSec.toFixed(2)}s`}>
+      <span class="lcd-cell time" title={`${projectStore.cursorSec.toFixed(2)}s`} use:tutorial={'timeline.position'}>
         {formatTimecode(projectStore.cursorSec)}
       </span>
-      <span class="lcd-cell bar" title={`Beat ${projectStore.cursorBeat.toFixed(2)}`}>
+      <span class="lcd-cell bar" title={`Beat ${projectStore.cursorBeat.toFixed(2)}`} use:tutorial={'timeline.position'}>
         {formatBarBeat(projectStore.cursorBeat)}
       </span>
       <div
         class="lcd-cell bpm"
         title={`Master default BPM: ${masterBpm.toFixed(2)} (Playhead: ${projectStore.currentBpm.toFixed(1)} BPM)`}
+        use:tutorial={'timeline.master-bpm'}
       >
         <button
           type="button"
@@ -358,7 +387,7 @@
           +
         </button>
         {#if projectStore.snapshot && Math.abs(projectStore.currentBpm - masterBpm) >= 0.05}
-          <span class="lcd-live tabular" title="Current playhead BPM">
+          <span class="lcd-live tabular" title="Current playhead BPM" use:tutorial={'timeline.live-bpm'}>
             &rarr;{projectStore.currentBpm.toFixed(1)}{tempoRampArrow()}
           </span>
         {/if}
@@ -373,6 +402,7 @@
       class="ui-btn"
       aria-pressed={projectStore.clickTrack}
       title="Toggle metronome click track"
+      use:tutorial={'timeline.click'}
       onclick={() => projectStore.toggleClickTrack()}
     >
       Click
@@ -382,6 +412,7 @@
       class="ui-btn"
       aria-pressed={projectStore.loopRange}
       title="Loop playback across In–Out range or full mix (L)"
+      use:tutorial={'timeline.loop'}
       onclick={() => projectStore.toggleLoop()}
     >
       Loop
@@ -391,6 +422,7 @@
       class="ui-btn"
       aria-pressed={uiStore.followPlayhead}
       title="Follow playhead during playback (F — auto-off on manual scroll)"
+      use:tutorial={'timeline.follow'}
       onclick={() => (uiStore.followPlayhead = !uiStore.followPlayhead)}
     >
       Follow
@@ -400,6 +432,7 @@
       class="ui-btn"
       aria-pressed={uiStore.rippleActive}
       title="Ripple Sync: hold Ctrl while dragging (or toggle here) to shift all songs starting after the dragged song"
+      use:tutorial={'timeline.ripple'}
       onclick={() => (uiStore.rippleDrag = !uiStore.rippleDrag)}
     >
       Ripple
@@ -413,6 +446,7 @@
       class="ui-btn icon-sq settings-trigger"
       aria-label="Project settings and analysis cache"
       title="Project Settings & Cache"
+      use:tutorial={'timeline.settings'}
       {...({ popovertarget: 'djmix-settings-popover' } as Record<string, string>)}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
@@ -427,11 +461,18 @@
       class="ui-btn primary export-trigger"
       aria-disabled={!projectStore.snapshot}
       title="Render & Export Mix Bundle (Ctrl+E)"
+      use:tutorial={'timeline.export'}
       {...({ popovertarget: 'djmix-export-popover' } as Record<string, string>)}
     >
       {projectStore.isExporting ? 'Exporting…' : 'Export…'}
     </button>
+    <span class="sep" role="separator" aria-orientation="vertical"></span>
+    {@render tutorialToggle()}
   </div>
+  {/if}
+
+  {#if setlistStore.view !== 'timeline'}
+    <div class="cluster">{@render tutorialToggle()}</div>
   {/if}
 </header>
 
@@ -450,19 +491,19 @@
   <div class="pop-header">
     <span>Project &amp; Analysis Cache</span>
   </div>
-  <div class="pop-row">
+  <div class="pop-row" use:tutorial={'timeline.settings'}>
     <span>Sample Rate</span>
     <span class="badge tabular">
       {projectStore.snapshot ? `${(projectStore.snapshot.compiled.sample_rate / 1000).toFixed(1)} kHz` : '—'}
     </span>
   </div>
-  <div class="pop-row">
+  <div class="pop-row" use:tutorial={'timeline.settings'}>
     <span>Target Loudness</span>
     <span class="badge tabular">
       {projectStore.snapshot ? `${projectStore.snapshot.compiled.target_lufs.toFixed(1)} LUFS` : '—'}
     </span>
   </div>
-  <div class="pop-row">
+  <div class="pop-row" use:tutorial={'timeline.settings'}>
     <span>True-Peak Ceiling</span>
     <span class="badge tabular">
       {projectStore.snapshot ? `${projectStore.snapshot.compiled.true_peak_ceiling_db.toFixed(1)} dBTP` : '—'}
@@ -472,6 +513,7 @@
     <button
       type="button"
       class="ui-btn full-w"
+      use:tutorial={'timeline.clear-range'}
       onclick={() => projectStore.clearInOutRange()}
     >
       Clear In–Out Range ({projectStore.inBeat!.toFixed(1)}b–{projectStore.outBeat!.toFixed(1)}b)
@@ -481,6 +523,7 @@
     type="button"
     class="ui-btn full-w"
     title="Delete cached track beatmarkers, peaks, and metadata JSON files"
+    use:tutorial={'timeline.clear-cache'}
     onclick={() => projectStore.clearCache()}
   >
     Clear Track Analysis Cache
@@ -508,7 +551,7 @@
     <span>Render &amp; Export</span>
     <span class="badge tabular">24-bit FLAC</span>
   </div>
-  <label class="pop-row">
+  <label class="pop-row" use:tutorial={'timeline.export-name'}>
     <span>Bundle</span>
     <input
       type="text"
@@ -517,7 +560,7 @@
       placeholder="export_folder"
     />
   </label>
-  <div class="seg-group" role="group" aria-label="Export scope">
+  <div class="seg-group" role="group" aria-label="Export scope" use:tutorial={'timeline.export-scope'}>
     <button
       type="button"
       class="seg-btn"
@@ -541,7 +584,7 @@
         : 'In–Out Range'}
     </button>
   </div>
-  <label class="check-line">
+  <label class="check-line" use:tutorial={'timeline.export-cue'}>
     <input type="checkbox" bind:checked={includeCue} />
     <span>Include .cue sheet + Tracklist (.json / .txt)</span>
   </label>
@@ -549,6 +592,7 @@
     type="button"
     class="ui-btn primary full-w"
     disabled={!projectStore.snapshot || projectStore.isExporting}
+    use:tutorial={'timeline.export-start'}
     onclick={handleStartExport}
   >
     {projectStore.isExporting ? 'Rendering 24-bit FLAC…' : 'Start Export'}
@@ -556,6 +600,49 @@
 </div>
 
 <style>
+  /* Tutorials switch: quiet when off, accent-filled with its name when on. */
+  .tut-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    min-width: 24px;
+    padding: 0 6px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .tut-toggle:hover {
+    color: var(--text-primary);
+    border-color: var(--text-muted);
+  }
+
+  .tut-toggle:focus-visible {
+    outline: 1px solid var(--border-focus);
+    outline-offset: 1px;
+  }
+
+  .tut-mark {
+    font-weight: 700;
+    font-size: 12px;
+    line-height: 1;
+  }
+
+  .tut-toggle.on {
+    padding: 0 9px 0 7px;
+    border-color: var(--accent-bright);
+    background: color-mix(in srgb, var(--accent-bright) 18%, transparent);
+    color: var(--text-primary);
+  }
+
+  .tut-toggle.on .tut-mark {
+    color: var(--accent-bright);
+  }
+
   .topbar {
     height: 40px;
     flex-shrink: 0;

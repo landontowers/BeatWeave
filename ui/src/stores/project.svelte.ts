@@ -82,6 +82,9 @@ class ProjectStore {
     failed: 0,
     stem_splitting: null,
     stem_queued: 0,
+    folders: [],
+    crates: [],
+    song_folders: {},
   });
 
   private cursorTimer: number | null = null;
@@ -218,18 +221,24 @@ class ProjectStore {
     this.unlistenLibrary = null;
   }
 
-  async importLibraryPaths(paths: string[]) {
+  /**
+   * Imports files and folders into library folder `folder` (the top level when null). Songs the
+   * library already has, at any path, are not added again.
+   */
+  async importLibraryPaths(paths: string[], folder: string | null = null) {
     if (paths.length === 0) return;
     this.error = null;
     try {
-      const prevTotal = this.library.total;
-      const snap = await backendIpc.importLibraryPaths(paths);
+      const { snapshot: snap, report } = await backendIpc.importLibraryPaths(paths, folder);
       this.library = snap;
-      const added = Math.max(0, snap.total - prevTotal);
-      this.statusMessage =
-        snap.pending > 0
-          ? `Imported ${added || paths.length} track(s); analyzing ${snap.pending} in background`
-          : `Library ready (${snap.total} track(s))`;
+      const parts = [`Imported ${report.added} song(s)`];
+      if (report.relocated > 0) parts.push(`found ${report.relocated} moved song(s) at their new place`);
+      if (report.duplicates.length > 0) {
+        parts.push(`skipped ${report.duplicates.length} already in the library`);
+        console.info('Skipped duplicates:\n' + report.duplicates.join('\n'));
+      }
+      if (snap.pending > 0) parts.push(`analyzing ${snap.pending} in the background`);
+      this.statusMessage = parts.join('; ');
     } catch (e) {
       this.error = String(e);
     }
@@ -990,10 +999,13 @@ class ProjectStore {
       const snap = await backendIpc.setTempoMode(manualBpm);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
+      const scripted = (text: string) => (text.match(/^\s*(ramp|set)\s+tempo\b/gm) ?? []).length;
+      const dropped = scripted(prev) - scripted(snap.script_text);
       this.statusMessage =
-        manualBpm !== null
+        (manualBpm !== null
           ? `Manual tempo lock: ${manualBpm.toFixed(1)} BPM (auto crossfade off)`
-          : 'Auto tempo crossfade enabled';
+          : 'Auto tempo crossfade enabled') +
+        (dropped > 0 ? ` · removed ${dropped} scripted tempo change${dropped === 1 ? '' : 's'} (Ctrl+Z to undo)` : '');
     } catch (e) {
       this.error = String(e);
     }

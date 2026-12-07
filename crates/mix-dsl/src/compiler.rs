@@ -389,14 +389,51 @@ pub fn compile_script(
     }
 
     // Ensure all automation keyframes are sorted by sample time
+    let blocks: Vec<(usize, usize)> = timeline_stmts
+        .iter()
+        .filter(|s| matches!(s.node, TimelineStmt::At(_)))
+        .map(|s| (s.span.start, s.span.end))
+        .collect();
     for mut track in auto_map.into_values() {
         track
             .keyframes
             .sort_by_key(|k| k.time.sample);
+        if track.target.is_contained_effect() {
+            disconnect_across_scopes(&mut track.keyframes, &blocks);
+        }
         mix.automations.push(track);
     }
 
     Ok(mix)
+}
+
+/// Where an effect keyframe was written: the song whose `play` block holds it, the template
+/// call that made it, and the top-level `at` block (by its byte span) it sits in.
+type EffectScope = (Option<u64>, Option<u64>, Option<(usize, usize)>);
+
+fn effect_scope(origin: &AstOrigin, blocks: &[(usize, usize)]) -> EffectScope {
+    let block = if origin.template_call_id.is_some() {
+        None
+    } else {
+        blocks.iter().copied().find(|&(a, b)| a <= origin.byte_start && origin.byte_start < b)
+    };
+    (origin.song, origin.template_call_id, block)
+}
+
+/// An effect belongs to the song or transition that wrote it, so its curve never runs on into
+/// the next keyframe of the same lane written somewhere else. Without this two `set` mutes in
+/// one transition joined the next transition's mutes on that deck, holding the stem silent for
+/// every song in between.
+fn disconnect_across_scopes(keyframes: &mut [Keyframe], blocks: &[(usize, usize)]) {
+    for i in 1..keyframes.len() {
+        let (Some(a), Some(b)) = (&keyframes[i - 1].origin, &keyframes[i].origin) else {
+            continue;
+        };
+        if effect_scope(a, blocks) != effect_scope(b, blocks) {
+            keyframes[i - 1].connect_next = false;
+            keyframes[i].connect_prev = false;
+        }
+    }
 }
 
 /// `(start_beat, end_beat, start_bpm, end_bpm, curve)`.
@@ -1403,6 +1440,39 @@ mod tests {
         assert!((mix.tempo_map.bpm_at_beat(64.0) - 126.0).abs() < 1e-6);
         assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckFader { deck: "B".into() }));
         assert!(mix.automations.iter().any(|a| a.target == ParamTarget::DeckEq { deck: "A".into(), band: EqBand::Low }));
+    }
+
+    #[test]
+    fn set_mutes_in_one_transition_end_there_and_do_not_join_the_next() {
+        let src = r#"
+            set { sample_rate = 48000 initial_bpm = 120.0 }
+            track t1 "a.flac" { bpm = 120.0 }
+            timeline {
+                play t1 on deck A at 0b { duration = 512b }
+                at 0b {
+                    set deck[A].stem.drums = 0% at 0b
+                    set deck[A].stem.drums = 0% at 32b
+                }
+                at 256b {
+                    set deck[A].stem.drums = 0% at 256b
+                    set deck[A].stem.drums = 0% at 288b
+                }
+                set deck[A].fader = 50% at 300b
+                set deck[A].fader = 50% at 400b
+            }
+        "#;
+        let ast = parse_script(src).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+        let track = |t: ParamTarget| mix.automations.iter().find(|a| a.target == t).unwrap();
+        let at = |beat: f64| (beat * 24_000.0) as u64; // 120 bpm at 48 kHz
+        let drums = track(ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Drums });
+        assert_eq!(drums.evaluate_at_sample(at(16.0)), 0.0, "muted inside its transition");
+        assert_eq!(drums.evaluate_at_sample(at(100.0)), 1.0, "back after it, not held to the next one");
+        assert_eq!(drums.evaluate_at_sample(at(270.0)), 0.0);
+        assert_eq!(drums.evaluate_at_sample(at(300.0)), 1.0);
+        // Two sets written in the same place still join.
+        let fader = track(ParamTarget::DeckFader { deck: "A".into() });
+        assert_eq!(fader.evaluate_at_sample(at(350.0)), 0.5);
     }
 
     #[test]

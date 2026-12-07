@@ -81,6 +81,11 @@ they need nothing in `examples/` or `songs/`.
 
 ## User Guide
 
+**Tutorials.** New to the app? Turn on **Tutorials** with the **?** button at the right of the top
+bar (or press `?`). Then point at any button, panel or lane: a small card follows the pointer
+and says what it does, how to use it, and what any DJ terms mean. Tutorials are on at first
+launch; the same button turns them off. With the keyboard, tabbing to a control shows its card.
+
 ### 0. Setlists and saved transitions (v2, in progress)
 
 The **Setlist | Timeline** switch at the left of the top bar picks the screen. The setlist
@@ -100,6 +105,10 @@ transition.
   beside it), with the title and artist beside the art. A small letter on the art is its deck.
   The transition into the next song sits between the two, with its picker, **Edit** and **⋯**.
 - **Add songs:** drag them from the library panel on the right, or double-click them.
+  Each song shows its BPM, key (Camelot), length and loudness (LUFS). Click a column heading
+  to sort by it (again to reverse, a third time for the usual order). The search box also
+  matches a key (`8A`) or a tempo (`128`). Drag the panel's left edge to resize it; wider
+  shows more columns, and double-clicking the edge resets it.
   **⇄** beside a song's art, then a click on a library song, swaps it. **×** removes it. Its
   transitions stay in the library.
 - **Reorder:** drag a song. Drag a **transition** to move it together with its two songs; hold
@@ -139,6 +148,12 @@ transition.
   next song are heard when the set gets there. The song playing and the next one are locked
   (marked *Playing now* and *Up next*), but the transition into the next song can still be
   switched until it starts. **Edit** on a transition needs the set stopped.
+- While the set plays, the song playing grows into a **Now Playing** card. It shows the song's
+  cover, its tempo and deck, and a seek bar. Striped parts of the bar are where it mixes in and
+  out. Click the bar to play from there, or use **←**/**→** for 5 s jumps (with **Shift**, 30 s).
+  Previous goes back to the song's start; press it again near the start for the song before.
+  Next skips to the transition into the next song. Below that, **Up next** shows the next song,
+  how long until it comes in, and which transition brings it in.
 - **Timeline** opens the whole set in the timeline, to look at it.
 - **Export…** renders the set as it plays now to a 24-bit FLAC in `exports/<name>/` beside the
   setlist file. With **CUE sheet and tracklist** on (the default), it also writes a `.cue` and a
@@ -154,9 +169,27 @@ transition.
 
 - **Create or open a mix:** Click **New** (`Ctrl/Cmd+N`) or **Open** (`Ctrl/Cmd+O`) in the top bar to create or load a `.mix` script. DjMixScripter automatically remembers and reopens your last project on launch.
 - **Import audio into the Library:** Open the **Library** tab in the left Console Dock (`B` toggles dock collapse):
-  - **+ Files** imports one or more `.flac` files.
-  - **+ Folder** recursively scans a folder for `.flac` tracks.
+  - **+ Files** imports one or more `.flac` files into the selected library folder.
+  - **+ Folder** recursively scans a folder for `.flac` tracks. It comes in as a library folder
+    of the same name, its subfolders as folders inside it.
+  - The Library holds each song once, recognised by its audio fingerprint: a file it already
+    has at another path is skipped (the status bar says how many). If the old copy's file is
+    gone, the song moves to the new path instead, keeping its folder, crates and analysis.
   - Imported tracks are analyzed in the background for **BPM**, **first downbeat**, **musical key**, **integrated loudness (LUFS)**, and dual-band waveform peaks, then cached locally on disk. Several tracks are analyzed at once (about 1 s per track in a release build). You can quit at any time: finished tracks are kept and the rest resume on the next launch.
+- **Folders and crates** (**Folders & crates** in the Library tab, and on the setlist screen's
+  library panel). Both are saved with the library (`library/organization.json` in the cache
+  folder) and leave the files on disk where they are.
+  - **Folders** nest, and each song is in exactly one folder or in none (**Not in a folder**).
+    Click a folder to list its songs, its subfolders' included. **+** makes a folder (inside
+    the selected one), a double-click (or `F2`) renames it, and **×** deletes it: its songs and
+    folders move up a level, and no song leaves the library. Drag songs onto a folder to move
+    them into it, or onto **Not in a folder**. Drag a folder onto another to nest it, or onto
+    the **Folders** heading to bring it back to the top level. A library from before folders
+    starts with one folder per folder its songs are in on disk.
+  - **Crates** are named lists of songs. A song can be in any number of crates. Drag songs onto
+    a crate to add them; while a crate is shown, a song's **×** takes it out of that crate only.
+    Deleting a crate keeps its songs in the library. Removing a song from the library takes it
+    out of its folder and every crate.
 - **Browse, search, & place on decks:**
   - Filter tracks by title, artist, BPM, or key, and sort by **A-Z**, **BPM**, or **Key**. The Library header and search bar stay pinned while you scroll through your track list.
   - Set **Target Deck** (`A`–`D`) and click **+** on any track (or click **+** inside a deck header) to append it cleanly at the next measure boundary, or **drag & drop** a track straight onto any deck lane at the exact beat you want.
@@ -287,6 +320,7 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 
 | Action | Shortcut |
 | :--- | :--- |
+| Turn Tutorials On / Off | `?` |
 | Play / Pause | `Space` |
 | Stop Playback | `Shift+Space` |
 | Skip to Start / End of Mix | `Home` / `End` |

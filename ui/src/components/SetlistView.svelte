@@ -1,9 +1,23 @@
 <script lang="ts">
+  import { tutorial } from '../tutorials/tutorial.ts';
   import { open, save } from '@tauri-apps/plugin-dialog';
   import type { LibraryEntry, SetlistJoint, SetlistSong } from '../ipc/types';
   import { projectStore } from '../stores/project.svelte';
   import { runAround, type LiveZone } from '../lib/setlistMoves';
   import { setlistStore } from '../stores/setlist.svelte';
+  import { libraryStore } from '../stores/library.svelte';
+  import { folderPath } from '../lib/libraryOrg';
+  import {
+    LIBRARY_WIDTH,
+    clampLibraryWidth,
+    matchesSearch,
+    nextSort,
+    sortLibrary,
+    type LibrarySort,
+    type LibrarySortKey,
+  } from '../lib/libraryColumns';
+  import LibraryTree from './LibraryTree.svelte';
+  import NowPlaying from './NowPlaying.svelte';
 
   const TRACK_MIME = 'application/x-djmix-track-path';
   const RANGE_MIME = 'application/x-djmix-set-range';
@@ -51,11 +65,6 @@
 
   function lockedShort(z: LiveZone): string {
     return z === 'armed' ? 'Up next' : z === 'played' ? 'Played' : 'Playing';
-  }
-
-  function progress(s: SetlistSong): number {
-    if (s.duration_beats <= 0) return 0;
-    return Math.min(1, Math.max(0, (projectStore.cursorBeat - s.start_beat) / s.duration_beats));
   }
 
   function clock(sec: number): string {
@@ -121,6 +130,32 @@
       return;
     }
     if (value !== view.master_bpm) void setlistStore.edit({ kind: 'set_master_bpm', bpm: value });
+  }
+
+  // ---- A song's tempo in this setlist
+
+  let bpmEditing = $state<number | null>(null);
+  let bpmDraft = $state('');
+
+  function startSongBpm(song: { uid: number; body_bpm: number | null; bpm: number | null }) {
+    bpmDraft = bpm(song.body_bpm ?? song.bpm).replace('—', '');
+    bpmEditing = song.uid;
+  }
+
+  /** Sets the tempo the song plays at here; empty plays it at the set's tempo, else its own. */
+  function commitSongBpm(song: { uid: number; bpm_override: number | null }) {
+    if (bpmEditing !== song.uid) return;
+    bpmEditing = null;
+    const raw = bpmDraft.trim();
+    const value = raw === '' ? null : Number(raw);
+    if (value !== null && (!Number.isFinite(value) || value < 40 || value > 240)) return;
+    if (value === song.bpm_override) return;
+    void setlistStore.edit({ kind: 'set_song_bpm', uid: song.uid, bpm: value }, 'Setting tempo');
+  }
+
+  function focusSelect(node: HTMLInputElement) {
+    node.focus();
+    node.select();
   }
 
   async function newSetlist() {
@@ -246,15 +281,108 @@
   // ---- Library
 
   let query = $state('');
-  const libraryTracks = $derived(
-    projectStore.library.tracks
+  let treeOpen = $state(globalThis.localStorage?.getItem('djmix.setlistTreeOpen') !== 'false');
+  const librarySelection = $derived(libraryStore.selection);
+  // A column header's sort, kept between visits; none means the list's own order.
+  const LIB_SORT_KEY = 'djmix.setlistLibrarySort';
+  let librarySort = $state<LibrarySort>(savedLibrarySort());
+
+  function savedLibrarySort(): LibrarySort {
+    try {
+      const v = JSON.parse(globalThis.localStorage?.getItem(LIB_SORT_KEY) ?? 'null');
+      return v && typeof v.by === 'string' && (v.dir === 1 || v.dir === -1) ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function sortBy(by: LibrarySortKey) {
+    librarySort = nextSort(librarySort, by);
+    globalThis.localStorage?.setItem(LIB_SORT_KEY, JSON.stringify(librarySort));
+  }
+
+  function sortMark(by: LibrarySortKey): string {
+    return librarySort?.by === by ? (librarySort.dir === 1 ? ' ▲' : ' ▼') : '';
+  }
+
+  const libraryTracks = $derived.by(() => {
+    const ready = projectStore.library.tracks
       .filter((t) => t.status === 'Ready')
-      .filter((t) => {
-        const q = query.trim().toLowerCase();
-        return !q || `${t.title} ${t.artist ?? ''}`.toLowerCase().includes(q);
-      })
-      .sort((a, b) => `${a.artist ?? ''} ${a.title}`.localeCompare(`${b.artist ?? ''} ${b.title}`)),
+      .filter((t) => matchesSearch(t, query));
+    const shown = libraryStore.filter(ready);
+    if (librarySort) return sortLibrary(shown, librarySort);
+    // A crate keeps its own order; anything else lists by artist and title.
+    return librarySelection.kind === 'crate'
+      ? shown
+      : shown.sort((a, b) => `${a.artist ?? ''} ${a.title}`.localeCompare(`${b.artist ?? ''} ${b.title}`));
+  });
+
+  // The library panel's width: dragged at its left edge, kept between visits.
+  const LIB_WIDTH_KEY = 'djmix.setlistLibraryWidth';
+  let libWidth = $state(
+    clampLibraryWidth(
+      Number(globalThis.localStorage?.getItem(LIB_WIDTH_KEY) ?? LIBRARY_WIDTH.default),
+      globalThis.innerWidth ?? 1600,
+    ),
   );
+  let libResizing = $state(false);
+
+  function setLibWidth(width: number) {
+    libWidth = clampLibraryWidth(width, globalThis.innerWidth ?? 1600);
+    globalThis.localStorage?.setItem(LIB_WIDTH_KEY, String(libWidth));
+  }
+
+  function startLibResize(e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const handle = e.currentTarget as HTMLElement;
+    handle.setPointerCapture(e.pointerId);
+    const x0 = e.clientX;
+    const w0 = libWidth;
+    libResizing = true;
+    const move = (ev: PointerEvent) => {
+      // The panel is on the right, so dragging left widens it.
+      libWidth = clampLibraryWidth(w0 + (x0 - ev.clientX), globalThis.innerWidth ?? 1600);
+    };
+    const end = () => {
+      libResizing = false;
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      setLibWidth(libWidth);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  }
+
+  function libResizeKey(e: KeyboardEvent) {
+    const step = e.shiftKey ? 80 : 20;
+    if (e.key === 'ArrowLeft') setLibWidth(libWidth + step);
+    else if (e.key === 'ArrowRight') setLibWidth(libWidth - step);
+    else if (e.key === 'Home') setLibWidth(LIBRARY_WIDTH.min);
+    else if (e.key === 'End') setLibWidth(LIBRARY_WIDTH.max);
+    else return;
+    e.preventDefault();
+  }
+
+  function keepLibInWindow() {
+    const fitted = clampLibraryWidth(libWidth, globalThis.innerWidth ?? 1600);
+    if (fitted !== libWidth) libWidth = fitted;
+  }
+
+  function oneDecimal(v: number | null): string {
+    if (v === null) return '–';
+    return v.toFixed(1).replace(/\.0$/, '');
+  }
+  const selectionName = $derived.by(() => {
+    const s = librarySelection;
+    const lib = projectStore.library;
+    if (s.kind === 'all') return 'All songs';
+    if (s.kind === 'unfiled') return 'Not in a folder';
+    if (s.kind === 'folder') return folderPath(lib.folders, s.id);
+    return lib.crates.find((c) => c.id === s.id)?.name ?? '';
+  });
   const inSetlist = $derived(new Set(songs.map((s) => s.hash)));
 
   function useTrack(t: LibraryEntry) {
@@ -267,7 +395,9 @@
   }
 </script>
 
-<div class="setlist-shell">
+<svelte:window onresize={keepLibInWindow} />
+
+<div class="setlist-shell" class:resizing={libResizing}>
   <section class="main" aria-label="Setlist">
     {#if !view}
       <div class="empty">
@@ -278,9 +408,9 @@
           every setlist.
         </p>
         <div class="row">
-          <button type="button" class="ui-btn primary" onclick={newSetlist}>New setlist</button>
-          <button type="button" class="ui-btn" onclick={openSetlist}>Open setlist</button>
-          <button type="button" class="ui-btn" onclick={importMix}>Import a v1 mix…</button>
+          <button type="button" class="ui-btn primary" onclick={newSetlist} use:tutorial={'setlist.new'}>New setlist</button>
+          <button type="button" class="ui-btn" onclick={openSetlist} use:tutorial={'setlist.open'}>Open setlist</button>
+          <button type="button" class="ui-btn" onclick={importMix} use:tutorial={'setlist.import'}>Import a v1 mix…</button>
         </div>
         <p class="hint">
           Importing a v1 mix turns each overlap between two songs into a saved transition, ready
@@ -292,7 +422,7 @@
         <div class="head-row">
         <input
           class="name-input"
-          aria-label="Setlist name"
+          aria-label="Setlist name" use:tutorial={'setlist.name'}
           bind:value={nameDraft}
           onblur={commitName}
           onkeydown={(e) => {
@@ -303,7 +433,7 @@
           {songs.length} song{songs.length === 1 ? '' : 's'} · {clock(view.total_sec)} ·
           {savedCount}/{joints.length} saved
         </span>
-        <label class="tempo">
+        <label class="tempo" use:tutorial={'setlist.tempo'}>
           Tempo
           <input
             class="ui-input tempo-input tabular"
@@ -323,26 +453,26 @@
           type="button"
           class="ui-btn"
           aria-disabled={!view.can_undo}
-          title="Undo (Ctrl+Z)"
+          title="Undo (Ctrl+Z)" use:tutorial={'setlist.history'}
           onclick={() => void setlistStore.undo()}>Undo</button
         >
         <button
           type="button"
           class="ui-btn"
           aria-disabled={!view.can_redo}
-          title="Redo (Ctrl+Shift+Z)"
+          title="Redo (Ctrl+Shift+Z)" use:tutorial={'setlist.history'}
           onclick={() => void setlistStore.redo()}>Redo</button
         >
         <span class="sep" aria-hidden="true"></span>
-        <button type="button" class="ui-btn" onclick={newSetlist}>New</button>
-        <button type="button" class="ui-btn" onclick={openSetlist}>Open</button>
-        <button type="button" class="ui-btn" title="Import a v1 .mix as a new setlist" onclick={importMix}>Import…</button>
+        <button type="button" class="ui-btn" onclick={newSetlist} use:tutorial={'setlist.new'}>New</button>
+        <button type="button" class="ui-btn" onclick={openSetlist} use:tutorial={'setlist.open'}>Open</button>
+        <button type="button" class="ui-btn" title="Import a v1 .mix as a new setlist" use:tutorial={'setlist.import'} onclick={importMix}>Import…</button>
         <span class="sep" aria-hidden="true"></span>
         <button
           type="button"
           class="ui-btn"
           aria-disabled={songs.length === 0 || Boolean(view.error)}
-          title="Open the set in the timeline"
+          title="Open the set in the timeline" use:tutorial={'setlist.timeline'}
           onclick={() => {
             if (songs.length > 0 && !view.error) void setlistStore.openInTimeline();
           }}>Timeline</button
@@ -351,17 +481,17 @@
           type="button"
           class="ui-btn"
           aria-disabled={songs.length === 0 || Boolean(view.error)}
-          title="Render the set to a 24-bit FLAC file, with a CUE sheet and tracklist"
+          title="Render the set to a 24-bit FLAC file, with a CUE sheet and tracklist" use:tutorial={'setlist.export'}
           onclick={() => {
             if (songs.length > 0 && !view.error) openExport();
           }}>Export…</button
         >
         {#if live}
-          <button type="button" class="ui-btn" title="Stop the set" onclick={() => void setlistStore.stop()}>Stop</button>
+          <button type="button" class="ui-btn" title="Stop the set" use:tutorial={'setlist.stop'} onclick={() => void setlistStore.stop()}>Stop</button>
         {/if}
         <button
           type="button"
-          class="ui-btn primary play"
+          class="ui-btn primary play" use:tutorial={'setlist.play'}
           aria-disabled={songs.length === 0 || Boolean(view.error)}
           title={playing
             ? 'Pause (Space)'
@@ -426,7 +556,7 @@
                   }}
                 />
               </label>
-              <label class="check">
+              <label class="check" use:tutorial={'setlist.export-cue'}>
                 <input type="checkbox" bind:checked={exportCue} />
                 CUE sheet and tracklist
               </label>
@@ -443,13 +573,19 @@
       {/if}
 
       {#if live && zones}
-        <div class="strip live" role="status">
+        <div class="strip live" role="status" use:tutorial={'setlist.live'}>
           <span class="live-item">
             <span class="dot" class:paused={!playing} aria-hidden="true"></span>
             <span class="tabular">{clock(projectStore.cursorSec)} / {clock(view.total_sec)}</span>
           </span>
           {#if current !== null}
-            <span class="live-item">Now <strong>{songs[current]?.title}</strong></span>
+            <button
+              type="button"
+              class="live-item link-like"
+              title="Show it in the list"
+              onclick={() => document.querySelector('.song.current')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })}
+              >Now <strong>{songs[current]?.title}</strong></button
+            >
           {/if}
           {#if nextJoint !== null && songs[nextJoint + 1]}
             <span
@@ -497,7 +633,7 @@
               class="ui-btn small"
               disabled={setlistStore.busy !== null || setlistStore.live}
               title={setlistStore.live ? 'Stop the set first' : ''}
-              onclick={() => void setlistStore.foldRenders()}>Move into transitions</button
+              onclick={() => void setlistStore.foldRenders()} use:tutorial={'setlist.fold'}>Move into transitions</button
             >
           </div>
           <p class="muted">
@@ -523,6 +659,7 @@
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <li
             class="song"
+            use:tutorial={songZone(i) === 'future' ? 'setlist.song' : 'setlist.song-locked'}
             class:missing={!song.found}
             class:replacing={replacing(song)}
             class:drop-above={dropGap === i}
@@ -538,15 +675,15 @@
             ondrop={dropAt}
           >
             {#if current === i}
-              <span class="progress" style:width={`${progress(song) * 100}%`} aria-hidden="true"></span>
-            {/if}
+              <NowPlaying {songs} {joints} index={i} {playing} />
+            {:else}
             <span class="idx tabular">{i + 1}</span>
             <span class="controls">
               <button
                 type="button"
                 class="ctl"
                 aria-pressed={replacing(song)}
-                aria-label={`Swap ${song.title} for another song`}
+                aria-label={`Swap ${song.title} for another song`} use:tutorial={'setlist.song-swap'}
                 aria-disabled={songZone(i) !== 'future'}
                 title={songZone(i) !== 'future' ? lockedWhy(songZone(i)) : 'Swap for a song from the library'}
                 onclick={() => {
@@ -556,7 +693,7 @@
               <button
                 type="button"
                 class="ctl"
-                aria-label={`Remove ${song.title}`}
+                aria-label={`Remove ${song.title}`} use:tutorial={'setlist.song-remove'}
                 aria-disabled={songZone(i) !== 'future'}
                 title={songZone(i) !== 'future'
                   ? lockedWhy(songZone(i))
@@ -569,7 +706,7 @@
             <button
               type="button"
               class="art"
-              title="Play the set from this song"
+              title="Play the set from this song" use:tutorial={'setlist.song-art'}
               aria-label={`Play from ${song.title}`}
               onclick={() => void setlistStore.playFrom(song.start_sec)}
             >
@@ -598,21 +735,41 @@
                   {#if songZone(i) !== 'future'}
                     <span class="lock" title={lockedWhy(songZone(i))}>{lockedShort(songZone(i))}</span> ·
                   {/if}
-                  <span title="Its own tempo → the tempo it plays at"
-                    >{bpm(song.bpm)}{#if song.body_bpm !== null && song.bpm !== null && Math.abs(song.body_bpm - song.bpm) > 0.005}<span
-                        class="arrow">→{bpm(song.body_bpm)}</span
-                      >{/if}</span
-                  >
+                  {#if bpmEditing === song.uid}
+                    <input
+                      class="bpm-input tabular" use:tutorial={'setlist.song-bpm'}
+                      aria-label={`Tempo of ${song.title} in this setlist`}
+                      placeholder={view.master_bpm != null ? bpm(view.master_bpm) : bpm(song.bpm)}
+                      bind:value={bpmDraft}
+                      use:focusSelect
+                      onblur={() => commitSongBpm(song)}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+                        if (e.key === 'Escape') bpmEditing = null;
+                      }}
+                    />
+                  {:else}
+                    <button
+                      type="button"
+                      class="bpm-btn" use:tutorial={'setlist.song-bpm'}
+                      title={`Its own tempo → the tempo it plays at. Click to set that tempo for this setlist${song.bpm_override !== null ? ' (set here; clear it to use ' + (view.master_bpm != null ? "the set's tempo" : 'its own') + ')' : ''}.`}
+                      onclick={() => startSongBpm(song)}
+                      >{bpm(song.bpm)}{#if song.body_bpm !== null && song.bpm !== null && Math.abs(song.body_bpm - song.bpm) > 0.005}<span
+                          class="arrow">→{bpm(song.body_bpm)}</span
+                        >{/if}</button
+                    >
+                  {/if}
                   · <span title="Starts at">{clock(song.start_sec)}</span>
                 </span>
               </div>
             </div>
+            {/if}
           </li>
           {#if joints[i]}
             {@const j = joints[i]}
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
             <li
-              class="joint {j.kind}"
+              class="joint {j.kind}" use:tutorial={'setlist.joint'}
               class:z-played={jointZone(i) === 'played'}
               class:z-playing={jointZone(i) === 'playing'}
               class:z-armed={jointZone(i) === 'armed'}
@@ -642,7 +799,7 @@
                 {/if}
                 <select
                   class="ui-input variant"
-                  aria-label="Transition for this pair"
+                  aria-label="Transition for this pair" use:tutorial={'setlist.joint-pick'}
                   disabled={jointZone(i) === 'played' || jointZone(i) === 'playing'}
                   title={jointZone(i) === 'played' || jointZone(i) === 'playing'
                     ? lockedWhy(jointZone(i))
@@ -660,7 +817,7 @@
                   type="button"
                   class="ui-btn small"
                   disabled={live}
-                  title={live ? 'Stop the set to edit a transition' : 'Edit this transition in the timeline'}
+                  title={live ? 'Stop the set to edit a transition' : 'Edit this transition in the timeline'} use:tutorial={'setlist.joint-edit'}
                   onclick={() => void setlistStore.editTransition(i)}
                 >
                   Edit
@@ -668,7 +825,7 @@
                 <button
                   type="button"
                   class="ui-btn small icon"
-                  aria-label="More transition actions"
+                  aria-label="More transition actions" use:tutorial={'setlist.joint-more'}
                   aria-expanded={actionsFor === i}
                   disabled={j.kind !== 'saved'}
                   title={j.kind === 'saved' ? 'Make default, rename or delete' : 'Save the transition first'}
@@ -681,22 +838,22 @@
                 <button
                   type="button"
                   class="ui-btn small"
-                  disabled={j.transition.is_default}
+                  disabled={j.transition.is_default} use:tutorial={'setlist.joint-default'}
                   onclick={() => void setlistStore.setDefault(j.transition.id)}
                   >{j.transition.is_default ? 'Pair default' : 'Make pair default'}</button
                 >
-                <input class="ui-input rename" aria-label="Transition name" bind:value={renameDraft} />
+                <input class="ui-input rename" aria-label="Transition name" use:tutorial={'setlist.joint-rename'} bind:value={renameDraft} />
                 <button
                   type="button"
                   class="ui-btn small"
-                  disabled={!renameDraft.trim() || renameDraft.trim() === j.transition.name}
+                  disabled={!renameDraft.trim() || renameDraft.trim() === j.transition.name} use:tutorial={'setlist.joint-rename'}
                   onclick={() => void setlistStore.rename(j.transition.id, renameDraft)}>Rename</button
                 >
                 {#if confirmDelete}
                   <span class="bad">Delete from the library, for every setlist?</span>
                   <button
                     type="button"
-                    class="ui-btn small danger"
+                    class="ui-btn small danger" use:tutorial={'setlist.joint-delete'}
                     onclick={() => {
                       actionsFor = null;
                       void setlistStore.deleteTransition(j.transition.id);
@@ -704,7 +861,7 @@
                   >
                   <button type="button" class="ui-btn small" onclick={() => (confirmDelete = false)}>Keep</button>
                 {:else}
-                  <button type="button" class="ui-btn small" onclick={() => (confirmDelete = true)}>Delete…</button>
+                  <button type="button" class="ui-btn small" onclick={() => (confirmDelete = true)} use:tutorial={'setlist.joint-delete'}>Delete…</button>
                 {/if}
               </li>
             {/if}
@@ -728,18 +885,74 @@
     {/if}
   </section>
 
-  <aside class="library" aria-label="Library">
+  <aside class="library" aria-label="Library" use:tutorial={'library.panel'} style:width={`${libWidth}px`}>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+    <div
+      class="lib-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Library width"
+      aria-valuemin={LIBRARY_WIDTH.min}
+      aria-valuemax={LIBRARY_WIDTH.max}
+      aria-valuenow={libWidth}
+      tabindex="0"
+      title="Drag to resize · double-click to reset"
+      use:tutorial={'library.resize'}
+      onpointerdown={startLibResize}
+      ondblclick={() => setLibWidth(LIBRARY_WIDTH.default)}
+      onkeydown={libResizeKey}
+    ></div>
     <div class="lib-head">
       <strong>Library</strong>
+      <button
+        type="button"
+        class="link"
+        aria-expanded={treeOpen} use:tutorial={'library.tree-toggle'}
+        onclick={() => {
+          treeOpen = !treeOpen;
+          globalThis.localStorage?.setItem('djmix.setlistTreeOpen', String(treeOpen));
+        }}>{treeOpen ? 'Hide folders' : 'Folders & crates'}</button
+      >
+    </div>
+    {#if treeOpen}
+      <div class="lib-tree">
+        <LibraryTree />
+      </div>
+    {/if}
+    <div class="lib-head sub">
+      <span class="where" title={selectionName}>
+        {#if librarySelection.kind === 'crate'}<span class="muted">Crate ·</span>{/if}
+        {selectionName}
+      </span>
       <span class="meta tabular">{libraryTracks.length}</span>
     </div>
-    <input class="ui-input search" placeholder="Search songs" aria-label="Search the library" bind:value={query} />
+    <input class="ui-input search" placeholder="Search songs" aria-label="Search the library" use:tutorial={'library.search'} bind:value={query} />
+    <div class="lib-cols" role="group" aria-label="Sort the library" use:tutorial={'library.columns'}>
+      <button type="button" class="col-title" aria-pressed={librarySort?.by === 'title'} onclick={() => sortBy('title')}
+        >Title{sortMark('title')}</button
+      >
+      <button type="button" class="col-artist" aria-pressed={librarySort?.by === 'artist'} onclick={() => sortBy('artist')}
+        >Artist{sortMark('artist')}</button
+      >
+      <button type="button" class="col bpm" aria-pressed={librarySort?.by === 'bpm'} onclick={() => sortBy('bpm')}
+        >BPM{sortMark('bpm')}</button
+      >
+      <button type="button" class="col key" aria-pressed={librarySort?.by === 'key'} onclick={() => sortBy('key')}
+        >Key{sortMark('key')}</button
+      >
+      <button type="button" class="col time" aria-pressed={librarySort?.by === 'time'} onclick={() => sortBy('time')}
+        >Time{sortMark('time')}</button
+      >
+      <button type="button" class="col lufs" aria-pressed={librarySort?.by === 'lufs'} onclick={() => sortBy('lufs')}
+        >LUFS{sortMark('lufs')}</button
+      >
+    </div>
     <ul class="lib-list">
       {#each libraryTracks as t (t.path)}
         <li>
           <button
             type="button"
-            class="lib-item"
+            class="lib-item" use:tutorial={'library.song'}
             class:used={t.content_hash ? inSetlist.has(t.content_hash) : false}
             draggable="true"
             disabled={!view}
@@ -762,14 +975,34 @@
               <span class="title">{t.title}</span>
               <span class="sub">{t.artist ?? ''}</span>
             </span>
-            <span class="num tabular">{bpm(t.bpm)}</span>
+            <span class="col bpm tabular" title={t.bpm !== null ? `${bpm(t.bpm)} BPM` : 'Tempo not found'}
+              >{oneDecimal(t.bpm)}</span
+            >
+            <span class="col key" class:none={!t.key} title={t.key ? `Key ${t.key} (Camelot)` : 'Key not found'}>{t.key ?? '–'}</span>
+            <span class="col time tabular">{t.duration_sec !== null ? clock(t.duration_sec) : '–'}</span>
+            <span class="col lufs tabular" title="Loudness, in LUFS"
+              >{t.integrated_lufs !== null ? t.integrated_lufs.toFixed(1) : '–'}</span
+            >
           </button>
+          {#if libraryStore.selectedCrate}
+            <button
+              type="button"
+              class="uncrate" use:tutorial={'library.uncrate'}
+              title="Remove from this crate (it stays in the library)"
+              aria-label={`Remove ${t.title} from this crate`}
+              onclick={() => void libraryStore.removeFromCrate(libraryStore.selectedCrate!, [t.path])}>×</button
+            >
+          {/if}
         </li>
       {:else}
         <li class="lib-empty">
           {projectStore.library.total === 0
             ? 'The library is empty: import songs from the timeline’s library panel.'
-            : 'No songs match.'}
+            : query.trim()
+              ? 'No songs match.'
+              : librarySelection.kind === 'crate'
+                ? 'This crate is empty: drag songs onto it in the list above.'
+                : 'No songs here. Drag songs onto a folder to move them into it.'}
         </li>
       {/each}
     </ul>
@@ -1205,9 +1438,13 @@
     cursor: default;
   }
 
+  /* The playing song is the Now Playing card. */
   .song.current {
-    border-color: var(--accent-success);
-    background: color-mix(in srgb, var(--accent-success) 7%, var(--bg-panel));
+    display: block;
+    padding: 0;
+    border: none;
+    background: none;
+    margin: 4px 0;
   }
 
   .song.z-armed {
@@ -1313,6 +1550,41 @@
 
   .arrow {
     color: var(--text-muted);
+  }
+
+  .link-like {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .link-like:hover strong {
+    text-decoration: underline;
+  }
+
+  .bpm-btn {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: text;
+    border-bottom: 1px dotted transparent;
+  }
+
+  .bpm-btn:hover {
+    color: var(--text-primary);
+    border-bottom-color: currentColor;
+  }
+
+  .bpm-input {
+    width: 52px;
+    padding: 0 3px;
+    font: inherit;
+    font-size: 10px;
   }
 
   .bad {
@@ -1484,13 +1756,144 @@
   }
 
   .library {
-    width: 300px;
+    position: relative;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
     background: var(--bg-panel);
     border-left: 1px solid var(--border-subtle);
     min-height: 0;
+    container: library / inline-size;
+  }
+
+  /* A strip over the left border: drag it to resize the panel. */
+  .lib-resize {
+    position: absolute;
+    left: -3px;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    cursor: col-resize;
+    z-index: 2;
+    touch-action: none;
+  }
+
+  .lib-resize::after {
+    content: '';
+    position: absolute;
+    left: 2px;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: transparent;
+    transition: background 0.12s;
+  }
+
+  .lib-resize:focus-visible {
+    outline: none;
+  }
+
+  .lib-resize:focus-visible::after,
+  .resizing .lib-resize::after {
+    background: var(--accent);
+  }
+
+  @media (hover: hover) {
+    .lib-resize:hover::after {
+      background: var(--border-strong);
+    }
+  }
+
+  .setlist-shell.resizing {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  /* The column headers and each row's columns line up; narrow panels drop the later columns. */
+  .lib-cols {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 6px 2px;
+    padding: 0 7px 4px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .lib-cols button {
+    border: none;
+    background: none;
+    padding: 2px 0;
+    font: inherit;
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .lib-cols button[aria-pressed='true'] {
+    color: var(--text-primary);
+  }
+
+  @media (hover: hover) {
+    .lib-cols button:hover {
+      color: var(--text-secondary);
+    }
+  }
+
+  .lib-cols .col-title {
+    text-align: left;
+  }
+
+  .lib-cols .col-artist {
+    flex: 1;
+    text-align: left;
+  }
+
+  .col {
+    flex-shrink: 0;
+    text-align: right;
+    font-size: 11px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .col.bpm {
+    width: 40px;
+  }
+
+  .col.key {
+    width: 30px;
+  }
+
+  .col.time {
+    width: 38px;
+  }
+
+  .col.lufs {
+    width: 38px;
+  }
+
+  .lib-item .col.key {
+    color: var(--text-primary);
+  }
+
+  .lib-item .col.key.none {
+    color: var(--text-muted);
+  }
+
+  @container library (max-width: 420px) {
+    .col.lufs {
+      display: none;
+    }
+  }
+
+  @container library (max-width: 300px) {
+    .col.time {
+      display: none;
+    }
   }
 
   .lib-head {
@@ -1502,6 +1905,59 @@
 
   .search {
     margin: 0 12px 8px;
+  }
+
+  .lib-tree {
+    max-height: 40%;
+    overflow-y: auto;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .lib-head.sub {
+    padding-top: 8px;
+    font-size: 11px;
+    gap: 8px;
+  }
+
+  .lib-head .where {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+  }
+
+  .lib-head .where .muted {
+    color: var(--text-muted);
+  }
+
+  .lib-list li {
+    position: relative;
+  }
+
+  .uncrate {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    visibility: hidden;
+    border: none;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    border-radius: 3px;
+    cursor: pointer;
+    padding: 0 5px;
+  }
+
+  @media (hover: hover) {
+    .lib-list li:hover .uncrate {
+      visibility: visible;
+    }
+  }
+
+  .uncrate:focus-visible {
+    visibility: visible;
   }
 
   .lib-list {

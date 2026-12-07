@@ -251,6 +251,56 @@ export interface LibrarySnapshot {
   failed: number;
   stem_splitting?: string | null;
   stem_queued?: number;
+  /** Library folders (they exist only in the library; files stay where they are). */
+  folders: LibraryFolder[];
+  /** Named lists of songs; a song can be in many. */
+  crates: LibraryCrate[];
+  /** Fingerprint → folder id, for songs in a folder. */
+  song_folders: Record<string, string>;
+}
+
+export interface LibraryFolder {
+  id: string;
+  name: string;
+  /** The folder it is in; null at the top level. */
+  parent: string | null;
+}
+
+export interface LibraryCrate {
+  id: string;
+  name: string;
+  /** Fingerprints, in order. */
+  songs: string[];
+}
+
+/** A change to the library's folders or crates. */
+export type OrganizeAction =
+  | { kind: 'create_folder'; name: string; parent: string | null }
+  | { kind: 'rename_folder'; id: string; name: string }
+  | { kind: 'move_folder'; id: string; parent: string | null }
+  | { kind: 'delete_folder'; id: string }
+  | { kind: 'move_songs'; hashes: string[]; folder: string | null }
+  | { kind: 'create_crate'; name: string }
+  | { kind: 'rename_crate'; id: string; name: string }
+  | { kind: 'delete_crate'; id: string }
+  | { kind: 'add_to_crate'; id: string; hashes: string[] }
+  | { kind: 'remove_from_crate'; id: string; hashes: string[] };
+
+export interface LibraryImported {
+  snapshot: LibrarySnapshot;
+  report: {
+    added: number;
+    queued: number;
+    relocated: number;
+    /** Files skipped: the library has the same song at another path. */
+    duplicates: string[];
+  };
+}
+
+export interface LibraryOrganized {
+  snapshot: LibrarySnapshot;
+  /** The folder or crate made, if any. */
+  id: string | null;
 }
 
 // ---------------------------------------------------------------------------------------------

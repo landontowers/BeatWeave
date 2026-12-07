@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  childFolders,
+  folderAndDescendants,
+  folderCounts,
+  folderPath,
+  freeName,
+  selectionExists,
+  tracksInSelection,
+} from '../src/lib/libraryOrg.ts';
+import {
   curveShape,
   curveTypeForTension,
   draggedSCurveTension,
@@ -1006,4 +1015,34 @@ test('the automatic mutes follow the effect and go when a second stem gets one',
   // A mute the user made by hand over the whole song is not automatic and stays.
   const handMuted = stemMix({ vocals: [[32, 0, 1], [64, 1, 1]], drums: [[0, 0, 2], [256, 0, 3]] });
   assert.deepEqual(autoMutedStems(handMuted, 7), []);
+});
+
+test('library folders show their subfolders\' songs, crates keep their order', () => {
+  const song = (hash: string, title: string) =>
+    ({ path: `/m/${title}.flac`, title, content_hash: hash }) as unknown as import('../src/ipc/types.ts').LibraryEntry;
+  const tracks = [song('a', 'Alpha'), song('b', 'Bravo'), song('c', 'Charlie'), song('d', 'Delta')];
+  const lib = {
+    tracks,
+    folders: [
+      { id: 'house', name: 'House', parent: null },
+      { id: 'deep', name: 'Deep', parent: 'house' },
+      { id: 'acid', name: 'acid', parent: null },
+    ],
+    crates: [{ id: 'peak', name: 'Peak', songs: ['c', 'a', 'gone'] }],
+    song_folders: { a: 'house', b: 'deep', c: 'acid' },
+  } as unknown as import('../src/ipc/types.ts').LibrarySnapshot;
+  const titles = (sel: Parameters<typeof tracksInSelection>[1]) => tracksInSelection(lib, sel, tracks).map((t) => t.title);
+
+  assert.deepEqual(titles({ kind: 'all' }), ['Alpha', 'Bravo', 'Charlie', 'Delta']);
+  assert.deepEqual(titles({ kind: 'unfiled' }), ['Delta']);
+  assert.deepEqual(titles({ kind: 'folder', id: 'house' }), ['Alpha', 'Bravo']);
+  assert.deepEqual(titles({ kind: 'folder', id: 'deep' }), ['Bravo']);
+  assert.deepEqual(titles({ kind: 'crate', id: 'peak' }), ['Charlie', 'Alpha'], 'crate order; a missing song is skipped');
+
+  assert.deepEqual(childFolders(lib.folders, null).map((f) => f.name), ['acid', 'House']);
+  assert.deepEqual([...folderAndDescendants(lib.folders, 'house')].sort(), ['deep', 'house']);
+  assert.equal(folderPath(lib.folders, 'deep'), 'House / Deep');
+  assert.deepEqual(Object.fromEntries(folderCounts(lib)), { house: 2, deep: 1, acid: 1 });
+  assert.equal(selectionExists(lib, { kind: 'crate', id: 'gone' }), false);
+  assert.equal(freeName('New folder', ['new folder', 'New folder 2']), 'New folder 3');
 });

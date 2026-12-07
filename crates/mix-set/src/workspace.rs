@@ -286,6 +286,9 @@ pub struct EditedTransition {
     /// Each clip's fingerprint and the file the working mix plays it from: the caller keeps a
     /// copy of those that are not library songs.
     pub clip_files: Vec<(String, PathBuf)>,
+    /// The tempo each song plays at in the working file, away from the transition: `[from, to]`.
+    /// The setlist owns song tempos, so a change made in the editor is carried back to it.
+    pub tempos: [f64; 2],
 }
 
 /// The working file without its clips, the clips, and each clip's fingerprint and file.
@@ -391,7 +394,9 @@ pub fn read_workspace(
             c.file = was.file.clone();
         }
     }
-    Ok(EditedTransition { transition: t, grids: imported.grids, notes: imported.notes, clip_files })
+    let body = |i: usize| imported.setlist.entries[i].bpm.or(imported.setlist.master_bpm).unwrap_or(0.0);
+    let tempos = [body(0), body(1)];
+    Ok(EditedTransition { transition: t, grids: imported.grids, notes: imported.notes, clip_files, tempos })
 }
 
 #[cfg(test)]

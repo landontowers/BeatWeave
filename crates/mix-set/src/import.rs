@@ -182,7 +182,14 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
             }
             TopItem::Timeline(stmts) => {
                 for s in stmts {
-                    if !matches!(s.node, TimelineStmt::Play(_)) && !adopted_by_a_song(&src[s.span.start..s.span.end], &mix.placements) {
+                    // A tempo change while two songs overlap is read from the tempo map, into
+                    // that transition's tempo change.
+                    let tempo = match &s.node {
+                        TimelineStmt::Ramp(r) => matches!(r.target, mix_dsl::ast::TargetExpr::Tempo),
+                        TimelineStmt::SetParam(p) => matches!(p.target, mix_dsl::ast::TargetExpr::Tempo),
+                        _ => false,
+                    } && in_an_overlap(&src[s.span.start..s.span.end], &mix.placements);
+                    if !tempo && !matches!(s.node, TimelineStmt::Play(_)) && !adopted_by_a_song(&src[s.span.start..s.span.end], &mix.placements) {
                         notes.push(format!("not imported (outside every song): `{}`", one_line(&src[s.span.start..s.span.end])));
                     }
                 }
@@ -414,6 +421,20 @@ fn adopted_by_a_song(stmt: &str, placements: &[TrackPlacement]) -> bool {
     placements
         .iter()
         .any(|p| p.deck == deck && lo >= p.set_start_beat - 1e-6 && hi <= p.set_start_beat + p.duration_beats + 1e-6)
+}
+
+/// Whether all of statement `stmt`'s times fall where two songs on decks A and B overlap.
+fn in_an_overlap(stmt: &str, placements: &[TrackPlacement]) -> bool {
+    let Ok(Some((lo, hi))) = text::effect_range(&one_line(stmt)) else { return false };
+    let songs = || placements.iter().filter(|p| p.deck == "A" || p.deck == "B");
+    songs().any(|a| {
+        songs().any(|b| {
+            a.deck != b.deck
+                && b.set_start_beat >= a.set_start_beat
+                && lo >= b.set_start_beat - 1e-6
+                && hi <= a.set_start_beat + a.duration_beats + 1e-6
+        })
+    })
 }
 
 fn one_line(s: &str) -> String {

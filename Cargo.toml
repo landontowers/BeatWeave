@@ -11,6 +11,7 @@ members = [
     "crates/mix-cli",
     "crates/mix-tauri",
 ]
+exclude = ["vendor/block"]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,3 +31,8 @@ stratum-dsp = "1.4"
 blake3 = "1.8"
 cpal = "0.18"
 clap = { version = "4.6", features = ["derive"] }
+
+# block 0.1.6 (reached via stem splitting's wgpu → metal) has code a future Rust will reject;
+# this copy fixes it. See vendor/block/PATCHED.md, and remove it once wgpu no longer uses metal.
+[patch.crates-io]
+block = { path = "vendor/block" }

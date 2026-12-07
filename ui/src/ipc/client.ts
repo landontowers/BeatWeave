@@ -5,6 +5,9 @@ import type {
   BeatPosition,
   CopiedSong,
   LibrarySnapshot,
+  LibraryImported,
+  LibraryOrganized,
+  OrganizeAction,
   PeakBucket,
   PlaybackCursor,
   ProjectSnapshot,
@@ -54,6 +57,11 @@ export const backendIpc = {
   /** A song's album art as a small JPEG data URL, or null when it has none. */
   songArt(hash: string, path: string): Promise<string | null> {
     return invoke('song_art', { hash, path });
+  },
+
+  /** The song's art at cover size, for the Now Playing card. */
+  songCover(hash: string, path: string): Promise<string | null> {
+    return invoke('song_cover', { hash, path });
   },
 
   setlistPreview(): Promise<string> {
@@ -334,8 +342,13 @@ export const backendIpc = {
     return invoke('get_library');
   },
 
-  importLibraryPaths(paths: string[]): Promise<LibrarySnapshot> {
-    return invoke('import_library_paths', { paths });
+  /** Imports files and folders into library folder `folder` (the top level when null). */
+  importLibraryPaths(paths: string[], folder: string | null = null): Promise<LibraryImported> {
+    return invoke('import_library_paths', { paths, folder });
+  },
+
+  libraryOrganize(action: OrganizeAction): Promise<LibraryOrganized> {
+    return invoke('library_organize', { action });
   },
 
   removeLibraryTrack(path: string): Promise<LibrarySnapshot> {

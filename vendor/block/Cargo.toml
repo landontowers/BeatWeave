@@ -1,0 +1,11 @@
+# block 0.1.6 (https://github.com/SSheldon/rust-block, MIT, by Steven Sheldon), patched for
+# DjMixScripter: see PATCHED.md. Used through [patch.crates-io] in the workspace Cargo.toml.
+[package]
+name = "block"
+version = "0.1.6"
+authors = ["Steven Sheldon"]
+description = "Rust interface for Apple's C language extension of blocks."
+keywords = ["blocks", "osx", "ios", "objective-c"]
+readme = "README.md"
+repository = "http://github.com/SSheldon/rust-block"
+license = "MIT"

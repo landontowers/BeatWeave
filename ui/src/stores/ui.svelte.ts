@@ -38,7 +38,21 @@ export interface SelectedKeyframe {
   origin: AstOrigin;
 }
 
+const TUTORIALS_KEY = 'djmix.tutorials';
+
+/** Tutorial mode: on the first launch, then as last chosen. */
+function savedTutorialMode(): { on: boolean; firstRun: boolean } {
+  const saved = globalThis.localStorage?.getItem(TUTORIALS_KEY);
+  return saved === 'on' || saved === 'off' ? { on: saved === 'on', firstRun: false } : { on: true, firstRun: true };
+}
+
+const tutorialStart = savedTutorialMode();
+
 class UiStore {
+  /** Tutorial mode: pointing at a feature shows a card explaining it. */
+  tutorialMode = $state(tutorialStart.on);
+  /** First launch: the status bar says how to turn tutorials off, until they are toggled or the hint closed. */
+  tutorialHint = $state(tutorialStart.firstRun);
   viewStartBeat = $state(0);
   visibleBeats = $state(64); // Default 16-bar window
   followPlayhead = $state(false);
@@ -61,6 +75,17 @@ class UiStore {
   /** Width of the waveform lanes in CSS px, kept current by the timeline canvas. */
   lanesWidthPx = 1000;
   private wheelPanner = new WheelPanner();
+
+  setTutorialMode(on: boolean) {
+    this.tutorialMode = on;
+    this.tutorialHint = false;
+    globalThis.localStorage?.setItem(TUTORIALS_KEY, on ? 'on' : 'off');
+  }
+
+  /** Closes the first-launch hint, keeping tutorials on. */
+  dismissTutorialHint() {
+    this.setTutorialMode(this.tutorialMode);
+  }
 
   totalBeats(): number {
     const placements = projectStore.snapshot?.compiled.placements ?? [];

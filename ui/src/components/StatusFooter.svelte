@@ -2,10 +2,17 @@
   import { formatBarBeat } from '../lib/manipSpecs';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
+  import { tutorial } from '../tutorials/tutorial.ts';
 </script>
 
 <footer class="status-footer">
-  <div class="status-left">
+  <div class="status-left" use:tutorial={'app.status'}>
+    {#if uiStore.tutorialHint && uiStore.tutorialMode}
+      <span class="tut-hint">
+        Tutorials are on: point at anything to learn about it. Click <strong>?</strong> at the top right (or press ?) to turn them off.
+        <button type="button" class="tut-hint-close" aria-label="Close this hint" onclick={() => uiStore.dismissTutorialHint()}>×</button>
+      </span>
+    {/if}
     <span role="status">{projectStore.statusMessage}</span>
     {#if projectStore.error}
       <button
@@ -50,6 +57,31 @@
     border-top: 1px solid var(--border-subtle);
     font-size: 11px;
     color: var(--text-secondary);
+  }
+
+  .tut-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px 0 8px;
+    border-radius: 9px;
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--accent-bright) 18%, transparent);
+    white-space: nowrap;
+  }
+
+  .tut-hint-close {
+    border: none;
+    background: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+
+  .tut-hint-close:hover {
+    color: var(--text-primary);
   }
 
   .status-left {

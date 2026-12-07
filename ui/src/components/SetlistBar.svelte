@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tutorial } from '../tutorials/tutorial.ts';
   import { setlistStore } from '../stores/setlist.svelte';
 
   const editing = $derived(setlistStore.setlist?.editing ?? null);
@@ -41,7 +42,7 @@
 </script>
 
 {#if setlistStore.editingInTimeline && editing}
-  <div class="bar editing" role="region" aria-label="Transition being edited">
+  <div class="bar editing" role="region" aria-label="Transition being edited" use:tutorial={'editor.bar'}>
     <span class="tag">Transition</span>
     <span class="what">
       <strong>{songTitle(editing.from_uid)}</strong> → <strong>{songTitle(editing.to_uid)}</strong>
@@ -50,7 +51,7 @@
       </span>
     </span>
     {#if lengthBars !== null}
-      <span class="length" role="group" aria-label="Transition length">
+      <span class="length" role="group" aria-label="Transition length" use:tutorial={'editor.length'}>
         <span class="muted">Length</span>
         <button
           type="button"
@@ -87,7 +88,7 @@
         <span class="muted">{lengthBars < 0 ? 'bars (gap)' : 'bars'}</span>
         <select
           class="ui-input keep"
-          aria-label="Which end moves"
+          aria-label="Which end moves" use:tutorial={'editor.keep'}
           title="End moves: the first song plays on longer, and the rest of the setlist keeps its timing. Start moves: the next song comes in sooner, and the songs after it move earlier with it"
           bind:value={moveStart}
         >
@@ -98,6 +99,7 @@
     {/if}
     <span
       class="hint"
+      use:tutorial={'editor.extra-decks'}
       title="Decks A and B hold the two songs. For extra audio (another song's stems, an acapella, a rendered file), use + Add Deck and put it on deck C or D: it is saved with the transition."
     >
       Overlap loops (drag the ruler for part of it). Extra audio: + Add Deck, then deck C or D.
@@ -106,7 +108,7 @@
     {#if variantOpen}
       <input
         class="ui-input name"
-        aria-label="Variant name"
+        aria-label="Variant name" use:tutorial={'editor.variant'}
         bind:value={variantName}
         onkeydown={(e) => {
           if (e.key === 'Enter') void setlistStore.saveTransition(variantName);
@@ -120,7 +122,7 @@
         type="button"
         class="ui-btn primary"
         disabled={Boolean(setlistStore.busy)}
-        onclick={() => void setlistStore.saveTransition(variantName)}
+        onclick={() => void setlistStore.saveTransition(variantName)} use:tutorial={'editor.variant'}
       >
         Save variant
       </button>
@@ -136,23 +138,23 @@
         title={editing.kind === 'saved'
           ? 'Save over this transition, in every setlist that uses it'
           : 'Save as a new transition in the library'}
-        onclick={() => void setlistStore.saveTransition(null)}>Save</button
+        onclick={() => void setlistStore.saveTransition(null)} use:tutorial={'editor.save'}>Save</button
       >
       {#if setlistStore.hasNextTransition}
         <button
           type="button"
           class="ui-btn primary"
           disabled={Boolean(setlistStore.busy)}
-          title="Save, then edit the next transition in the setlist (it keeps looping if this one was playing)"
+          title="Save, then edit the next transition in the setlist (it keeps looping if this one was playing)" use:tutorial={'editor.save-next'}
           onclick={() => void setlistStore.saveAndNext()}>Save &amp; next →</button
         >
       {/if}
       {#if editing.kind === 'saved'}
-        <button type="button" class="ui-btn" title="Keep the original and save this as another version" onclick={startVariant}>
+        <button type="button" class="ui-btn" title="Keep the original and save this as another version" use:tutorial={'editor.variant'} onclick={startVariant}>
           Save as variant…
         </button>
       {/if}
-      <button type="button" class="ui-btn" title="Close without saving" onclick={() => void setlistStore.discardTransition()}>
+      <button type="button" class="ui-btn" title="Close without saving" use:tutorial={'editor.discard'} onclick={() => void setlistStore.discardTransition()}>
         Discard
       </button>
     {/if}
@@ -166,7 +168,7 @@
     </div>
   {/if}
 {:else if setlistStore.previewingInTimeline}
-  <div class="bar preview" role="region" aria-label="Playing a setlist">
+  <div class="bar preview" role="region" aria-label="Playing a setlist" use:tutorial={'editor.preview'}>
     <span class="tag">Set</span>
     <span class="what"><strong>{setlistStore.setlist?.name}</strong></span>
     <span class="hint">Changes made here are not kept: edit transitions from the setlist.</span>

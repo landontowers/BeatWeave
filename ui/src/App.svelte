@@ -15,6 +15,7 @@
   import StatusFooter from './components/StatusFooter.svelte';
   import SetlistView from './components/SetlistView.svelte';
   import SetlistBar from './components/SetlistBar.svelte';
+  import TutorialLayer from './components/TutorialLayer.svelte';
   import { setlistStore } from './stores/setlist.svelte';
 
   let topBarRef = $state<ReturnType<typeof TopTransportBar> | null>(null);
@@ -98,6 +99,15 @@
   function handleKeyDown(e: KeyboardEvent) {
     uiStore.altHeld = e.altKey;
     uiStore.ctrlHeld = e.ctrlKey || e.metaKey;
+    if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const t = e.target as HTMLElement | null;
+      const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+      if (!typing) {
+        e.preventDefault();
+        uiStore.setTutorialMode(!uiStore.tutorialMode);
+        return;
+      }
+    }
     if (setlistStore.view === 'setlist') {
       handleSetlistKeyDown(e);
       return;
@@ -336,6 +346,7 @@
   {/if}
   <StatusFooter />
 </div>
+<TutorialLayer />
 
 <style>
   .app-shell {

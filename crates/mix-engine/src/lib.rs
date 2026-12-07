@@ -1,5 +1,6 @@
 pub mod art;
 pub mod library;
+pub mod library_org;
 pub mod locate;
 pub mod metadata;
 pub mod player;
@@ -8,10 +9,11 @@ pub mod renderer;
 pub mod service;
 pub mod set_songs;
 
-pub use art::{song_thumbnail, song_thumbnail_url};
+pub use art::{song_cover_url, song_thumbnail, song_thumbnail_url};
 pub use library::{
-    LibraryEntry, LibraryIndex, LibrarySnapshot, LibraryTrackStatus, StemStatus, collect_flac_files,
+    ImportReport, LibraryEntry, LibraryIndex, LibrarySnapshot, LibraryTrackStatus, StemStatus, collect_flac_files,
 };
+pub use library_org::{LibraryCrate, LibraryFolder, LibraryOrganization, OrganizeAction};
 pub use metadata::{
     export_metadata, format_cue_sheet, format_cue_timestamp, format_hms_timestamp,
     format_tracklist_json, format_tracklist_txt,

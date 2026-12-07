@@ -10,7 +10,8 @@ use mix_analysis::{PeakBucket, fingerprint_file};
 use mix_dsl::song_edit::{self, SongPart};
 use mix_dsl::{AstPatch, DslError};
 use mix_engine::{
-    EngineService, LibraryIndex, LibrarySnapshot, PreviewTransport, ProjectSnapshot, RenderOptions,
+    EngineService, ImportReport, LibraryIndex, LibrarySnapshot, OrganizeAction, PreviewTransport, ProjectSnapshot,
+    RenderOptions,
 };
 use mix_stems::{StemCache, StemEngine, StemSplitProgress};
 use mix_types::{AstOrigin, CompiledMix, StemKind, TrackPlacement};
@@ -235,19 +236,29 @@ impl LibraryWorker {
         Ok(guard.snapshot())
     }
 
-    fn import_paths(&self, inputs: &[PathBuf]) -> Result<LibrarySnapshot, String> {
+    fn import_paths(&self, inputs: &[PathBuf], folder: Option<&str>) -> Result<LibraryImported, String> {
         let cache =
             mix_analysis::AnalysisCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
-        let (queued, snap) = {
+        let (report, snap) = {
             let mut guard = self.index.lock().map_err(|e| e.to_string())?;
-            let queued = guard.import_paths(&cache, inputs);
-            (queued, guard.snapshot())
+            let report = guard.import_into(&cache, inputs, folder);
+            (report, guard.snapshot())
         };
-        if queued > 0 {
+        if report.queued > 0 {
             self.wake.notify_all();
         }
         self.emit_snapshot(&snap);
-        Ok(snap)
+        Ok(LibraryImported { snapshot: snap, report })
+    }
+
+    fn organize(&self, action: OrganizeAction) -> Result<LibraryOrganized, String> {
+        let (id, snap) = {
+            let mut guard = self.index.lock().map_err(|e| e.to_string())?;
+            let id = guard.organize(action)?;
+            (id, guard.snapshot())
+        };
+        self.emit_snapshot(&snap);
+        Ok(LibraryOrganized { snapshot: snap, id })
     }
 
     fn remove_track(&self, path: &str) -> Result<LibrarySnapshot, String> {
@@ -1225,6 +1236,12 @@ fn update_set_tempo(
         }
     }
 
+    // Choosing a tempo mode hands the tempo to it: scripted `ramp tempo` / `set tempo` lines
+    // would override either mode while the panel showed another tempo, so they go.
+    if mode_str.is_some() {
+        edits.extend(scripted_tempo_lines(&text, &ast).into_iter().map(|(s, e)| (s, e, String::new())));
+    }
+
     let mut updated = text.clone();
     if !found_set {
         let mut lines = String::new();
@@ -1234,24 +1251,69 @@ fn update_set_tempo(
         if let Some(bpm) = bpm_val {
             lines.push_str(&format!("  initial_bpm = {:.2}\n", bpm.clamp(40.0, 240.0)));
         }
+        apply_edits(&mut updated, edits);
         if !lines.is_empty() {
             updated.insert_str(0, &format!("set {{\n{lines}}}\n\n"));
         }
     } else {
-        edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        let mut last_start = usize::MAX;
-        for (s, e, rep) in edits {
-            if e <= last_start && s <= e && e <= updated.len() {
-                updated.replace_range(s..e, &rep);
-                last_start = s;
-            }
-        }
+        apply_edits(&mut updated, edits);
     }
 
     if let Some(p) = &snap.script_path {
         std::fs::write(p, &updated).map_err(|e| e.to_string())?;
     }
     eng.update_script_text(&updated).map_err(|e| e.to_string())
+}
+
+/// Byte-range replacements, applied from the end so earlier ranges stay valid; one overlapping
+/// a range already applied is skipped.
+fn apply_edits(text: &mut String, mut edits: Vec<(usize, usize, String)>) {
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut last_start = usize::MAX;
+    for (s, e, rep) in edits {
+        if e <= last_start && s <= e && e <= text.len() {
+            text.replace_range(s..e, &rep);
+            last_start = s;
+        }
+    }
+}
+
+/// The whole lines of the timeline's `ramp tempo` and `set tempo` statements (in `at` blocks
+/// too), indentation and line break included.
+fn scripted_tempo_lines(text: &str, ast: &mix_dsl::ast::MixScript) -> Vec<(usize, usize)> {
+    use mix_dsl::ast::{Spanned, TargetExpr, TimelineStmt, TopItem};
+    fn walk(stmts: &[Spanned<TimelineStmt>], out: &mut Vec<(usize, usize)>) {
+        for st in stmts {
+            match &st.node {
+                TimelineStmt::Ramp(r) if matches!(r.target, TargetExpr::Tempo) => out.push((st.span.start, st.span.end)),
+                TimelineStmt::SetParam(sp) if matches!(sp.target, TargetExpr::Tempo) => out.push((st.span.start, st.span.end)),
+                TimelineStmt::At(at) => walk(&at.body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    for item in &ast.items {
+        if let TopItem::Timeline(stmts) = &item.node {
+            walk(stmts, &mut spans);
+        }
+    }
+    let bytes = text.as_bytes();
+    spans
+        .into_iter()
+        .map(|(mut s, mut e)| {
+            while s > 0 && matches!(bytes[s - 1], b' ' | b'\t') {
+                s -= 1;
+            }
+            while e < bytes.len() && matches!(bytes[e], b' ' | b'\t' | b'\r') {
+                e += 1;
+            }
+            if e < bytes.len() && bytes[e] == b'\n' {
+                e += 1;
+            }
+            (s, e)
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -1747,18 +1809,39 @@ fn get_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
     state.library.snapshot()
 }
 
+#[derive(Debug, Serialize)]
+struct LibraryImported {
+    snapshot: LibrarySnapshot,
+    report: ImportReport,
+}
+
+#[derive(Debug, Serialize)]
+struct LibraryOrganized {
+    snapshot: LibrarySnapshot,
+    /// The folder or crate made, if the change made one.
+    id: Option<String>,
+}
+
+/// Imports files and folders into library folder `folder` (the top level when `None`).
 #[tauri::command]
 async fn import_library_paths(
     state: State<'_, AppState>,
     paths: Vec<String>,
-) -> Result<LibrarySnapshot, String> {
+    folder: Option<String>,
+) -> Result<LibraryImported, String> {
     let lib = Arc::clone(&state.library);
     tauri::async_runtime::spawn_blocking(move || {
         let inputs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        lib.import_paths(&inputs)
+        lib.import_paths(&inputs, folder.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Creates, renames, moves or deletes a library folder or crate, or files songs in them.
+#[tauri::command]
+fn library_organize(state: State<'_, AppState>, action: OrganizeAction) -> Result<LibraryOrganized, String> {
+    state.library.organize(action)
 }
 
 #[tauri::command]
@@ -2031,6 +2114,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             v2::setlist_new,
             v2::song_art,
+            v2::song_cover,
             v2::setlist_open,
             v2::setlist_import,
             v2::setlist_current,
@@ -2057,6 +2141,7 @@ fn main() {
             add_song_to_deck,
             get_library,
             import_library_paths,
+            library_organize,
             remove_library_track,
             split_track_stems,
             split_placement_stems,
@@ -2100,6 +2185,19 @@ fn main() {
 mod tests {
     use super::*;
     use mix_types::{AstOrigin, PitchMode, SyncMode};
+
+    #[test]
+    fn choosing_a_tempo_mode_removes_the_scripted_tempo_lines() {
+        let src = "set { initial_bpm = 145 }\ntimeline {\n  ramp tempo from 145 at 32b to 142.5 at 120b curve s_curve\n  at 200b {\n    set tempo = 150 at 200b\n    ramp deck[A].fader from 100% at 200b to 0% at 210b\n  }\n}\n";
+        let ast = mix_dsl::parse_script(src).unwrap();
+        let mut out = src.to_string();
+        apply_edits(&mut out, scripted_tempo_lines(src, &ast).into_iter().map(|(s, e)| (s, e, String::new())).collect());
+        assert_eq!(
+            out,
+            "set { initial_bpm = 145 }\ntimeline {\n  at 200b {\n    ramp deck[A].fader from 100% at 200b to 0% at 210b\n  }\n}\n"
+        );
+        mix_dsl::parse_script(&out).unwrap();
+    }
 
     #[test]
     fn helpers_find_placements_and_filter_song_effects() {

@@ -9,6 +9,8 @@ use mix_stems::{ExecutionProviderKind, StemCache};
 use mix_types::StemKind;
 use serde::{Deserialize, Serialize};
 
+use crate::library_org::{LibraryCrate, LibraryFolder, LibraryOrganization, OrganizeAction};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LibraryTrackStatus {
     Pending,
@@ -68,6 +70,27 @@ pub struct LibrarySnapshot {
     pub stem_splitting: Option<String>,
     #[serde(default)]
     pub stem_queued: usize,
+    /// The library's folders and crates (see [`crate::library_org`]).
+    #[serde(default)]
+    pub folders: Vec<LibraryFolder>,
+    #[serde(default)]
+    pub crates: Vec<LibraryCrate>,
+    /// Fingerprint → folder id, for songs in a folder.
+    #[serde(default)]
+    pub song_folders: std::collections::BTreeMap<String, String>,
+}
+
+/// What an import did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ImportReport {
+    /// Songs new to the library.
+    pub added: usize,
+    /// Of those, the ones queued for analysis (the rest were analysed before).
+    pub queued: usize,
+    /// Songs the library had at a path that no longer exists, now found at the new one.
+    pub relocated: usize,
+    /// Files skipped because the library has the same song at another path.
+    pub duplicates: Vec<String>,
 }
 
 fn now_ms() -> u64 {
@@ -171,6 +194,7 @@ fn populate_stem_cache_state(entry: &mut LibraryEntry, stem_cache: Option<&StemC
 pub struct LibraryIndex {
     index_path: PathBuf,
     entries: HashMap<String, LibraryEntry>,
+    org: LibraryOrganization,
 }
 
 impl LibraryIndex {
@@ -217,10 +241,67 @@ impl LibraryIndex {
                 }
             }
         }
-        Self {
-            index_path,
-            entries,
+        let org = Self::load_org(&index_path, &entries);
+        Self { index_path, entries, org }
+    }
+
+    fn org_path(index_path: &Path) -> PathBuf {
+        index_path.with_file_name("organization.json")
+    }
+
+    /// The saved organisation, without songs that left the library. With none saved yet (a
+    /// library from before folders), one folder per folder the songs are in on disk.
+    fn load_org(index_path: &Path, entries: &HashMap<String, LibraryEntry>) -> LibraryOrganization {
+        let path = Self::org_path(index_path);
+        let known: HashSet<String> = entries.values().filter_map(|e| e.content_hash.clone()).collect();
+        let saved = std::fs::read(&path).ok().map(|bytes| serde_json::from_slice::<LibraryOrganization>(&bytes));
+        let mut org = match saved {
+            Some(Ok(org)) => org,
+            Some(Err(_)) => {
+                let _ = std::fs::rename(&path, path.with_extension("json.unreadable"));
+                LibraryOrganization::default()
+            }
+            None => {
+                let mut org = LibraryOrganization::default();
+                let mut sorted: Vec<&LibraryEntry> = entries.values().collect();
+                sorted.sort_by(|a, b| a.path.cmp(&b.path));
+                for e in sorted {
+                    let (Some(hash), Some(dir)) =
+                        (&e.content_hash, Path::new(&e.path).parent().and_then(|d| d.file_name()))
+                    else {
+                        continue;
+                    };
+                    let folder = org.ensure_folder(&dir.to_string_lossy(), None);
+                    org.song_folders.insert(hash.clone(), folder);
+                }
+                if !entries.is_empty() {
+                    Self::write_org(&path, &org);
+                }
+                org
+            }
+        };
+        org.prune(&known);
+        org
+    }
+
+    fn write_org(path: &Path, org: &LibraryOrganization) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
+        if let Ok(json) = serde_json::to_vec_pretty(org) {
+            let _ = write_atomic(path, &json);
+        }
+    }
+
+    fn persist_org(&self) {
+        Self::write_org(&Self::org_path(&self.index_path), &self.org);
+    }
+
+    /// Changes the library's folders or crates; returns the id of a folder or crate it made.
+    pub fn organize(&mut self, action: OrganizeAction) -> Result<Option<String>, String> {
+        let made = self.org.apply(action)?;
+        self.persist_org();
+        Ok(made)
     }
 
     fn persist(&self) {
@@ -233,58 +314,126 @@ impl LibraryIndex {
         }
     }
 
-    /// Imports `.flac` files and directories recursively. Cached tracks become `Ready`
-    /// immediately; uncached tracks enter `Pending` for background analysis.
-    /// Returns the number of tracks newly queued for analysis.
+    /// Imports `.flac` files and directories recursively; see [`Self::import_into`]. Returns the
+    /// number of tracks newly queued for analysis.
     pub fn import_paths(&mut self, cache: &AnalysisCache, inputs: &[PathBuf]) -> usize {
-        let files = collect_flac_files(inputs);
-        let mut queued = 0usize;
-        let base_ts = now_ms();
+        self.import_into(cache, inputs, None).queued
+    }
 
-        for (idx, path) in files.into_iter().enumerate() {
-            let key = path.to_string_lossy().into_owned();
-            if let Some(existing) = self.entries.get(&key) {
-                if existing.status == LibraryTrackStatus::Ready
-                    || existing.status == LibraryTrackStatus::Pending
-                    || existing.status == LibraryTrackStatus::Analyzing
-                {
+    /// Imports `.flac` files and directories recursively into library folder `folder` (`None`:
+    /// the top level). A directory comes in as a folder of its name, its subdirectories as
+    /// folders inside it. Cached tracks become `Ready` immediately; uncached tracks enter
+    /// `Pending` for background analysis.
+    ///
+    /// The library holds each song once, by fingerprint: a file it already has at another path
+    /// is skipped, unless that path no longer exists, in which case the song moves to the new
+    /// one. Songs already in the library keep their folder.
+    pub fn import_into(&mut self, cache: &AnalysisCache, inputs: &[PathBuf], folder: Option<&str>) -> ImportReport {
+        let mut report = ImportReport::default();
+        let base_ts = now_ms();
+        let folder = folder.filter(|f| self.org.folder(f).is_some()).map(str::to_string);
+        let mut by_hash: HashMap<String, String> = self
+            .entries
+            .values()
+            .filter_map(|e| Some((e.content_hash.clone()?, e.path.clone())))
+            .collect();
+        let mut idx = 0u64;
+
+        for input in inputs {
+            let root = input.is_dir().then(|| normalize_path(input));
+            for path in collect_flac_files(std::slice::from_ref(input)) {
+                idx += 1;
+                let key = path.to_string_lossy().into_owned();
+                if self.entries.get(&key).is_some_and(|e| e.status != LibraryTrackStatus::Failed) {
                     continue;
                 }
+                let hash = fingerprint_file(&path).ok();
+
+                // The same song at another path: keep one.
+                if let Some(other) = hash.as_ref().and_then(|h| by_hash.get(h)).filter(|o| **o != key).cloned() {
+                    if Path::new(&other).exists() {
+                        report.duplicates.push(format!("{key} is already in the library as {other}"));
+                        continue;
+                    }
+                    if let Some(mut moved) = self.entries.remove(&other) {
+                        moved.path = key.clone();
+                        if moved.status == LibraryTrackStatus::Failed {
+                            moved.status = LibraryTrackStatus::Pending;
+                            moved.error = None;
+                            if let Ok(Some(cached)) = cache.try_load_cached(moved.title.clone(), &path) {
+                                entry_from_analysis(&mut moved, &cached);
+                            } else {
+                                report.queued += 1;
+                            }
+                        }
+                        self.entries.insert(key.clone(), moved);
+                        if let Some(h) = &hash {
+                            by_hash.insert(h.clone(), key.clone());
+                        }
+                        report.relocated += 1;
+                        continue;
+                    }
+                }
+
+                let (title, artist, duration_sec) = read_display_metadata(&path);
+                let mut entry = LibraryEntry {
+                    path: key.clone(),
+                    title: title.clone(),
+                    artist,
+                    duration_sec,
+                    bpm: None,
+                    first_downbeat_sec: None,
+                    key: None,
+                    integrated_lufs: None,
+                    status: LibraryTrackStatus::Pending,
+                    error: None,
+                    added_at_ms: base_ts.saturating_add(idx),
+                    content_hash: hash.clone(),
+                    stem_status: StemStatus::NotSplit,
+                    stem_progress: None,
+                    stem_stage: None,
+                    stem_provider: None,
+                    stem_error: None,
+                    stem_files: None,
+                };
+                if let Ok(Some(cached)) = cache.try_load_cached(title, &path) {
+                    entry_from_analysis(&mut entry, &cached);
+                } else {
+                    report.queued += 1;
+                }
+                let was_known = self.entries.insert(key.clone(), entry).is_some();
+                if !was_known {
+                    report.added += 1;
+                }
+
+                // Its folder: the target, or the folder mirroring its directory.
+                if let Some(h) = &hash {
+                    by_hash.insert(h.clone(), key.clone());
+                    if !self.org.song_folders.contains_key(h) {
+                        let mut target = folder.clone();
+                        if let Some(root) = &root {
+                            let mut dirs: Vec<String> = Vec::new();
+                            if let Some(name) = root.file_name() {
+                                dirs.push(name.to_string_lossy().into_owned());
+                            }
+                            if let Some(rel) = path.parent().and_then(|p| p.strip_prefix(root).ok()) {
+                                dirs.extend(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+                            }
+                            for d in dirs {
+                                target = Some(self.org.ensure_folder(&d, target.as_deref()));
+                            }
+                        }
+                        if let Some(t) = target {
+                            self.org.song_folders.insert(h.clone(), t);
+                        }
+                    }
+                }
             }
-
-            let (title, artist, duration_sec) = read_display_metadata(&path);
-
-            let mut entry = LibraryEntry {
-                path: key.clone(),
-                title: title.clone(),
-                artist,
-                duration_sec,
-                bpm: None,
-                first_downbeat_sec: None,
-                key: None,
-                integrated_lufs: None,
-                status: LibraryTrackStatus::Pending,
-                error: None,
-                added_at_ms: base_ts.saturating_add(idx as u64),
-                content_hash: fingerprint_file(&path).ok(),
-                stem_status: StemStatus::NotSplit,
-                stem_progress: None,
-                stem_stage: None,
-                stem_provider: None,
-                stem_error: None,
-                stem_files: None,
-            };
-
-            if let Ok(Some(cached)) = cache.try_load_cached(title, &path) {
-                entry_from_analysis(&mut entry, &cached);
-            } else {
-                queued += 1;
-            }
-            self.entries.insert(key, entry);
         }
 
         self.persist();
-        queued
+        self.persist_org();
+        report
     }
 
     /// Marks any entry missing from `cache` as `Pending` so background workers re-analyze it.
@@ -338,12 +487,18 @@ impl LibraryIndex {
         }
     }
 
+    /// Removes a song from the library (the file stays on disk), and so from its folder and
+    /// every crate.
     pub fn remove_track(&mut self, path: &str) -> bool {
-        let removed = self.entries.remove(path).is_some();
-        if removed {
-            self.persist();
+        let Some(removed) = self.entries.remove(path) else { return false };
+        if let Some(hash) = removed.content_hash
+            && !self.entries.values().any(|e| e.content_hash.as_ref() == Some(&hash))
+        {
+            self.org.forget_song(&hash);
+            self.persist_org();
         }
-        removed
+        self.persist();
+        true
     }
 
     pub fn snapshot(&self) -> LibrarySnapshot {
@@ -390,6 +545,9 @@ impl LibraryIndex {
             failed,
             stem_splitting,
             stem_queued,
+            folders: self.org.folders.clone(),
+            crates: self.org.crates.clone(),
+            song_folders: self.org.song_folders.clone(),
         }
     }
 
@@ -527,6 +685,70 @@ mod tests {
             }
         }
         encode_flac_24bit(path, sr, &buf, &buf).unwrap();
+    }
+
+    #[test]
+    fn folders_mirror_imports_and_each_song_is_in_the_library_once() {
+        let base = std::env::temp_dir().join(format!("djms_library_org_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let house = base.join("music").join("House");
+        let deep = house.join("Deep");
+        let elsewhere = base.join("downloads");
+        for d in [&deep, &elsewhere] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let index_path = base.join("cache").join("library").join("index.json");
+        let a = house.join("A.flac");
+        let b = deep.join("B.flac");
+        write_test_kick_flac(&a, 128.0, 8);
+        write_test_kick_flac(&b, 124.0, 8);
+        let cache = AnalysisCache::new(base.join("cache")).unwrap();
+        let mut lib = LibraryIndex::load_or_new(index_path.clone(), &cache);
+
+        // A folder comes in as House/Deep in the library.
+        let report = lib.import_into(&cache, std::slice::from_ref(&house), None);
+        assert_eq!((report.added, report.duplicates.len()), (2, 0));
+        let snap = lib.snapshot();
+        let name = |id: &str| snap.folders.iter().find(|f| f.id == id).unwrap().name.clone();
+        let hash_of = |p: &Path| fingerprint_file(p).unwrap();
+        let (ha, hb) = (hash_of(&a), hash_of(&b));
+        assert_eq!(name(&snap.song_folders[&ha]), "House");
+        let deep_id = snap.song_folders[&hb].clone();
+        assert_eq!(name(&deep_id), "Deep");
+        assert_eq!(snap.folders.iter().find(|f| f.id == deep_id).unwrap().parent, Some(snap.song_folders[&ha].clone()));
+
+        // The same song copied elsewhere is not added again.
+        let copy = elsewhere.join("A copy.flac");
+        std::fs::copy(&a, &copy).unwrap();
+        let report = lib.import_into(&cache, std::slice::from_ref(&copy), None);
+        assert_eq!((report.added, report.duplicates.len()), (0, 1));
+        assert_eq!(lib.snapshot().total, 2);
+
+        // Once the original is gone, importing the copy moves the song there, folder and all.
+        let crate_id = lib.organize(OrganizeAction::CreateCrate { name: "Peak".into() }).unwrap().unwrap();
+        lib.organize(OrganizeAction::AddToCrate { id: crate_id, hashes: vec![ha.clone()] }).unwrap();
+        std::fs::remove_file(&a).unwrap();
+        let report = lib.import_into(&cache, std::slice::from_ref(&copy), None);
+        assert_eq!((report.added, report.relocated), (0, 1));
+        let snap = lib.snapshot();
+        assert_eq!(snap.total, 2);
+        assert!(snap.tracks.iter().any(|t| t.path == normalize_path(&copy).to_string_lossy()));
+        assert!(snap.song_folders.contains_key(&ha) && snap.crates[0].songs == vec![ha.clone()]);
+
+        // Folders and crates come back on reload; removing a song takes it out of both.
+        let mut lib = LibraryIndex::load_or_new(index_path.clone(), &cache);
+        assert_eq!(lib.snapshot().crates[0].songs, vec![ha.clone()]);
+        lib.remove_track(&normalize_path(&copy).to_string_lossy());
+        let snap = lib.snapshot();
+        assert!(snap.crates[0].songs.is_empty() && !snap.song_folders.contains_key(&ha));
+
+        // A library from before folders gets one folder per folder on disk.
+        std::fs::remove_file(index_path.with_file_name("organization.json")).unwrap();
+        let lib = LibraryIndex::load_or_new(index_path, &cache);
+        let snap = lib.snapshot();
+        assert_eq!(snap.folders.len(), 1);
+        assert_eq!((snap.folders[0].name.as_str(), snap.song_folders.get(&hb)), ("Deep", Some(&snap.folders[0].id)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

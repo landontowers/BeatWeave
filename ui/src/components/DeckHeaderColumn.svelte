@@ -6,6 +6,7 @@
   } from '../lib/deckLayout';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
+  import { tutorial } from '../tutorials/tutorial.ts';
 
   const decks = $derived(projectStore.snapshot?.compiled.decks ?? ['A', 'B']);
 
@@ -107,6 +108,7 @@
       class="deck-header"
       class:dimmed={(projectStore.soloDeck !== null && !isSolo) || isMuted}
       style:height={`${uiStore.laneHeight}px`}
+      use:tutorial={'timeline.deck'}
     >
       <div class="title-row">
         <span class="deck-name">Deck {deck}</span>
@@ -116,6 +118,7 @@
             class="remove-btn"
             aria-label={`Remove Deck ${deck}`}
             title={`Remove Deck ${deck}`}
+            use:tutorial={'timeline.deck-remove'}
             onclick={() => handleRemoveLastDeck(deck)}
           >
             &times;
@@ -129,6 +132,7 @@
           class="mini-btn solo-btn tabular"
           aria-pressed={isSolo}
           title={`Solo Deck ${deck} (${idx + 1})`}
+          use:tutorial={'timeline.solo-mute'}
           onclick={() => projectStore.toggleSoloDeck(deck)}
         >
           S
@@ -138,6 +142,7 @@
           class="mini-btn mute-btn tabular"
           aria-pressed={isMuted}
           title={`Mute Deck ${deck}`}
+          use:tutorial={'timeline.solo-mute'}
           onclick={() => projectStore.toggleMuteDeck(deck)}
         >
           M
@@ -148,6 +153,7 @@
           disabled={!projectStore.snapshot}
           aria-label={`Add song from Library onto Deck ${deck}`}
           title={`Add song from Library onto Deck ${deck}`}
+          use:tutorial={'timeline.deck-add-song'}
           onclick={() => handleImportToDeck(deck)}
         >
           +
@@ -171,6 +177,7 @@
         class="deck-resizer"
         class:active={resizingIdx === idx}
         title="Drag edge to resize all decks; double-click to auto-fit"
+        use:tutorial={'timeline.deck-resize'}
         onpointerdown={(e) => handleDeckResizeDown(e, idx)}
         onpointermove={handleDeckResizeMove}
         onpointerup={handleDeckResizeUp}
