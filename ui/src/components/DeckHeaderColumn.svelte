@@ -5,6 +5,7 @@
     draggedDeckHeight,
   } from '../lib/deckLayout';
   import { projectStore } from '../stores/project.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { tutorial } from '../tutorials/tutorial.ts';
 
@@ -72,11 +73,11 @@
 
   function deckMeterLevel(deck: string): number {
     const snap = projectStore.snapshot;
-    if (!snap || !projectStore.isPlaying) return 0;
-    if (projectStore.soloDeck !== null && projectStore.soloDeck !== deck) return 0;
-    if (projectStore.mutedDecks.includes(deck)) return 0;
+    if (!snap || !transportStore.isPlaying) return 0;
+    if (transportStore.soloDeck !== null && transportStore.soloDeck !== deck) return 0;
+    if (transportStore.mutedDecks.includes(deck)) return 0;
 
-    const curBeat = projectStore.cursorBeat;
+    const curBeat = transportStore.cursorBeat;
     let level = 0;
     for (const p of snap.compiled.placements) {
       if (p.deck !== deck) continue;
@@ -101,12 +102,12 @@
 
 <div class="deck-headers" aria-label="Deck headers">
   {#each decks as deck, idx}
-    {@const isSolo = projectStore.soloDeck === deck}
-    {@const isMuted = projectStore.mutedDecks.includes(deck)}
+    {@const isSolo = transportStore.soloDeck === deck}
+    {@const isMuted = transportStore.mutedDecks.includes(deck)}
     {@const meter = deckMeterLevel(deck)}
     <div
       class="deck-header"
-      class:dimmed={(projectStore.soloDeck !== null && !isSolo) || isMuted}
+      class:dimmed={(transportStore.soloDeck !== null && !isSolo) || isMuted}
       style:height={`${uiStore.laneHeight}px`}
       use:tutorial={'timeline.deck'}
     >
@@ -133,7 +134,7 @@
           aria-pressed={isSolo}
           title={`Solo Deck ${deck} (${idx + 1})`}
           use:tutorial={'timeline.solo-mute'}
-          onclick={() => projectStore.toggleSoloDeck(deck)}
+          onclick={() => transportStore.toggleSoloDeck(deck)}
         >
           S
         </button>
@@ -143,7 +144,7 @@
           aria-pressed={isMuted}
           title={`Mute Deck ${deck}`}
           use:tutorial={'timeline.solo-mute'}
-          onclick={() => projectStore.toggleMuteDeck(deck)}
+          onclick={() => transportStore.toggleMuteDeck(deck)}
         >
           M
         </button>

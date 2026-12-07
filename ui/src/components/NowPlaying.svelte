@@ -5,8 +5,8 @@
 
   import type { SetlistJoint, SetlistSong } from '../ipc/types';
   import { bpmLabel as bpm, clock } from '../lib/format';
-  import { projectStore } from '../stores/project.svelte';
   import { setlistStore } from '../stores/setlist.svelte';
+  import { transportStore } from '../stores/transport.svelte';
 
   interface Props {
     songs: SetlistSong[];
@@ -31,7 +31,7 @@
   const cover = $derived(setlistStore.covers[song.hash] ?? setlistStore.art[song.hash] ?? null);
   const start = $derived(song.start_sec);
   const dur = $derived(Math.max(song.duration_sec, 1e-6));
-  const now = $derived(projectStore.cursorSec);
+  const now = $derived(transportStore.cursorSec);
   const elapsed = $derived(Math.min(dur, Math.max(0, now - start)));
   /** Until when the previous song still plays under this one. */
   const mixInEnd = $derived(prev ? Math.min(start + dur, prev.start_sec + prev.duration_sec) : start);

@@ -2,6 +2,8 @@
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
   import { formatDeckClipLabel } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
+  import { selectionStore } from '../stores/selection.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { libraryStore } from '../stores/library.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { tutorial } from '../tutorials/tutorial.ts';
@@ -26,7 +28,7 @@
     Math.min(100 - lensLeftPct, Math.max(1.5, (uiStore.visibleBeats / maxBeats) * 100)),
   );
   const playheadPct = $derived(
-    Math.min(100, Math.max(0, (projectStore.cursorBeat / maxBeats) * 100)),
+    Math.min(100, Math.max(0, (transportStore.cursorBeat / maxBeats) * 100)),
   );
 
   function handleTrenchPointerDown(e: PointerEvent) {
@@ -148,11 +150,11 @@
       }
     }}
   >
-    {#if projectStore.hasValidInOut}
+    {#if transportStore.hasValidInOut}
       <div
         class="mm-inout"
-        style:left={`${(projectStore.inBeat! / maxBeats) * 100}%`}
-        style:width={`${((projectStore.outBeat! - projectStore.inBeat!) / maxBeats) * 100}%`}
+        style:left={`${(transportStore.inBeat! / maxBeats) * 100}%`}
+        style:width={`${((transportStore.outBeat! - transportStore.inBeat!) / maxBeats) * 100}%`}
       ></div>
     {/if}
 
@@ -160,7 +162,7 @@
       {#each projectStore.snapshot.compiled.placements as p}
         {@const dIdx = Math.max(0, decks.indexOf(p.deck))}
         {@const rowH = 100 / Math.max(1, decks.length)}
-        {@const isSelected = projectStore.isPlacementSelected(p.id)}
+        {@const isSelected = selectionStore.isPlacementSelected(p.id)}
         {@const sc = songColors.get(p.track_id) ?? DEFAULT_SONG_COLOR}
         {@const asset = projectStore.snapshot.compiled.tracks[p.track_id]}
         {@const clipPlayBpm =

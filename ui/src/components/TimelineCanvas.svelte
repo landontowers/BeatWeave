@@ -48,6 +48,8 @@
   } from '../lib/clipSplitSeam';
   import { formatDeckClipLabel, formatTrackDisplayName } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
+  import { selectionStore } from '../stores/selection.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { libraryStore } from '../stores/library.svelte';
   import { setlistStore } from '../stores/setlist.svelte';
   import { uiStore } from '../stores/ui.svelte';
@@ -313,7 +315,7 @@
   }
 
   function evalMixBpmAtBeat(beat: number): number {
-    return pureEvalMixBpmAtBeat(projectStore.snapshot?.compiled, beat, projectStore.currentBpm);
+    return pureEvalMixBpmAtBeat(projectStore.snapshot?.compiled, beat, transportStore.currentBpm);
   }
 
   function drawHeaderStatic() {
@@ -350,11 +352,11 @@
     const maxBeats = uiStore.totalBeats();
 
     // [In .. Out] loop range on the ruler: amber while looping, grey when not.
-    if (projectStore.hasValidInOut) {
-      const ix0 = Math.max(0, beatToX(projectStore.inBeat!, pxPerBeat));
-      const ix1 = Math.min(width, beatToX(projectStore.outBeat!, pxPerBeat));
+    if (transportStore.hasValidInOut) {
+      const ix0 = Math.max(0, beatToX(transportStore.inBeat!, pxPerBeat));
+      const ix1 = Math.min(width, beatToX(transportStore.outBeat!, pxPerBeat));
       if (ix1 > ix0) {
-        const on = projectStore.loopRange;
+        const on = transportStore.loopRange;
         ctx.fillStyle = on ? 'rgba(245, 158, 11, 0.18)' : 'rgba(161, 161, 170, 0.12)';
         ctx.fillRect(ix0, 0, ix1 - ix0, RULER_H);
         ctx.fillStyle = on ? 'rgba(245, 158, 11, 0.85)' : 'rgba(161, 161, 170, 0.45)';
@@ -478,7 +480,7 @@
 
     // Playhead cap & vertical line across Ruler + Tempo strip
     const pxPerBeat = width / uiStore.visibleBeats;
-    const px = beatToX(projectStore.cursorBeat, pxPerBeat);
+    const px = beatToX(transportStore.cursorBeat, pxPerBeat);
     if (px >= -6 && px <= width + 6) {
       ctx.fillStyle = '#ef4444';
       ctx.beginPath();
@@ -562,7 +564,7 @@
           Math.min(1, (downbeatBeats + cueInBeats + durBeats) / Math.max(1, totalTrackBeats)),
         );
         const sc = songColors.get(p.track_id) ?? songColorByIndex(0);
-        const isSelected = projectStore.isPlacementSelected(p.id);
+        const isSelected = selectionStore.isPlacementSelected(p.id);
         out.push({
           trackId: p.track_id,
           x0,
@@ -724,7 +726,7 @@
               : p.set_start_beat;
           const durBeats = isTrimmed ? draggingTrim!.durationBeats : p.duration_beats;
           const cueInBeats = isTrimmed ? draggingTrim!.cueInBeat : p.track_cue_in_beat;
-          const isSelected = projectStore.isPlacementSelected(p.id);
+          const isSelected = selectionStore.isPlacementSelected(p.id);
 
           // Trim re-expansion ghost outline showing full uncropped recording bounds
           if (isTrimmed) {
@@ -897,7 +899,7 @@
             p.sync_mode === 'FreeRun'
               ? (asset?.beatgrid.bpm ?? evalMixBpmAtBeat(startBeat))
               : snap.compiled.tempo_mode === 'Manual'
-                ? (snap.compiled.initial_bpm ?? projectStore.currentBpm)
+                ? (snap.compiled.initial_bpm ?? transportStore.currentBpm)
                 : (p.target_bpm ?? evalMixBpmAtBeat(startBeat));
           const clipInfo = formatDeckClipLabel({
             trackId: p.track_id,
@@ -946,8 +948,8 @@
           const activeLoop =
             draggingLoop && draggingLoop.placement.id === p.id
               ? draggingLoop
-              : projectStore.loopRegion && projectStore.loopRegion.placementId === p.id
-                ? projectStore.loopRegion
+              : selectionStore.loopRegion && selectionStore.loopRegion.placementId === p.id
+                ? selectionStore.loopRegion
                 : null;
           if (activeLoop && activeLoop.endBeat > activeLoop.startBeat) {
             const lx0 = Math.max(0, beatToX(activeLoop.startBeat, pxPerBeat));
@@ -959,7 +961,7 @@
               ctx.lineWidth = 2;
               ctx.strokeRect(lx0, clipTop, lx1 - lx0, clipH);
               ctx.lineWidth = 1;
-              const loopLbl = `Loop ${(activeLoop.endBeat - activeLoop.startBeat).toFixed(2)}b ×${projectStore.loopCount}`;
+              const loopLbl = `Loop ${(activeLoop.endBeat - activeLoop.startBeat).toFixed(2)}b ×${selectionStore.loopCount}`;
               ctx.fillStyle = 'rgba(9, 9, 11, 0.82)';
               ctx.fillRect(lx0 + 3, clipBottom - 18, ctx.measureText(loopLbl).width + 8, 15);
               ctx.fillStyle = '#fde68a';
@@ -1130,9 +1132,9 @@
         }
 
         // Dim muted or non-soloed deck lanes
-        const isMuted = projectStore.mutedDecks.includes(deckId);
+        const isMuted = transportStore.mutedDecks.includes(deckId);
         const isDimmedBySolo =
-          projectStore.soloDeck !== null && projectStore.soloDeck !== deckId;
+          transportStore.soloDeck !== null && transportStore.soloDeck !== deckId;
         if (isMuted || isDimmedBySolo) {
           ctx.fillStyle = 'rgba(9, 9, 11, 0.56)';
           ctx.fillRect(0, y0, width, laneH - 1);
@@ -1196,10 +1198,10 @@
     ctx.scale(dpr, dpr);
 
     // Loop range boundaries down the lanes while looping.
-    if (projectStore.loopRange && projectStore.hasValidInOut) {
+    if (transportStore.loopRange && transportStore.hasValidInOut) {
       const ppb = width / uiStore.visibleBeats;
       ctx.fillStyle = 'rgba(245, 158, 11, 0.55)';
-      for (const b of [projectStore.inBeat!, projectStore.outBeat!]) {
+      for (const b of [transportStore.inBeat!, transportStore.outBeat!]) {
         const x = beatToX(b, ppb);
         if (x >= -1 && x <= width + 1) ctx.fillRect(Math.round(x) - 0.5, 0, 1, height);
       }
@@ -1370,7 +1372,7 @@
     }
 
     // Playhead vertical line
-    const px = beatToX(projectStore.cursorBeat, pxPerBeat);
+    const px = beatToX(transportStore.cursorBeat, pxPerBeat);
     if (px >= 0 && px <= width) {
       ctx.strokeStyle = '#ef4444';
       ctx.lineWidth = 1.5;
@@ -1394,8 +1396,8 @@
 
   // Follow Playhead (only when explicitly enabled by user; scrolling turns it off)
   $effect(() => {
-    if (uiStore.followPlayhead && projectStore.isPlaying) {
-      const b = projectStore.cursorBeat;
+    if (uiStore.followPlayhead && transportStore.isPlaying) {
+      const b = transportStore.cursorBeat;
       if (b < uiStore.viewStartBeat || b > uiStore.viewStartBeat + uiStore.visibleBeats * 0.92) {
         uiStore.viewStartBeat = Math.max(0, b - uiStore.visibleBeats * 0.1);
         uiStore.clampViewport();
@@ -1423,7 +1425,7 @@
       draggingDeckHeight = null;
       pendingAnchor = null;
       if (draggingBox) {
-        projectStore.selectedPlacementIds = draggingBox.priorIds;
+        selectionStore.replaceSelection(draggingBox.priorIds);
         draggingBox = null;
       }
       clipMenu = null;
@@ -1436,7 +1438,7 @@
     if (
       !projectStore.snapshot ||
       projectStore.activeManipulation !== pendingAnchor.spec.kind ||
-      projectStore.loopSelectMode
+      selectionStore.loopSelectMode
     ) {
       pendingAnchor = null;
       return;
@@ -1480,7 +1482,7 @@
   $effect(() => {
     void projectStore.snapshot;
     void projectStore.peaksByTrack;
-    void projectStore.selectedPlacementIds;
+    void selectionStore.selectedPlacementIds;
     void uiStore.viewStartBeat;
     void uiStore.visibleBeats;
     void uiStore.laneHeight;
@@ -1496,14 +1498,14 @@
     void projectStore.snapshot;
     void projectStore.peaksByTrack;
     void projectStore.activeManipulation;
-    void projectStore.selectedPlacementIds;
-    void projectStore.soloDeck;
-    void projectStore.mutedDecks;
-    void projectStore.loopRegion;
-    void projectStore.loopCount;
-    void projectStore.inBeat;
-    void projectStore.outBeat;
-    void projectStore.loopRange;
+    void selectionStore.selectedPlacementIds;
+    void transportStore.soloDeck;
+    void transportStore.mutedDecks;
+    void selectionStore.loopRegion;
+    void selectionStore.loopCount;
+    void transportStore.inBeat;
+    void transportStore.outBeat;
+    void transportStore.loopRange;
     void uiStore.viewStartBeat;
     void uiStore.visibleBeats;
     void uiStore.laneHeight;
@@ -1530,7 +1532,7 @@
   // Lightweight 60fps overlay redraw (only playhead + drag tooltips/marquee)
   $effect(() => {
     void projectStore.snapshot;
-    void projectStore.cursorBeat;
+    void transportStore.cursorBeat;
     void uiStore.viewStartBeat;
     void uiStore.visibleBeats;
     void uiStore.laneHeight;
@@ -1612,9 +1614,9 @@
 
   /** What pressing the ruler at (x, y) would grab of the loop range, if anything. */
   function cycleHit(x: number, y: number, pxPerBeat: number): 'in' | 'out' | 'body' | null {
-    if (!projectStore.hasValidInOut) return null;
-    const ix0 = beatToX(projectStore.inBeat!, pxPerBeat);
-    const ix1 = beatToX(projectStore.outBeat!, pxPerBeat);
+    if (!transportStore.hasValidInOut) return null;
+    const ix0 = beatToX(transportStore.inBeat!, pxPerBeat);
+    const ix1 = beatToX(transportStore.outBeat!, pxPerBeat);
     if (Math.abs(x - ix0) <= CYCLE_EDGE_PX) return 'in';
     if (Math.abs(x - ix1) <= CYCLE_EDGE_PX) return 'out';
     if (x > ix0 && x < ix1 && y <= CYCLE_BAND_H) return 'body';
@@ -1628,12 +1630,12 @@
       const pxPerBeat = width / uiStore.visibleBeats;
       const hit = y <= RULER_H ? cycleHit(x, y, pxPerBeat) : null;
       if (hit === 'in' || hit === 'out') return 'timeline.loop-range';
-      if (Math.abs(x - beatToX(projectStore.cursorBeat, pxPerBeat)) <= 4) return 'timeline.playhead';
+      if (Math.abs(x - beatToX(transportStore.cursorBeat, pxPerBeat)) <= 4) return 'timeline.playhead';
       if (
         y <= RULER_H &&
-        projectStore.hasValidInOut &&
-        x > beatToX(projectStore.inBeat!, pxPerBeat) &&
-        x < beatToX(projectStore.outBeat!, pxPerBeat)
+        transportStore.hasValidInOut &&
+        x > beatToX(transportStore.inBeat!, pxPerBeat) &&
+        x < beatToX(transportStore.outBeat!, pxPerBeat)
       ) {
         return 'timeline.loop-range';
       }
@@ -1655,7 +1657,7 @@
     if (y > RULER_H) {
       // Master Tempo Strip visualizes auto/song BPM transitions; allow seeking along the beat.
       draggingRuler = { mode: 'scrub' };
-      await projectStore.seekToBeat(beat);
+      await transportStore.seekToBeat(beat);
       return;
     }
 
@@ -1666,15 +1668,14 @@
       draggingRuler = {
         mode: 'cycle-move',
         grabBeat: xToBeat(x, pxPerBeat),
-        in0: projectStore.inBeat!,
-        out0: projectStore.outBeat!,
+        in0: transportStore.inBeat!,
+        out0: transportStore.outBeat!,
         x0: x,
         moved: false,
       };
     } else if (e.shiftKey) {
       draggingRuler = { mode: 'inout', anchorBeat: beat };
-      projectStore.inBeat = beat;
-      projectStore.outBeat = beat + uiStore.currentSnapStep();
+      transportStore.setInOutRange(beat, beat + uiStore.currentSnapStep());
     } else {
       draggingRuler = { mode: 'press', anchorBeat: beat, x0: x };
     }
@@ -1698,29 +1699,25 @@
     const step = uiStore.currentSnapStep() || 0.25;
     const drag = draggingRuler;
     if (drag.mode === 'scrub') {
-      projectStore.cursorBeat = snapped;
-      projectStore.cursorSec = (snapped * 60) / (projectStore.currentBpm || 128);
+      transportStore.setCursorPreview(snapped);
     } else if (drag.mode === 'press') {
       if (Math.abs(x - drag.x0) > 4) {
         draggingRuler = { mode: 'inout', anchorBeat: drag.anchorBeat };
-        projectStore.inBeat = Math.min(drag.anchorBeat, snapped);
-        projectStore.outBeat = Math.max(drag.anchorBeat, snapped);
+        transportStore.setInOutRange(Math.min(drag.anchorBeat, snapped), Math.max(drag.anchorBeat, snapped));
       }
     } else if (drag.mode === 'inout') {
-      projectStore.inBeat = Math.min(drag.anchorBeat, snapped);
-      projectStore.outBeat = Math.max(drag.anchorBeat, snapped);
+      transportStore.setInOutRange(Math.min(drag.anchorBeat, snapped), Math.max(drag.anchorBeat, snapped));
     } else if (drag.mode === 'cycle-edge') {
-      const other = drag.edge === 'in' ? projectStore.outBeat! : projectStore.inBeat!;
-      if (drag.edge === 'in') projectStore.inBeat = Math.min(snapped, other - step);
-      else projectStore.outBeat = Math.max(snapped, other + step);
+      const other = drag.edge === 'in' ? transportStore.outBeat! : transportStore.inBeat!;
+      if (drag.edge === 'in') transportStore.setInOutRange(Math.min(snapped, other - step), other);
+      else transportStore.setInOutRange(other, Math.max(snapped, other + step));
     } else {
       if (Math.abs(x - drag.x0) > 3) drag.moved = true;
       if (!drag.moved) return;
       const len = drag.out0 - drag.in0;
       const shift = uiStore.snapBeat(drag.in0 + (raw - drag.grabBeat), e.altKey);
       const start = Math.max(0, Math.min(uiStore.totalBeats() - len, shift));
-      projectStore.inBeat = start;
-      projectStore.outBeat = start + len;
+      transportStore.setInOutRange(start, start + len);
     }
   }
 
@@ -1732,18 +1729,18 @@
     const drag = draggingRuler;
     draggingRuler = null;
     if (drag.mode === 'scrub') {
-      await projectStore.seekToBeat(projectStore.cursorBeat);
+      await transportStore.seekToBeat(transportStore.cursorBeat);
     } else if (drag.mode === 'press') {
-      await projectStore.seekToBeat(drag.anchorBeat);
+      await transportStore.seekToBeat(drag.anchorBeat);
     } else if (drag.mode === 'cycle-move' && !drag.moved) {
-      projectStore.toggleLoop();
+      transportStore.toggleLoop();
     } else if (drag.mode === 'inout') {
-      if (!projectStore.hasValidInOut) return;
+      if (!transportStore.hasValidInOut) return;
       // A new range is made to be looped.
-      if (!projectStore.loopRange) await projectStore.setLoop(true);
-      else await projectStore.refreshLoop();
+      if (!transportStore.loopRange) await transportStore.setLoop(true);
+      else await transportStore.refreshLoop();
     } else {
-      await projectStore.refreshLoop();
+      await transportStore.refreshLoop();
     }
   }
 
@@ -1840,7 +1837,7 @@
     }
 
     // Second click of two-click placement: connect anchor point to this snapped spot cleanly.
-    if (pendingAnchor && !mod && !projectStore.loopSelectMode) {
+    if (pendingAnchor && !mod && !selectionStore.loopSelectMode) {
       const preview = resolvePendingPreview(pendingAnchor, x, y, pxPerBeat, e.altKey);
       if (preview.snapTarget) {
         let leftOrigin = preview.snapTarget.left.origin;
@@ -2067,7 +2064,7 @@
       if (y < y0 || y > y0 + laneH) continue;
 
       // 3. Create 1st point on click where no effect covers `rawBeat`, then stay in two-click placement mode.
-      if (!mod && projectStore.activeManipulation !== 'all' && !projectStore.loopSelectMode) {
+      if (!mod && projectStore.activeManipulation !== 'all' && !selectionStore.loopSelectMode) {
         const spec = specs[0];
         const existing = spec
           ? projectStore.snapshot.compiled.automations.find((a) => spec.matches(a.target, deckId))
@@ -2131,13 +2128,13 @@
           const w = p.duration_beats * pxPerBeat;
           if (x >= x0 && x <= x0 + w) {
             uiStore.selectedKeyframe = null;
-            const wasSelected = projectStore.isPlacementSelected(p.id);
+            const wasSelected = selectionStore.isPlacementSelected(p.id);
 
             if (mod) {
               const clickBeat = xToBeat(x, pxPerBeat);
               draggingPlacement = {
                 placement: p,
-                selectedIds: wasSelected ? [...projectStore.selectedPlacementIds] : [p.id],
+                selectedIds: wasSelected ? [...selectionStore.selectedPlacementIds] : [p.id],
                 wasSelected,
                 toggleOnRelease: true,
                 modPressed: true,
@@ -2153,32 +2150,32 @@
             }
 
             // Drag existing Loop Region left/right handle if present on this clip
-            if (projectStore.loopRegion && projectStore.loopRegion.placementId === p.id) {
-              projectStore.selectPlacement(p.id, 'replace');
-              const lx0 = beatToX(projectStore.loopRegion.startBeat, pxPerBeat);
-              const lx1 = beatToX(projectStore.loopRegion.endBeat, pxPerBeat);
+            if (selectionStore.loopRegion && selectionStore.loopRegion.placementId === p.id) {
+              selectionStore.selectPlacement(p.id, 'replace');
+              const lx0 = beatToX(selectionStore.loopRegion.startBeat, pxPerBeat);
+              const lx1 = beatToX(selectionStore.loopRegion.endBeat, pxPerBeat);
               if (Math.abs(x - lx0) < 8) {
                 draggingLoop = {
                   placement: p,
-                  anchorBeat: projectStore.loopRegion.endBeat,
-                  startBeat: projectStore.loopRegion.startBeat,
-                  endBeat: projectStore.loopRegion.endBeat,
+                  anchorBeat: selectionStore.loopRegion.endBeat,
+                  startBeat: selectionStore.loopRegion.startBeat,
+                  endBeat: selectionStore.loopRegion.endBeat,
                 };
                 return;
               }
               if (Math.abs(x - lx1) < 8) {
                 draggingLoop = {
                   placement: p,
-                  anchorBeat: projectStore.loopRegion.startBeat,
-                  startBeat: projectStore.loopRegion.startBeat,
-                  endBeat: projectStore.loopRegion.endBeat,
+                  anchorBeat: selectionStore.loopRegion.startBeat,
+                  startBeat: selectionStore.loopRegion.startBeat,
+                  endBeat: selectionStore.loopRegion.endBeat,
                 };
                 return;
               }
             }
 
-            if (projectStore.loopSelectMode) {
-              projectStore.selectPlacement(p.id, 'replace');
+            if (selectionStore.loopSelectMode) {
+              selectionStore.selectPlacement(p.id, 'replace');
               const pEnd = p.set_start_beat + p.duration_beats;
               const anchor = Math.max(
                 p.set_start_beat,
@@ -2212,7 +2209,7 @@
               : null;
 
             if (Math.abs(x - x0) < 8) {
-              projectStore.selectPlacement(p.id, 'replace');
+              selectionStore.selectPlacement(p.id, 'replace');
               hoveredSplitSeam = null;
               draggingTrim = {
                 placement: p,
@@ -2229,7 +2226,7 @@
               return;
             }
             if (Math.abs(x - (x0 + w)) < 8) {
-              projectStore.selectPlacement(p.id, 'replace');
+              selectionStore.selectPlacement(p.id, 'replace');
               hoveredSplitSeam = null;
               draggingTrim = {
                 placement: p,
@@ -2247,12 +2244,12 @@
             }
 
             if (!wasSelected) {
-              projectStore.selectPlacement(p.id, 'replace');
+              selectionStore.selectPlacement(p.id, 'replace');
             }
             const clickBeat = xToBeat(x, pxPerBeat);
             draggingPlacement = {
               placement: p,
-              selectedIds: [...projectStore.selectedPlacementIds],
+              selectedIds: [...selectionStore.selectedPlacementIds],
               wasSelected: true,
               toggleOnRelease: false,
               modPressed: false,
@@ -2274,13 +2271,13 @@
 
     // Empty lane background with no effect selected: a drag boxes songs to select them; a plain
     // click deselects and seeks on release (handleLanesPointerUp).
-    if (projectStore.activeManipulation === 'all' && !projectStore.loopSelectMode) {
+    if (projectStore.activeManipulation === 'all' && !selectionStore.loopSelectMode) {
       draggingBox = {
         anchorBeat: rawBeat,
         anchorY: y,
         x,
         y,
-        priorIds: [...projectStore.selectedPlacementIds],
+        priorIds: [...selectionStore.selectedPlacementIds],
         additive: mod,
         hasDragged: false,
       };
@@ -2288,9 +2285,9 @@
     }
 
     // Clicked empty lane background: deselect clip(s) & keyframe, seek playhead
-    projectStore.clearPlacementSelection();
+    selectionStore.clearPlacementSelection();
     const beat = Math.max(0, Math.min(maxBeats, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)));
-    await projectStore.seekToBeat(beat);
+    await transportStore.seekToBeat(beat);
   }
 
   /** The songs a box selection drag currently takes, joined with the prior selection if additive. */
@@ -2325,9 +2322,9 @@
       draggingBox = { ...draggingBox, x, y, hasDragged };
       if (hasDragged) {
         const ids = boxedPlacementIds(draggingBox, pxPerBeat);
-        const current = projectStore.selectedPlacementIds;
+        const current = selectionStore.selectedPlacementIds;
         if (ids.length !== current.length || ids.some((id, i) => id !== current[i])) {
-          projectStore.selectedPlacementIds = ids;
+          selectionStore.replaceSelection(ids);
         }
       }
       return;
@@ -2420,7 +2417,7 @@
       uiStore.ctrlHeld = rippleKeyHeld;
       let selectedIds = draggingPlacement.selectedIds;
       if (!draggingPlacement.hasDragged && moved && draggingPlacement.modPressed && !draggingPlacement.wasSelected) {
-        projectStore.selectPlacement(draggingPlacement.placement.id, 'replace');
+        selectionStore.selectPlacement(draggingPlacement.placement.id, 'replace');
         selectedIds = [draggingPlacement.placement.id];
       }
       draggingPlacement = {
@@ -2494,7 +2491,7 @@
           : undefined;
         const drawsHere =
           effectSelected &&
-          !projectStore.loopSelectMode &&
+          !selectionStore.loopSelectMode &&
           laneHit &&
           spec0 !== undefined &&
           canDrawInitialPoints(spec0.kind, track0, placements, decks[idx], rawBeat, maxBeats) !==
@@ -2516,7 +2513,7 @@
             const x0 = beatToX(p.set_start_beat, pxPerBeat);
             const w = p.duration_beats * pxPerBeat;
             if (x >= x0 && x <= x0 + w) {
-              if (projectStore.loopSelectMode) {
+              if (selectionStore.loopSelectMode) {
                 nextCursor = 'col-resize';
               } else {
                 const hitSeam = findHitSplitSeam(placements, decks[idx], x, (b) =>
@@ -2611,15 +2608,15 @@
       const box = draggingBox;
       draggingBox = null;
       if (box.hasDragged) {
-        const n = projectStore.selectedPlacementIds.length;
+        const n = selectionStore.selectedPlacementIds.length;
         projectStore.statusMessage =
           n === 0
             ? 'No songs lie wholly inside the box'
             : `Selected ${n} song${n === 1 ? '' : 's'}`;
         return;
       }
-      projectStore.clearPlacementSelection();
-      await projectStore.seekToBeat(
+      selectionStore.clearPlacementSelection();
+      await transportStore.seekToBeat(
         Math.max(0, Math.min(uiStore.totalBeats(), uiStore.snapBeat(box.anchorBeat, e.altKey))),
       );
       return;
@@ -2647,11 +2644,11 @@
       const committed = draggingLoop;
       draggingLoop = null;
       if (committed.endBeat - committed.startBeat >= 0.0625) {
-        projectStore.loopRegion = {
+        selectionStore.setLoopRegion({
           placementId: committed.placement.id,
           startBeat: committed.startBeat,
           endBeat: committed.endBeat,
-        };
+        });
       }
       return;
     }
@@ -2690,9 +2687,9 @@
         );
         await projectStore.movePlacements(synced.moves);
       } else if (committed.toggleOnRelease) {
-        projectStore.selectPlacement(committed.placement.id, 'toggle');
+        selectionStore.selectPlacement(committed.placement.id, 'toggle');
       } else if (!committed.modPressed) {
-        projectStore.selectPlacement(committed.placement.id, 'replace');
+        selectionStore.selectPlacement(committed.placement.id, 'replace');
         if (lanesCanvasEl) {
           const rect = lanesCanvasEl.getBoundingClientRect();
           const beat = Math.max(
@@ -2705,7 +2702,7 @@
               ),
             ),
           );
-          await projectStore.seekToBeat(beat);
+          await transportStore.seekToBeat(beat);
         }
       }
       return;
@@ -2867,12 +2864,12 @@
     }
     if (hitDeckBoundary(y, decks.length, laneH) !== null) return 'timeline.deck-resize';
     if (!inLane) return null;
-    if (Math.abs(x - beatToX(projectStore.cursorBeat, pxPerBeat)) <= 3) return 'timeline.playhead';
+    if (Math.abs(x - beatToX(transportStore.cursorBeat, pxPerBeat)) <= 3) return 'timeline.playhead';
 
     const deckId = decks[idx];
     const rawBeat = xToBeat(x, pxPerBeat);
     // With an effect selected, a click where it can start draws it, even over a song.
-    if (projectStore.activeManipulation !== 'all' && !projectStore.loopSelectMode) {
+    if (projectStore.activeManipulation !== 'all' && !selectionStore.loopSelectMode) {
       const spec = specs[0];
       const existing = spec
         ? snap.compiled.automations.find((a) => spec.matches(a.target, deckId))
@@ -2887,7 +2884,7 @@
 
     const p = placementAt(x, y, pxPerBeat);
     if (!p) return 'timeline.lane';
-    const loop = projectStore.loopRegion;
+    const loop = selectionStore.loopRegion;
     if (
       loop &&
       loop.placementId === p.id &&
@@ -2945,7 +2942,7 @@
     }
     if (!song) {
       // Empty lane space: offer to paste there, when there is something to paste.
-      if (projectStore.clipboard.length === 0 || !lanesCanvasEl) return;
+      if (selectionStore.clipboard.length === 0 || !lanesCanvasEl) return;
       e.preventDefault();
       const rect = lanesCanvasEl.getBoundingClientRect();
       const decks = projectStore.snapshot.compiled.decks;
@@ -2959,8 +2956,8 @@
       return;
     }
     e.preventDefault();
-    if (!projectStore.isPlacementSelected(song.id)) {
-      projectStore.selectPlacement(song.id, 'replace');
+    if (!selectionStore.isPlacementSelected(song.id)) {
+      selectionStore.selectPlacement(song.id, 'replace');
     }
     uiStore.selectedKeyframe = null;
     hoveredSplitSeam = null;
@@ -2987,11 +2984,11 @@
   // What the song menu can do with the current selection.
   const menuSelection = $derived.by(() => {
     if (!clipMenu || !projectStore.snapshot) return [];
-    const ids = projectStore.selectedPlacementIds;
+    const ids = selectionStore.selectedPlacementIds;
     return projectStore.snapshot.compiled.placements.filter((p) => ids.includes(p.id));
   });
   const menuSplitCount = $derived(
-    findPlacementsStraddlingBeat(menuSelection, projectStore.cursorBeat).length,
+    findPlacementsStraddlingBeat(menuSelection, transportStore.cursorBeat).length,
   );
   const menuCombineCount = $derived(
     findCombinableChains(menuSelection).reduce((n, chain) => n + chain.length, 0),
@@ -3026,12 +3023,12 @@
     if (action === 'copy') await projectStore.copySelectedPlacements();
     else if (action === 'cut') await projectStore.cutSelectedPlacements();
     else if (action === 'paste')
-      await projectStore.pasteClipboard(uiStore.snapBeat(projectStore.cursorBeat));
+      await projectStore.pasteClipboard(uiStore.snapBeat(transportStore.cursorBeat));
     else if (action === 'paste-here' && paste)
       await projectStore.pasteClipboard(paste.beat, paste.deck);
     else if (action === 'split') await projectStore.splitSelectedAtCursor();
     else if (action === 'combine') await projectStore.combineSelectedPlacements();
-    else await projectStore.removePlacements([...projectStore.selectedPlacementIds]);
+    else await projectStore.removePlacements([...selectionStore.selectedPlacementIds]);
   }
 
   // Keep the menu on screen once its size is known.
@@ -3153,7 +3150,7 @@
       onpointermove={handleHeaderPointerMove}
       onpointerup={handleHeaderPointerUp}
       onpointerleave={() => (uiStore.hoverBeat = null)}
-      ondblclick={() => projectStore.clearInOutRange()}
+      ondblclick={() => transportStore.clearInOutRange()}
       use:tutorialRegions={headerRegionAt}
     ></canvas>
   </div>
@@ -3206,7 +3203,7 @@
   <MinimapNavBar />
 
   {#if clipMenu?.paste}
-    {@const n = projectStore.clipboard.length}
+    {@const n = selectionStore.clipboard.length}
     <div
       bind:this={clipMenuEl}
       class="clip-menu"
@@ -3256,7 +3253,7 @@
         onclick={() => runClipMenu('split')}
       >
         <span>{menuSplitCount > 1 ? `Split ${menuSplitCount} songs at playhead` : 'Split at playhead'}</span>
-        <span class="clip-menu-hint tabular">{formatBarBeat(projectStore.cursorBeat)}</span>
+        <span class="clip-menu-hint tabular">{formatBarBeat(transportStore.cursorBeat)}</span>
       </button>
       <button
         type="button"
@@ -3299,8 +3296,8 @@
       <button
         type="button"
         role="menuitem"
-        disabled={projectStore.clipboard.length === 0}
-        title={projectStore.clipboard.length === 0
+        disabled={selectionStore.clipboard.length === 0}
+        title={selectionStore.clipboard.length === 0
           ? 'Copy a song first'
           : 'Paste the copied song(s) at the playhead, on their own decks where free'}
         use:tutorial={'timeline.menu-clipboard'}

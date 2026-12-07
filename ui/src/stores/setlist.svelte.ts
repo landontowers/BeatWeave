@@ -4,6 +4,7 @@ import type { BundleExported, SetlistEdit, SetlistExported, SetlistView } from '
 import { fmtBars } from '../lib/format';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
+import { transportStore } from './transport.svelte';
 
 /**
  * The three screens: the setlist (songs in order and the transitions between them), the
@@ -93,7 +94,7 @@ class SetlistStore {
       const editing = this.setlist?.editing;
       if (!editing) return;
       if (!this.editingInTimeline) {
-        if (projectStore.isPlaying || projectStore.isPaused) await projectStore.stop();
+        if (transportStore.isPlaying || transportStore.isPaused) await transportStore.stop();
         await projectStore.openProject(editing.workspace);
         if (!this.editingInTimeline) return;
         const h = this.editorHistory;
@@ -103,7 +104,7 @@ class SetlistStore {
         }
         this.editorHistory = null;
         this.loopOverlap();
-        await projectStore.refreshLoop();
+        await transportStore.refreshLoop();
       }
       this.setView('transition');
       return;
@@ -148,7 +149,7 @@ class SetlistStore {
 
   /** Whether this setlist's mix is loaded and playing or paused: edits then reach the audio. */
   get live(): boolean {
-    return this.previewingInTimeline && (projectStore.isPlaying || projectStore.isPaused);
+    return this.previewingInTimeline && (transportStore.isPlaying || transportStore.isPaused);
   }
 
   /** Where the playhead leaves each song and transition, while live. */
@@ -158,8 +159,8 @@ class SetlistStore {
     return liveZones(
       set.songs,
       set.joints,
-      projectStore.cursorBeat,
-      projectStore.currentBpm,
+      transportStore.cursorBeat,
+      transportStore.currentBpm,
       set.live_rules,
     );
   }
@@ -380,15 +381,15 @@ class SetlistStore {
   async playFrom(sec = 0) {
     if (!(await this.load())) return;
     // A set plays straight through, even if Loop was left on in the timeline.
-    projectStore.loopRange = false;
-    await projectStore.play(sec, null);
+    transportStore.setLoopEnabled(false);
+    await transportStore.play(sec, null);
     if (projectStore.error) this.error = projectStore.error;
   }
 
   /** Resumes when paused, else plays from the start. */
   async playOrResume() {
-    if (this.previewingInTimeline && projectStore.isPaused) {
-      await projectStore.togglePlayPause();
+    if (this.previewingInTimeline && transportStore.isPaused) {
+      await transportStore.togglePlayPause();
       return;
     }
     await this.playFrom(0);
@@ -397,17 +398,17 @@ class SetlistStore {
   /** Moves the playing (or paused) set to `sec`, and plays on from there. */
   async seek(sec: number) {
     if (!this.live) return;
-    projectStore.loopRange = false;
-    await projectStore.play(Math.max(0, sec), null);
+    transportStore.setLoopEnabled(false);
+    await transportStore.play(Math.max(0, sec), null);
     if (projectStore.error) this.error = projectStore.error;
   }
 
   async pause() {
-    if (this.live && projectStore.isPlaying) await projectStore.togglePlayPause();
+    if (this.live && transportStore.isPlaying) await transportStore.togglePlayPause();
   }
 
   async stop() {
-    if (this.previewingInTimeline) await projectStore.stop();
+    if (this.previewingInTimeline) await transportStore.stop();
   }
 
   /** Shows the whole set in the timeline (playing on if it is playing). */
@@ -481,7 +482,7 @@ class SetlistStore {
     const path = await this.run('Opening transition', () => backendIpc.transitionEdit(joint));
     if (!path) return;
     await this.refresh();
-    if (projectStore.isPlaying || projectStore.isPaused) await projectStore.stop();
+    if (transportStore.isPlaying || transportStore.isPaused) await transportStore.stop();
     await projectStore.openProject(path);
     this.openedScript = projectStore.snapshot?.script_path === path ? projectStore.snapshot.script_text : null;
     this.editorHistory = null;
@@ -534,7 +535,7 @@ class SetlistStore {
     const before = this.reach;
     if (!script || !before || !this.editingInTimeline) return;
     this.error = null;
-    const { inBeat, outBeat } = projectStore;
+    const { inBeat, outBeat } = transportStore;
     const loopedWhole =
       inBeat === null ||
       outBeat === null ||
@@ -555,7 +556,7 @@ class SetlistStore {
       beats < 0 ? `Transition is now a ${fmtBars(-beats)} gap` : `Transition is now ${fmtBars(beats)} long`;
     if (loopedWhole) {
       this.loopOverlap();
-      await projectStore.refreshLoop();
+      await transportStore.refreshLoop();
     }
   }
 
@@ -564,23 +565,22 @@ class SetlistStore {
     const o = this.reach;
     if (!o) return;
     const { start, end } = o;
-    projectStore.inBeat = start;
-    projectStore.outBeat = end;
-    if (this.loopBeforeEdit === null) this.loopBeforeEdit = projectStore.loopRange;
-    projectStore.loopRange = true;
+    transportStore.setInOutRange(start, end);
+    if (this.loopBeforeEdit === null) this.loopBeforeEdit = transportStore.loopRange;
+    transportStore.setLoopEnabled(true);
   }
 
   /** Puts Loop back as it was before the editor. */
   private restoreLoop() {
     if (this.loopBeforeEdit === null) return;
-    projectStore.loopRange = this.loopBeforeEdit;
+    transportStore.setLoopEnabled(this.loopBeforeEdit);
     this.loopBeforeEdit = null;
   }
 
   /** Stops playback when it is the transition being edited that plays. */
   private async stopTransition(force = false) {
-    if ((force || this.editingInTimeline) && (projectStore.isPlaying || projectStore.isPaused)) {
-      await projectStore.stop();
+    if ((force || this.editingInTimeline) && (transportStore.isPlaying || transportStore.isPaused)) {
+      await transportStore.stop();
     }
   }
 
@@ -605,7 +605,7 @@ class SetlistStore {
   /** Saves, then opens the next transition in the setlist (looping it if this one was playing). */
   async saveAndNext(variantName: string | null = null) {
     const joint = this.editingJoint;
-    const wasPlaying = this.editingInTimeline && projectStore.isPlaying;
+    const wasPlaying = this.editingInTimeline && transportStore.isPlaying;
     const saved = await this.save(variantName);
     if (!saved || joint === null) return;
     const next = joint + 1;
@@ -617,7 +617,7 @@ class SetlistStore {
     const notes = this.notes;
     await this.editTransition(next);
     if (notes.length > 0) this.notes = notes;
-    if (wasPlaying && this.editingInTimeline) await projectStore.play();
+    if (wasPlaying && this.editingInTimeline) await transportStore.play();
   }
 
   async discardTransition() {

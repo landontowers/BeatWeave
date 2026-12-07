@@ -9,6 +9,7 @@
   import { parseNumberField } from '../lib/numberField';
   import { modKey, revealLabel } from '../lib/platform';
   import { setlistStore } from '../stores/setlist.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { libraryStore } from '../stores/library.svelte';
   import { folderPath } from '../lib/libraryOrg';
   import {
@@ -35,7 +36,7 @@
 
   const zones = $derived(setlistStore.zones);
   const live = $derived(zones !== null);
-  const playing = $derived(live && projectStore.isPlaying);
+  const playing = $derived(live && transportStore.isPlaying);
   /** Songs before this gap have started or come next: nothing goes in before them. */
   const firstFreeGap = $derived(zones ? zones.songs.filter((z) => z !== 'future').length : 0);
   const current = $derived(zones?.current ?? null);
@@ -737,7 +738,7 @@
         <div class="strip live" role="status" use:tutorial={'setlist.live'}>
           <span class="live-item">
             <span class="dot" class:paused={!playing} aria-hidden="true"></span>
-            <span class="tabular">{clock(projectStore.cursorSec)} / {clock(view.total_sec)}</span>
+            <span class="tabular">{clock(transportStore.cursorSec)} / {clock(view.total_sec)}</span>
           </span>
           {#if current !== null}
             <button
@@ -756,7 +757,7 @@
                 : undefined}
             >
               Next <strong>{songs[nextJoint + 1].title}</strong> in
-              <span class="tabular">{clock(joints[nextJoint].at_sec - projectStore.cursorSec)}</span>
+              <span class="tabular">{clock(joints[nextJoint].at_sec - transportStore.cursorSec)}</span>
             </span>
           {/if}
         </div>

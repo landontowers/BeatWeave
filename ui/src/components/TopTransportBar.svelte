@@ -3,6 +3,7 @@
   import { parseNumberField } from '../lib/numberField';
   import { modKey } from '../lib/platform';
   import { projectStore } from '../stores/project.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { setlistStore } from '../stores/setlist.svelte';
   import { tutorial } from '../tutorials/tutorial.ts';
@@ -52,7 +53,7 @@
     if (!snap) return '';
     const tempoTrack = snap.compiled.automations.find((a) => a.target === 'MasterTempoBpm');
     if (!tempoTrack || tempoTrack.keyframes.length < 2) return '';
-    const b = projectStore.cursorBeat;
+    const b = transportStore.cursorBeat;
     for (let i = 0; i < tempoTrack.keyframes.length - 1; i++) {
       const k0 = tempoTrack.keyframes[i];
       const k1 = tempoTrack.keyframes[i + 1];
@@ -84,7 +85,7 @@
   }
 
   async function handleStartExport() {
-    const sliceOnly = exportScope === 'range' && projectStore.hasValidInOut;
+    const sliceOnly = exportScope === 'range' && transportStore.hasValidInOut;
     await projectStore.exportBundle(exportName, sliceOnly, includeCue);
     if (!projectStore.error && exportPopEl && typeof exportPopEl.hidePopover === 'function') {
       exportPopEl.hidePopover();
@@ -191,7 +192,7 @@
       title="Skip to Mix Start (Home)"
       use:tutorial={'timeline.skip-ends'}
       onclick={() => {
-        if (projectStore.snapshot) void projectStore.skipToMixStart();
+        if (projectStore.snapshot) void transportStore.skipToMixStart();
       }}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -206,7 +207,7 @@
       title="Skip Back — Song Start / Previous ([)"
       use:tutorial={'timeline.skip-song'}
       onclick={() => {
-        if (projectStore.snapshot) void projectStore.skipPrevSong();
+        if (projectStore.snapshot) void transportStore.skipPrevSong();
       }}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -221,16 +222,16 @@
       title="Play / Pause (Space)"
       use:tutorial={'timeline.play'}
       onclick={() => {
-        if (projectStore.snapshot) void projectStore.togglePlayPause();
+        if (projectStore.snapshot) void transportStore.togglePlayPause();
       }}
     >
-      {#if projectStore.isPlaying}
+      {#if transportStore.isPlaying}
         <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
           <rect x="3" y="2.5" width="3.6" height="11" rx="0.8" />
           <rect x="9.4" y="2.5" width="3.6" height="11" rx="0.8" />
         </svg>
         Pause
-      {:else if projectStore.isPaused}
+      {:else if transportStore.isPaused}
         <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
           <path d="M4 2.5l10 5.5-10 5.5V2.5z" />
         </svg>
@@ -247,11 +248,11 @@
       type="button"
       class="ui-btn icon-sq"
       aria-label="Stop playback"
-      aria-disabled={!projectStore.isPlaying && !projectStore.isPaused}
+      aria-disabled={!transportStore.isPlaying && !transportStore.isPaused}
       title="Stop Playback (Shift+Space)"
       use:tutorial={'timeline.stop'}
       onclick={() => {
-        if (projectStore.isPlaying || projectStore.isPaused) void projectStore.stop();
+        if (transportStore.isPlaying || transportStore.isPaused) void transportStore.stop();
       }}
     >
       <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -267,7 +268,7 @@
       title="Skip Forward — Song End / Next (])"
       use:tutorial={'timeline.skip-song'}
       onclick={() => {
-        if (projectStore.snapshot) void projectStore.skipNextSong();
+        if (projectStore.snapshot) void transportStore.skipNextSong();
       }}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -282,7 +283,7 @@
       title="Skip to Mix End (End)"
       use:tutorial={'timeline.skip-ends'}
       onclick={() => {
-        if (projectStore.snapshot) void projectStore.skipToMixEnd();
+        if (projectStore.snapshot) void transportStore.skipToMixEnd();
       }}
     >
       <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -291,15 +292,15 @@
     </button>
 
     <div class="lcd tabular" aria-label="Playback position and current tempo">
-      <span class="lcd-cell time" title={`${projectStore.cursorSec.toFixed(2)}s`} use:tutorial={'timeline.position'}>
-        {formatTimecode(projectStore.cursorSec)}
+      <span class="lcd-cell time" title={`${transportStore.cursorSec.toFixed(2)}s`} use:tutorial={'timeline.position'}>
+        {formatTimecode(transportStore.cursorSec)}
       </span>
-      <span class="lcd-cell bar" title={`Beat ${projectStore.cursorBeat.toFixed(2)}`} use:tutorial={'timeline.position'}>
-        {formatBarBeat(projectStore.cursorBeat)}
+      <span class="lcd-cell bar" title={`Beat ${transportStore.cursorBeat.toFixed(2)}`} use:tutorial={'timeline.position'}>
+        {formatBarBeat(transportStore.cursorBeat)}
       </span>
       <div
         class="lcd-cell bpm"
-        title={`Master default BPM: ${masterBpm.toFixed(2)} (Playhead: ${projectStore.currentBpm.toFixed(1)} BPM)`}
+        title={`Master default BPM: ${masterBpm.toFixed(2)} (Playhead: ${transportStore.currentBpm.toFixed(1)} BPM)`}
         use:tutorial={'timeline.master-bpm'}
       >
         <button
@@ -360,9 +361,9 @@
         >
           +
         </button>
-        {#if projectStore.snapshot && Math.abs(projectStore.currentBpm - masterBpm) >= 0.05}
+        {#if projectStore.snapshot && Math.abs(transportStore.currentBpm - masterBpm) >= 0.05}
           <span class="lcd-live tabular" title="Current playhead BPM" use:tutorial={'timeline.live-bpm'}>
-            &rarr;{projectStore.currentBpm.toFixed(1)}{tempoRampArrow()}
+            &rarr;{transportStore.currentBpm.toFixed(1)}{tempoRampArrow()}
           </span>
         {/if}
       </div>
@@ -374,20 +375,20 @@
     <button
       type="button"
       class="ui-btn"
-      aria-pressed={projectStore.clickTrack}
+      aria-pressed={transportStore.clickTrack}
       title="Toggle metronome click track"
       use:tutorial={'timeline.click'}
-      onclick={() => projectStore.toggleClickTrack()}
+      onclick={() => transportStore.toggleClickTrack()}
     >
       Click
     </button>
     <button
       type="button"
       class="ui-btn"
-      aria-pressed={projectStore.loopRange}
+      aria-pressed={transportStore.loopRange}
       title="Loop playback across In–Out range or full mix (L)"
       use:tutorial={'timeline.loop'}
-      onclick={() => projectStore.toggleLoop()}
+      onclick={() => transportStore.toggleLoop()}
     >
       Loop
     </button>
@@ -483,14 +484,14 @@
       {projectStore.snapshot ? `${projectStore.snapshot.compiled.true_peak_ceiling_db.toFixed(1)} dBTP` : '—'}
     </span>
   </div>
-  {#if projectStore.hasValidInOut}
+  {#if transportStore.hasValidInOut}
     <button
       type="button"
       class="ui-btn full-w"
       use:tutorial={'timeline.clear-range'}
-      onclick={() => projectStore.clearInOutRange()}
+      onclick={() => transportStore.clearInOutRange()}
     >
-      Clear In–Out Range ({projectStore.inBeat!.toFixed(1)}b–{projectStore.outBeat!.toFixed(1)}b)
+      Clear In–Out Range ({transportStore.inBeat!.toFixed(1)}b–{transportStore.outBeat!.toFixed(1)}b)
     </button>
   {/if}
   <button
@@ -512,7 +513,7 @@
   {...({ popover: 'auto' } as Record<string, string>)}
   ontoggle={(e) => {
     if ((e as ToggleEvent).newState === 'open') {
-      if (projectStore.hasValidInOut) {
+      if (transportStore.hasValidInOut) {
         exportScope = 'range';
       } else {
         exportScope = 'full';
@@ -547,14 +548,14 @@
       type="button"
       class="seg-btn"
       aria-pressed={exportScope === 'range'}
-      disabled={!projectStore.hasValidInOut}
-      title={projectStore.hasValidInOut
-        ? `Export ${projectStore.inBeat!.toFixed(2)}b – ${projectStore.outBeat!.toFixed(2)}b`
+      disabled={!transportStore.hasValidInOut}
+      title={transportStore.hasValidInOut
+        ? `Export ${transportStore.inBeat!.toFixed(2)}b – ${transportStore.outBeat!.toFixed(2)}b`
         : 'Press I and O (or Shift+Drag on the ruler) to mark an In–Out range'}
       onclick={() => (exportScope = 'range')}
     >
-      {projectStore.hasValidInOut
-        ? `In–Out (${projectStore.inBeat!.toFixed(1)}–${projectStore.outBeat!.toFixed(1)}b)`
+      {transportStore.hasValidInOut
+        ? `In–Out (${transportStore.inBeat!.toFixed(1)}–${transportStore.outBeat!.toFixed(1)}b)`
         : 'In–Out Range'}
     </button>
   </div>

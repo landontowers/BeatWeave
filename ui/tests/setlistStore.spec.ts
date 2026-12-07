@@ -3,7 +3,9 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 
 import type { ProjectSnapshot, SetlistEdit, SetlistView } from '../src/ipc/types';
 import { projectStore } from '../src/stores/project.svelte';
+import { selectionStore } from '../src/stores/selection.svelte';
 import { setlistStore } from '../src/stores/setlist.svelte';
+import { transportStore } from '../src/stores/transport.svelte';
 
 function makeSnapshot(scriptPath: string, scriptText = 'initial script'): ProjectSnapshot {
   return {
@@ -149,9 +151,13 @@ function resetStores() {
   projectStore.snapshot = null;
   projectStore.undoStack = [];
   projectStore.redoStack = [];
-  projectStore.isPlaying = false;
-  projectStore.isPaused = false;
   projectStore.error = null;
+  selectionStore.clearPlacementSelection();
+  selectionStore.setClipboard([]);
+  transportStore.isPlaying = false;
+  transportStore.isPaused = false;
+  transportStore.setInOutRange(null, null);
+  transportStore.setLoopEnabled(false);
 }
 
 describe('setlistStore', () => {
@@ -204,12 +210,12 @@ describe('setlistStore', () => {
     expect(projectStore.redoStack).toEqual([]);
 
     // Simulate active transition playback, then leave editor to inspect the whole set.
-    projectStore.isPlaying = true;
+    transportStore.isPlaying = true;
     await setlistStore.show('set');
     expect(calls).toContain('stop_playback');
     expect(setlistStore.view).toBe('set');
     expect(projectStore.snapshot?.script_path).toBe('/sets/preview.mix');
-    expect(projectStore.isPlaying).toBe(false);
+    expect(transportStore.isPlaying).toBe(false);
 
     // Return to the transition editor: workspace script and undo stack are restored.
     await setlistStore.show('transition');
@@ -421,5 +427,59 @@ describe('setlistStore', () => {
     expect(setlistStore.setlist?.name).toBe('Transferred Set');
     expect(setlistStore.notesTitle).toContain('2 song(s)');
     expect(setlistStore.notes).toEqual(['Everything was transferred identically.']);
+  });
+
+  test('selectionStore and transportStore maintain explicit selection, loop, and deck-mute contracts', async () => {
+    resetStores();
+
+    // selectionStore: select, toggle, prune
+    selectionStore.selectPlacement(10, 'replace');
+    selectionStore.selectPlacement(20, 'add');
+    expect(selectionStore.selectedPlacementIds).toEqual([10, 20]);
+    expect(selectionStore.selectedPlacementId).toBe(20);
+    selectionStore.setLoopRegion({ placementId: 20, startBeat: 4, endBeat: 12 });
+    selectionStore.prune(new Set([10]));
+    expect(selectionStore.selectedPlacementIds).toEqual([10]);
+    expect(selectionStore.loopRegion).toBeNull();
+
+    // transportStore: In-Out validation, cursor preview, playRange forwarding renderOptions
+    let lastPlayArgs: Record<string, unknown> | null = null;
+    mockIPC((cmd, args) => {
+      if (cmd === 'beat_to_seconds') {
+        const beat = Number((args as { beat: number }).beat);
+        return { sec: beat * 0.5, bpm: 120 };
+      }
+      if (cmd === 'play_range') {
+        lastPlayArgs = args as Record<string, unknown>;
+        return undefined;
+      }
+      if (cmd === 'stop_playback') return undefined;
+      return null;
+    });
+
+    transportStore.bindDocument(true, [0, 32, 64], { sec: 0, bpm: 120 });
+    transportStore.setCursorPreview(16);
+    expect(transportStore.cursorBeat).toBe(16);
+    expect(transportStore.cursorSec).toBe(8);
+
+    transportStore.setInOutRange(8, 24);
+    expect(transportStore.hasValidInOut).toBe(true);
+    await transportStore.toggleMuteDeck('B');
+    await transportStore.setLoop(true);
+    await transportStore.play();
+    expect(transportStore.isPlaying).toBe(true);
+    expect(lastPlayArgs).toMatchObject({
+      startSec: 8,
+      endSec: 12,
+      loopRange: true,
+      loopStartSec: 4,
+      options: { solo_deck: null, muted_decks: ['B'], click_track: false },
+    });
+    // Cursor outside [4, 12) jumps playback start to loopStartSec (4s).
+    transportStore.setCursorPreview(0);
+    await transportStore.play();
+    expect(lastPlayArgs).toMatchObject({ startSec: 4, endSec: 12, loopStartSec: 4 });
+    await transportStore.stop();
+    expect(transportStore.isPlaying).toBe(false);
   });
 });

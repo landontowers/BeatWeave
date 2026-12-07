@@ -5,13 +5,13 @@ import { isolationStatusNote } from '../lib/stemIsolation';
 import type {
   AstPatchPayload,
   CompiledMix,
-  CopiedSong,
   LibrarySnapshot,
   PeakBucket,
   ProjectSnapshot,
-  RenderOptions,
   StemKind,
 } from '../ipc/types';
+import { selectionStore } from './selection.svelte';
+import { transportStore } from './transport.svelte';
 
 export type ManipulationKind =
   | 'all'
@@ -54,88 +54,34 @@ class ProjectStore {
   peaksByTrack = $state.raw<Record<string, PeakBucket[]>>({});
   error = $state<string | null>(null);
   statusMessage = $state<string>('');
-  isPlaying = $state(false);
-  isPaused = $state(false);
   isExporting = $state(false);
   /** The mix export's progress, 0 to 1, while one renders. */
   exportProgress = $state<number | null>(null);
   lastExportDir = $state<string | null>(null);
-  cursorSec = $state(0);
-  cursorBeat = $state(0);
-  currentBpm = $state(128.0);
-  loopRange = $state(false);
-  /** The loop the engine is playing: what a change to the range or its timing is checked against. */
-  private playingLoop: { inSec: number; outSec: number } | null = null;
-  clickTrack = $state(false);
-  soloDeck = $state<string | null>(null);
-  mutedDecks = $state<string[]>([]);
   activeManipulation = $state<ManipulationKind>('all');
-  selectedPlacementIds = $state<number[]>([]);
-  loopSelectMode = $state(false);
-  loopRegion = $state<{ placementId: number; startBeat: number; endBeat: number } | null>(null);
-  loopCount = $state(4);
-  inBeat = $state<number | null>(null);
-  outBeat = $state<number | null>(null);
   undoStack = $state<string[]>([]);
   redoStack = $state<string[]>([]);
 
-  private cursorTimer: number | null = null;
   private peakSourceKeys: Record<string, string> = {};
   private peakGeneration = 0;
 
-  get selectedPlacementId(): number | null {
-    return this.selectedPlacementIds.length > 0
-      ? this.selectedPlacementIds[this.selectedPlacementIds.length - 1]
-      : null;
-  }
-
-  set selectedPlacementId(id: number | null) {
-    this.selectedPlacementIds = id === null ? [] : [id];
-  }
-
-  isPlacementSelected(id: number): boolean {
-    return this.selectedPlacementIds.includes(id);
-  }
-
-  selectPlacement(id: number, mode: 'replace' | 'add' | 'toggle' = 'replace') {
-    if (mode === 'replace') {
-      this.selectedPlacementIds = [id];
-    } else if (mode === 'add') {
-      if (!this.selectedPlacementIds.includes(id)) {
-        this.selectedPlacementIds = [...this.selectedPlacementIds, id];
-      }
-    } else {
-      this.selectedPlacementIds = this.selectedPlacementIds.includes(id)
-        ? this.selectedPlacementIds.filter((x) => x !== id)
-        : [...this.selectedPlacementIds, id];
-    }
+  constructor() {
+    transportStore.configure({
+      onStatus: (message) => {
+        this.statusMessage = message;
+      },
+      onError: (err) => {
+        this.error = err;
+      },
+    });
   }
 
   selectAllPlacements() {
     if (!this.snapshot) return;
-    this.selectedPlacementIds = this.snapshot.compiled.placements.map((p) => p.id);
-    if (this.selectedPlacementIds.length > 0) {
-      this.statusMessage = `Selected all ${this.selectedPlacementIds.length} songs`;
+    selectionStore.replaceSelection(this.snapshot.compiled.placements.map((p) => p.id));
+    if (selectionStore.selectedPlacementIds.length > 0) {
+      this.statusMessage = `Selected all ${selectionStore.selectedPlacementIds.length} songs`;
     }
-  }
-
-  clearPlacementSelection() {
-    this.selectedPlacementIds = [];
-    this.loopSelectMode = false;
-    this.loopRegion = null;
-  }
-
-  get renderOptions(): RenderOptions {
-    return {
-      block_size: 512,
-      click_track: this.clickTrack,
-      solo_deck: this.soloDeck,
-      muted_decks: this.mutedDecks,
-    };
-  }
-
-  get hasValidInOut(): boolean {
-    return this.inBeat !== null && this.outBeat !== null && this.outBeat - this.inBeat >= 0.25;
   }
 
   async openProject(path: string) {
@@ -145,11 +91,8 @@ class ProjectStore {
       const snap = await backendIpc.openProject(path);
       this.undoStack = [];
       this.redoStack = [];
-      this.selectedPlacementId = null;
-      this.loopSelectMode = false;
-      this.loopRegion = null;
-      this.inBeat = null;
-      this.outBeat = null;
+      selectionStore.clearPlacementSelection();
+      transportStore.setInOutRange(null, null);
       await this.applySnapshot(snap);
       this.statusMessage = `Loaded ${path}${this.trackLocationNote(snap)}`;
     } catch (e) {
@@ -234,10 +177,7 @@ class ProjectStore {
     try {
       const snap = await backendIpc.setDeckCount(count);
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.mutedDecks = this.mutedDecks.filter((d) => snap.compiled.decks.includes(d));
-      if (this.soloDeck && !snap.compiled.decks.includes(this.soloDeck)) {
-        this.soloDeck = null;
-      }
+      transportStore.pruneDecks(snap.compiled.decks);
       await this.applySnapshot(snap);
       this.statusMessage = `Decks: ${snap.compiled.decks.join(', ')}`;
     } catch (e) {
@@ -257,55 +197,6 @@ class ProjectStore {
     } catch (e) {
       this.error = String(e);
     }
-  }
-
-  async toggleSoloDeck(deck: string | null) {
-    this.soloDeck = deck === null || this.soloDeck === deck ? null : deck;
-    if (this.isPlaying) {
-      await this.play(this.cursorSec);
-    }
-  }
-
-  async toggleMuteDeck(deck: string) {
-    if (this.mutedDecks.includes(deck)) {
-      this.mutedDecks = this.mutedDecks.filter((d) => d !== deck);
-    } else {
-      this.mutedDecks = [...this.mutedDecks, deck];
-    }
-    if (this.isPlaying) {
-      await this.play(this.cursorSec);
-    }
-  }
-
-  async toggleClickTrack() {
-    this.clickTrack = !this.clickTrack;
-    if (this.isPlaying) {
-      await this.play(this.cursorSec);
-    }
-  }
-
-  setInPointAtCursor() {
-    const b = Math.max(0, this.cursorBeat);
-    this.inBeat = b;
-    if (this.outBeat === null || this.outBeat <= b) {
-      this.outBeat = b + 16;
-    }
-    this.statusMessage = `Set In–Out range: ${this.inBeat.toFixed(2)}b – ${this.outBeat.toFixed(2)}b`;
-  }
-
-  setOutPointAtCursor() {
-    const b = Math.max(0.25, this.cursorBeat);
-    if (this.inBeat === null || this.inBeat >= b) {
-      this.inBeat = Math.max(0, b - 16);
-    }
-    this.outBeat = b;
-    this.statusMessage = `Set In–Out range: ${this.inBeat.toFixed(2)}b – ${this.outBeat.toFixed(2)}b`;
-  }
-
-  clearInOutRange() {
-    this.inBeat = null;
-    this.outBeat = null;
-    this.statusMessage = 'Cleared In–Out range';
   }
 
   async addSongToDeck(
@@ -365,7 +256,7 @@ class ProjectStore {
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       const added = snap.compiled.placements.find((p) => !oldTracks.has(p.track_id));
-      this.selectedPlacementIds = added ? [added.id] : [];
+      selectionStore.setSelectedPlacement(added ? added.id : null);
       this.libraryAction = null;
       this.statusMessage =
         kind === 'insert'
@@ -379,12 +270,13 @@ class ProjectStore {
 
   /** Copies the selected songs, with their effects. */
   async copySelectedPlacements(): Promise<boolean> {
-    const ids = [...this.selectedPlacementIds];
+    const ids = [...selectionStore.selectedPlacementIds];
     if (!this.snapshot || ids.length === 0) return false;
     this.error = null;
     try {
-      this.clipboard = await backendIpc.copySongs(ids);
-      const n = this.clipboard.length;
+      const copied = await backendIpc.copySongs(ids);
+      selectionStore.setClipboard(copied);
+      const n = copied.length;
       this.statusMessage = `Copied ${n} song${n === 1 ? '' : 's'}`;
       return true;
     } catch (e) {
@@ -395,10 +287,10 @@ class ProjectStore {
 
   /** Copies the selected songs, then removes them. */
   async cutSelectedPlacements() {
-    const ids = [...this.selectedPlacementIds];
+    const ids = [...selectionStore.selectedPlacementIds];
     if (!(await this.copySelectedPlacements())) return;
     await this.removePlacements(ids);
-    const n = this.clipboard.length;
+    const n = selectionStore.clipboard.length;
     this.statusMessage = `Cut ${n} song${n === 1 ? '' : 's'}`;
   }
 
@@ -408,20 +300,20 @@ class ProjectStore {
    * selects them.
    */
   async pasteClipboard(atBeat: number, deck: string | null = null) {
-    if (!this.snapshot || this.clipboard.length === 0) return;
+    if (!this.snapshot || selectionStore.clipboard.length === 0) return;
     const key = (p: { track_id: string; deck: string; set_start_beat: number }) =>
       `${p.track_id}|${p.deck}|${p.set_start_beat.toFixed(3)}`;
     const before = new Set(this.snapshot.compiled.placements.map(key));
     const prev = this.snapshot.script_text;
     this.error = null;
     try {
-      const snap = await backendIpc.pasteSongs(this.clipboard, Math.max(0, atBeat), deck);
+      const snap = await backendIpc.pasteSongs(selectionStore.clipboard, Math.max(0, atBeat), deck);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.selectedPlacementIds = snap.compiled.placements
-        .filter((p) => !before.has(key(p)))
-        .map((p) => p.id);
-      const n = this.clipboard.length;
+      selectionStore.replaceSelection(
+        snap.compiled.placements.filter((p) => !before.has(key(p))).map((p) => p.id),
+      );
+      const n = selectionStore.clipboard.length;
       this.statusMessage = `Pasted ${n} song${n === 1 ? '' : 's'}`;
     } catch (e) {
       this.error = String(e);
@@ -472,12 +364,12 @@ class ProjectStore {
           ? await backendIpc.removeSongPlacement(placementIds[0])
           : await backendIpc.removeSongPlacements(placementIds);
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.selectedPlacementIds = this.selectedPlacementIds.filter((id) => !removedSet.has(id));
-      if (this.loopRegion && removedSet.has(this.loopRegion.placementId)) {
-        this.loopRegion = null;
+      selectionStore.replaceSelection(selectionStore.selectedPlacementIds.filter((id) => !removedSet.has(id)));
+      if (selectionStore.loopRegion && removedSet.has(selectionStore.loopRegion.placementId)) {
+        selectionStore.setLoopRegion(null);
       }
       if (snap.compiled.placements.length === 0) {
-        this.cursorBeat = 0;
+        transportStore.setCursorPreview(0);
       }
       await this.applySnapshot(snap);
       this.statusMessage =
@@ -528,14 +420,14 @@ class ProjectStore {
   }
 
   async splitSelectedAtCursor() {
-    if (!this.snapshot || this.selectedPlacementIds.length === 0) return;
+    if (!this.snapshot || selectionStore.selectedPlacementIds.length === 0) return;
     const selected = this.snapshot.compiled.placements.filter((p) =>
-      this.selectedPlacementIds.includes(p.id),
+      selectionStore.isPlacementSelected(p.id),
     );
-    const targets = findPlacementsStraddlingBeat(selected, this.cursorBeat);
+    const targets = findPlacementsStraddlingBeat(selected, transportStore.cursorBeat);
     if (targets.length === 0) return;
 
-    const splitBeat = this.cursorBeat;
+    const splitBeat = transportStore.cursorBeat;
     const pendingKeys = targets.map((p) => ({
       deck: p.deck,
       track_id: p.track_id,
@@ -560,7 +452,7 @@ class ProjectStore {
         snap = await backendIpc.splitSongPlacement(match.id, splitBeat);
       }
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.selectedPlacementId = null;
+      selectionStore.setSelectedPlacement(null);
       await this.applySnapshot(snap);
       this.statusMessage =
         pendingKeys.length > 1
@@ -574,8 +466,6 @@ class ProjectStore {
 
   /** True while songs are being rendered into a combined file. */
   bouncing = $state(false);
-  /** Songs copied with Copy/Cut, kept across projects until the app closes. */
-  clipboard = $state<CopiedSong[]>([]);
 
   /**
    * Set while the Library is picking a song to insert after, or to replace, a song: its add
@@ -591,9 +481,9 @@ class ProjectStore {
    * songs is rendered into one new file (`bounceSelectedPlacements`).
    */
   async combineSelectedPlacements() {
-    if (!this.snapshot || this.selectedPlacementIds.length < 2) return;
+    if (!this.snapshot || selectionStore.selectedPlacementIds.length < 2) return;
     const selected = this.snapshot.compiled.placements.filter((p) =>
-      this.selectedPlacementIds.includes(p.id),
+      selectionStore.isPlacementSelected(p.id),
     );
     const chains = findCombinableChains(selected);
     if (chains.reduce((n, chain) => n + chain.length, 0) < selected.length) {
@@ -623,7 +513,7 @@ class ProjectStore {
         );
         if (merged) nextSelected.push(merged.id);
       }
-      this.selectedPlacementIds = nextSelected;
+      selectionStore.replaceSelection(nextSelected);
       this.statusMessage =
         chainSpecs.length > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
     } catch (e) {
@@ -633,10 +523,10 @@ class ProjectStore {
 
   /** Renders the selected songs into one new file that takes their place (a mashup). */
   async bounceSelectedPlacements() {
-    if (!this.snapshot || this.bouncing || this.selectedPlacementIds.length < 2) return;
+    if (!this.snapshot || this.bouncing || selectionStore.selectedPlacementIds.length < 2) return;
     if (this.snapshot.doc_kind === 'TransitionWorkspace') {
       const onSongDecks = this.snapshot.compiled.placements.some(
-        (p) => this.selectedPlacementIds.includes(p.id) && (p.deck === 'A' || p.deck === 'B'),
+        (p) => selectionStore.isPlacementSelected(p.id) && (p.deck === 'A' || p.deck === 'B'),
       );
       if (onSongDecks) {
         this.error =
@@ -644,7 +534,7 @@ class ProjectStore {
         return;
       }
     }
-    const ids = [...this.selectedPlacementIds];
+    const ids = [...selectionStore.selectedPlacementIds];
     const prev = this.snapshot.script_text;
     const oldTracks = new Set(Object.keys(this.snapshot.compiled.tracks));
     this.error = null;
@@ -656,7 +546,7 @@ class ProjectStore {
       await this.applySnapshot(snap);
       // The new song is the one playing a track the mix did not have before.
       const added = snap.compiled.placements.find((p) => !oldTracks.has(p.track_id));
-      this.selectedPlacementIds = added ? [added.id] : [];
+      selectionStore.setSelectedPlacement(added ? added.id : null);
       this.statusMessage = `Combined ${ids.length} songs into ${added?.track_id ?? 'a new file'}`;
     } catch (e) {
       this.error = String(e);
@@ -682,7 +572,7 @@ class ProjectStore {
             p.track_id === left.track_id &&
             Math.abs(p.set_start_beat - left.set_start_beat) < 0.02,
         );
-        this.selectedPlacementId = merged ? merged.id : null;
+        selectionStore.setSelectedPlacement(merged ? merged.id : null);
       }
       this.statusMessage = 'Combined split clips';
     } catch (e) {
@@ -691,17 +581,16 @@ class ProjectStore {
   }
 
   async applyLoopRegion() {
-    if (!this.snapshot || !this.loopRegion) return;
-    const { placementId, startBeat, endBeat } = this.loopRegion;
-    const count = Math.max(2, Math.min(64, Math.round(this.loopCount || 2)));
+    if (!this.snapshot || !selectionStore.loopRegion) return;
+    const { placementId, startBeat, endBeat } = selectionStore.loopRegion;
+    const count = Math.max(2, Math.min(64, Math.round(selectionStore.loopCount || 2)));
     this.error = null;
     const prev = this.snapshot.script_text;
     try {
       const snap = await backendIpc.loopSongRegion(placementId, startBeat, endBeat, count);
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.loopRegion = null;
-      this.loopSelectMode = false;
-      this.selectedPlacementId = null;
+      selectionStore.setLoopSelectMode(false);
+      selectionStore.setSelectedPlacement(null);
       await this.applySnapshot(snap);
       this.statusMessage = `Looped ${(endBeat - startBeat).toFixed(2)}b region ×${count}`;
     } catch (e) {
@@ -915,159 +804,6 @@ class ProjectStore {
     this.redoStack = [];
   }
 
-  /**
-   * Plays from `startSec` (the cursor by default). With Loop on and an In–Out range, playback
-   * stays inside the range: from its start when the cursor is outside it, and back to its start
-   * at its end. With Loop on and no range, the whole mix loops. Passing `endSec` (even `null`)
-   * plays straight through instead.
-   */
-  async play(startSec?: number, endSec?: number | null) {
-    if (!this.snapshot) return;
-    this.error = null;
-    let from = startSec ?? this.cursorSec ?? 0;
-    let to: number | null = endSec ?? null;
-    const looping = this.loopRange && endSec === undefined;
-    let loopStart: number | null = looping ? 0 : null;
-    this.playingLoop = null;
-
-    if (looping && this.hasValidInOut) {
-      try {
-        const pIn = await backendIpc.beatToSeconds(this.inBeat!);
-        const pOut = await backendIpc.beatToSeconds(this.outBeat!);
-        if (from < pIn.sec || from >= pOut.sec) {
-          from = pIn.sec;
-        }
-        to = pOut.sec;
-        loopStart = pIn.sec;
-        this.playingLoop = { inSec: pIn.sec, outSec: pOut.sec };
-      } catch {
-        // fallback to full range
-      }
-    }
-
-    this.statusMessage = `Starting live playback from ${from.toFixed(1)}s...`;
-    try {
-      await backendIpc.playRange(from, to, looping, this.renderOptions, loopStart);
-      this.isPlaying = true;
-      this.isPaused = false;
-      this.statusMessage = looping ? 'Looping' : 'Playing';
-      this.startCursorPolling();
-    } catch (e) {
-      this.error = String(e);
-      this.statusMessage = `Playback error: ${this.error}`;
-    }
-  }
-
-  /** Turns looping on or off; playing carries on, inside the range or past it. */
-  async setLoop(on: boolean) {
-    if (this.loopRange === on) return;
-    this.loopRange = on;
-    if (this.isPlaying) await this.play(this.cursorSec);
-  }
-
-  toggleLoop() {
-    void this.setLoop(!this.loopRange);
-  }
-
-  /**
-   * While looping, restarts playback when the range moved, or when an edit moved its timing
-   * (a tempo change before or inside it), so the loop always covers the beats it shows.
-   */
-  async refreshLoop() {
-    if (!this.isPlaying || !this.loopRange || !this.hasValidInOut) return;
-    try {
-      const pIn = await backendIpc.beatToSeconds(this.inBeat!);
-      const pOut = await backendIpc.beatToSeconds(this.outBeat!);
-      const was = this.playingLoop;
-      if (was && Math.abs(was.inSec - pIn.sec) < 1e-4 && Math.abs(was.outSec - pOut.sec) < 1e-4) return;
-      await this.play(this.cursorSec);
-    } catch {
-      // nothing playing to adjust
-    }
-  }
-
-  async seekToBeat(beat: number) {
-    if (!this.snapshot) return;
-    const clampedBeat = Math.max(0, beat);
-    this.cursorBeat = clampedBeat;
-    try {
-      const pos = await backendIpc.beatToSeconds(clampedBeat);
-      this.cursorSec = pos.sec;
-      this.currentBpm = pos.bpm;
-      if (this.isPlaying) {
-        await this.play(pos.sec);
-      } else if (this.isPaused) {
-        this.isPaused = false;
-        await backendIpc.stopPlayback();
-      }
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async togglePlayPause() {
-    if (!this.snapshot) return;
-    this.error = null;
-    try {
-      if (this.isPlaying) {
-        await backendIpc.pausePlayback(true);
-        this.isPlaying = false;
-        this.isPaused = true;
-      } else if (this.isPaused) {
-        await backendIpc.pausePlayback(false);
-        this.isPlaying = true;
-        this.isPaused = false;
-        this.startCursorPolling();
-      } else {
-        await this.play();
-      }
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async stop() {
-    await backendIpc.stopPlayback();
-    this.isPlaying = false;
-    this.isPaused = false;
-    this.stopCursorPolling();
-  }
-
-  private songBoundaries(): number[] {
-    const snap = this.snapshot;
-    if (!snap) return [0];
-    const pts = new Set<number>([0]);
-    for (const p of snap.compiled.placements) {
-      pts.add(p.set_start_beat);
-      pts.add(p.set_start_beat + p.duration_beats);
-    }
-    return Array.from(pts).sort((a, b) => a - b);
-  }
-
-  async skipToMixStart() {
-    await this.seekToBeat(0);
-  }
-
-  async skipToMixEnd() {
-    const pts = this.songBoundaries();
-    const end = pts[pts.length - 1] ?? 0;
-    await this.seekToBeat(end);
-  }
-
-  async skipPrevSong() {
-    const pts = this.songBoundaries();
-    const cur = this.cursorBeat;
-    const prev = [...pts].reverse().find((b) => b < cur - 0.5);
-    await this.seekToBeat(prev ?? 0);
-  }
-
-  async skipNextSong() {
-    const pts = this.songBoundaries();
-    const cur = this.cursorBeat;
-    const next = pts.find((b) => b > cur + 0.5);
-    await this.seekToBeat(next ?? (pts[pts.length - 1] ?? 0));
-  }
-
   async exportBundle(name: string, sliceOnly: boolean, exportCue = true) {
     if (!this.snapshot || this.isExporting) return;
     const cleanName = name.trim() || 'mix_export';
@@ -1082,9 +818,9 @@ class ProjectStore {
     try {
       let from: number | null = null;
       let to: number | null = null;
-      if (sliceOnly && this.hasValidInOut) {
-        const pIn = await backendIpc.beatToSeconds(this.inBeat!);
-        const pOut = await backendIpc.beatToSeconds(this.outBeat!);
+      if (sliceOnly && transportStore.hasValidInOut) {
+        const pIn = await backendIpc.beatToSeconds(transportStore.inBeat!);
+        const pOut = await backendIpc.beatToSeconds(transportStore.outBeat!);
         from = pIn.sec;
         to = pOut.sec;
       }
@@ -1092,7 +828,7 @@ class ProjectStore {
         cleanName,
         from,
         to,
-        this.renderOptions,
+        transportStore.renderOptions,
         exportCue,
       );
       this.lastExportDir = dir;
@@ -1200,16 +936,21 @@ class ProjectStore {
     await this.applySnapshot(snap);
   }
 
+  private songBoundaries(snap: ProjectSnapshot): number[] {
+    const pts = new Set<number>([0]);
+    for (const p of snap.compiled.placements) {
+      pts.add(p.set_start_beat);
+      pts.add(p.set_start_beat + p.duration_beats);
+    }
+    return Array.from(pts).sort((a, b) => a - b);
+  }
+
   private async applySnapshot(snap: ProjectSnapshot) {
     this.snapshot = snap;
-    void this.refreshLoop();
-    if (this.selectedPlacementIds.length > 0) {
-      const liveIds = new Set(snap.compiled.placements.map((p) => p.id));
-      const pruned = this.selectedPlacementIds.filter((id) => liveIds.has(id));
-      if (pruned.length !== this.selectedPlacementIds.length) {
-        this.selectedPlacementIds = pruned;
-      }
-    }
+    const boundaries = this.songBoundaries(snap);
+    transportStore.bindDocument(true, boundaries);
+    void transportStore.refreshLoop();
+    selectionStore.prune(new Set(snap.compiled.placements.map((p) => p.id)));
     const nextPeaks: Record<string, PeakBucket[]> = {};
     const nextKeys: Record<string, string> = {};
     const fetches: Promise<void>[] = [];
@@ -1249,45 +990,10 @@ class ProjectStore {
     this.peakSourceKeys = nextKeys;
     this.peaksByTrack = nextPeaks;
     try {
-      const pos = await backendIpc.beatToSeconds(this.cursorBeat);
-      this.cursorSec = pos.sec;
-      this.currentBpm = pos.bpm;
+      const pos = await backendIpc.beatToSeconds(transportStore.cursorBeat);
+      transportStore.bindDocument(true, boundaries, pos);
     } catch {
       // ignore if empty project
-    }
-  }
-
-  private startCursorPolling() {
-    this.stopCursorPolling();
-    let inFlight = false;
-    this.cursorTimer = window.setInterval(async () => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        const c = await backendIpc.getCursor();
-        this.cursorSec = c.sec;
-        this.cursorBeat = c.beat;
-        this.currentBpm = c.bpm;
-        this.isPlaying = c.is_playing;
-        if (c.error) {
-          this.error = c.error;
-          this.statusMessage = 'Playback error';
-        }
-        if (!c.is_playing) {
-          this.stopCursorPolling();
-        }
-      } catch {
-        this.stopCursorPolling();
-      } finally {
-        inFlight = false;
-      }
-    }, 33);
-  }
-
-  private stopCursorPolling() {
-    if (this.cursorTimer !== null) {
-      clearInterval(this.cursorTimer);
-      this.cursorTimer = null;
     }
   }
 }

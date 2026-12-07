@@ -22,6 +22,8 @@
   import { folderPath } from '../lib/libraryOrg';
   import LibraryTree from './LibraryTree.svelte';
   import { projectStore, type ManipulationKind } from '../stores/project.svelte';
+  import { selectionStore } from '../stores/selection.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { tutorial } from '../tutorials/tutorial.ts';
   import type { TutorialId } from '../tutorials/index.ts';
@@ -100,7 +102,7 @@
       return;
     }
     const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
-    const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+    const beat = deckHasSongs && transportStore.cursorBeat > 0 ? transportStore.cursorBeat : null;
     await projectStore.addSongToDeck(entry.path, deck, beat);
   }
 
@@ -117,7 +119,7 @@
       return;
     }
     const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
-    const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+    const beat = deckHasSongs && transportStore.cursorBeat > 0 ? transportStore.cursorBeat : null;
     await projectStore.addSongToDeck(
       stemPath,
       deck,
@@ -148,8 +150,8 @@
 
   const selectedPlacement = $derived.by(() => {
     const snap = projectStore.snapshot;
-    if (!snap || projectStore.selectedPlacementId === null) return null;
-    return snap.compiled.placements.find((p) => p.id === projectStore.selectedPlacementId) ?? null;
+    if (!snap || selectionStore.selectedPlacementId === null) return null;
+    return snap.compiled.placements.find((p) => p.id === selectionStore.selectedPlacementId) ?? null;
   });
 
   const selectedAsset = $derived.by(() => {
@@ -165,8 +167,8 @@
 
   const canSplitSelected = $derived.by(() => {
     const p = selectedPlacement;
-    if (!p || projectStore.selectedPlacementIds.length !== 1) return false;
-    const cur = projectStore.cursorBeat;
+    if (!p || selectionStore.selectedPlacementIds.length !== 1) return false;
+    const cur = transportStore.cursorBeat;
     return cur >= p.set_start_beat + 0.0625 && cur <= p.set_start_beat + p.duration_beats - 0.0625;
   });
 
@@ -848,8 +850,8 @@
               <button
                 type="button"
                 class="all-pill tabular"
-                aria-pressed={projectStore.selectedPlacementIds.length > 0 &&
-                  projectStore.selectedPlacementIds.length ===
+                aria-pressed={selectionStore.selectedPlacementIds.length > 0 &&
+                  selectionStore.selectedPlacementIds.length ===
                     (projectStore.snapshot?.compiled.placements.length ?? 0)}
                 use:tutorial={'console.select-all'}
                 title={`Select all songs on the timeline (${modKey}A)`}
@@ -858,7 +860,7 @@
                 All ({projectStore.snapshot?.compiled.placements.length ?? 0})
               </button>
             {/if}
-            {#if projectStore.selectedPlacementIds.length === 1 && selectedAsset}
+            {#if selectionStore.selectedPlacementIds.length === 1 && selectedAsset}
               {#if selectedAsset.beatgrid.key}
                 <span class="badge key tabular" use:tutorial={'console.key'}>{selectedAsset.beatgrid.key}</span>
               {/if}
@@ -867,11 +869,11 @@
           </div>
         </div>
 
-        {#if projectStore.selectedPlacementIds.length > 1}
+        {#if selectionStore.selectedPlacementIds.length > 1}
           <div class="clip-card" use:tutorial={'console.multi-select'}>
             <div class="clip-top">
               <span class="clip-name tabular">
-                {projectStore.selectedPlacementIds.length} songs selected
+                {selectionStore.selectedPlacementIds.length} songs selected
               </span>
               <div class="badges">
                 <button
@@ -879,7 +881,7 @@
                   class="all-pill"
                   use:tutorial={'console.clear-selection'}
                   title="Clear selection (Esc)"
-                  onclick={() => projectStore.clearPlacementSelection()}
+                  onclick={() => selectionStore.clearPlacementSelection()}
                 >
                   Clear
                 </button>
@@ -889,7 +891,7 @@
                   use:tutorial={'console.remove-clip'}
                   title="Remove all selected songs from timeline (Delete)"
                   onclick={() =>
-                    void projectStore.removePlacements([...projectStore.selectedPlacementIds])}
+                    void projectStore.removePlacements([...selectionStore.selectedPlacementIds])}
                 >
                   Del All
                 </button>
@@ -897,7 +899,7 @@
             </div>
             <div class="empty-card">
               <p>
-                Drag any selected waveform to move all {projectStore.selectedPlacementIds.length} in
+                Drag any selected waveform to move all {selectionStore.selectedPlacementIds.length} in
                 sync. {modKeyName}+Click songs to add or remove from selection.
               </p>
             </div>
@@ -1138,7 +1140,7 @@
                 disabled={!canSplitSelected}
                 use:tutorial={'console.split'}
                 title={canSplitSelected
-                  ? `Split selected song at playhead (${projectStore.cursorBeat.toFixed(2)}b)`
+                  ? `Split selected song at playhead (${transportStore.cursorBeat.toFixed(2)}b)`
                   : 'Place playhead inside a single selected clip to split'}
                 onclick={(e) => {
                   (e.currentTarget as HTMLButtonElement).blur();
@@ -1150,27 +1152,24 @@
               <button
                 type="button"
                 class="ui-btn amber half"
-                aria-pressed={projectStore.loopSelectMode}
+                aria-pressed={selectionStore.loopSelectMode}
                 use:tutorial={'console.loop-region'}
                 title="Drag across clip waveform to select a region to loop"
                 onclick={(e) => {
                   (e.currentTarget as HTMLButtonElement).blur();
-                  projectStore.loopSelectMode = !projectStore.loopSelectMode;
-                  if (!projectStore.loopSelectMode) {
-                    projectStore.loopRegion = null;
-                  }
+                  selectionStore.setLoopSelectMode(!selectionStore.loopSelectMode);
                 }}
               >
                 Loop Reg
               </button>
             </div>
 
-            {#if projectStore.loopSelectMode || projectStore.loopRegion}
+            {#if selectionStore.loopSelectMode || selectionStore.loopRegion}
               <div class="loop-box" use:tutorial={'console.loop-repeat'}>
                 <div class="loop-readout tabular">
-                  {#if projectStore.loopRegion}
-                    {(projectStore.loopRegion.endBeat - projectStore.loopRegion.startBeat).toFixed(2)}b
-                    ({projectStore.loopRegion.startBeat.toFixed(2)}–{projectStore.loopRegion.endBeat.toFixed(2)}b)
+                  {#if selectionStore.loopRegion}
+                    {(selectionStore.loopRegion.endBeat - selectionStore.loopRegion.startBeat).toFixed(2)}b
+                    ({selectionStore.loopRegion.startBeat.toFixed(2)}–{selectionStore.loopRegion.endBeat.toFixed(2)}b)
                   {:else}
                     Drag across clip waveform…
                   {/if}
@@ -1181,8 +1180,8 @@
                       <button
                         type="button"
                         class="seg-btn tabular"
-                        aria-pressed={projectStore.loopCount === preset}
-                        onclick={() => (projectStore.loopCount = preset)}
+                        aria-pressed={selectionStore.loopCount === preset}
+                        onclick={() => selectionStore.setLoopCount(preset)}
                       >
                         &times;{preset}
                       </button>
@@ -1194,13 +1193,13 @@
                     min="2"
                     max="64"
                     step="1"
-                    bind:value={projectStore.loopCount}
+                    bind:value={selectionStore.loopCount}
                     aria-label="Custom loop repeat count"
                   />
                   <button
                     type="button"
                     class="ui-btn primary"
-                    disabled={!projectStore.loopRegion}
+                    disabled={!selectionStore.loopRegion}
                     title="Cut and repeat selected region N times"
                     onclick={(e) => {
                       (e.currentTarget as HTMLButtonElement).blur();
@@ -1338,16 +1337,13 @@
           </div>
         {:else}
           <div class="empty-card">
-            {#if projectStore.loopSelectMode}
+            {#if selectionStore.loopSelectMode}
               <p class="amber-hint">Loop Region active — drag across any song waveform to highlight a region.</p>
               <button
                 type="button"
                 class="ui-btn"
                 use:tutorial={'console.loop-region'}
-                onclick={() => {
-                  projectStore.loopSelectMode = false;
-                  projectStore.loopRegion = null;
-                }}
+                onclick={() => selectionStore.setLoopSelectMode(false)}
               >
                 Exit Loop Tool (Esc)
               </button>
@@ -1361,10 +1357,10 @@
                 use:tutorial={'console.loop-region'}
                 class="ui-btn amber"
                 disabled={!projectStore.snapshot}
-                aria-pressed={projectStore.loopSelectMode}
+                aria-pressed={selectionStore.loopSelectMode}
                 onclick={(e) => {
                   (e.currentTarget as HTMLButtonElement).blur();
-                  projectStore.loopSelectMode = true;
+                  selectionStore.setLoopSelectMode(true);
                 }}
               >
                 Loop Region Tool
