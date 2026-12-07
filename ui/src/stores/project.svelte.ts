@@ -6,7 +6,6 @@ import type {
   AstPatchPayload,
   CompiledMix,
   CopiedSong,
-  LibraryEntry,
   LibrarySnapshot,
   PeakBucket,
   ProjectSnapshot,
@@ -79,24 +78,10 @@ class ProjectStore {
   outBeat = $state<number | null>(null);
   undoStack = $state<string[]>([]);
   redoStack = $state<string[]>([]);
-  library = $state.raw<LibrarySnapshot>({
-    tracks: [],
-    total: 0,
-    pending: 0,
-    analyzing: null,
-    ready: 0,
-    failed: 0,
-    stem_splitting: null,
-    stem_queued: 0,
-    folders: [],
-    crates: [],
-    song_folders: {},
-  });
 
   private cursorTimer: number | null = null;
   private peakSourceKeys: Record<string, string> = {};
   private peakGeneration = 0;
-  private unlistenLibrary: (() => void) | null = null;
 
   get selectedPlacementId(): number | null {
     return this.selectedPlacementIds.length > 0
@@ -170,87 +155,6 @@ class ProjectStore {
     } catch (e) {
       this.error = String(e);
       this.statusMessage = 'Load failed';
-    }
-  }
-
-  async initLibrary() {
-    try {
-      if (!this.unlistenLibrary) {
-        this.unlistenLibrary = await backendIpc.onLibraryUpdated((snap) => {
-          this.library = snap;
-          if (snap.error) {
-            this.error = snap.error;
-          }
-          void this.relinkMissingTracks();
-        });
-      }
-      this.library = await backendIpc.getLibrary();
-      if (this.library.error) {
-        this.error = this.library.error;
-      }
-    } catch {
-      // Running outside Tauri WebView
-    }
-  }
-
-  disposeLibraryListener() {
-    this.unlistenLibrary?.();
-    this.unlistenLibrary = null;
-  }
-
-  /**
-   * Imports files and folders into library folder `folder` (the top level when null). Songs the
-   * library already has, at any path, are not added again.
-   */
-  async importLibraryPaths(paths: string[], folder: string | null = null) {
-    if (paths.length === 0) return;
-    this.error = null;
-    try {
-      const { snapshot: snap, report } = await backendIpc.importLibraryPaths(paths, folder);
-      this.library = snap;
-      const parts = [`Imported ${report.added} song(s)`];
-      if (report.relocated > 0) parts.push(`found ${report.relocated} moved song(s) at their new place`);
-      if (report.duplicates.length > 0) {
-        parts.push(`skipped ${report.duplicates.length} already in the library`);
-        console.info('Skipped duplicates:\n' + report.duplicates.join('\n'));
-      }
-      if (snap.pending > 0) parts.push(`analyzing ${snap.pending} in the background`);
-      this.statusMessage = parts.join('; ');
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async removeLibraryTrack(path: string) {
-    this.error = null;
-    try {
-      this.library = await backendIpc.removeLibraryTrack(path);
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  libraryEntryForPath(path: string): LibraryEntry | null {
-    return this.library.tracks.find((t) => t.path === path) ?? null;
-  }
-
-  async splitTrackStems(path: string) {
-    this.error = null;
-    try {
-      this.library = await backendIpc.splitTrackStems(path);
-      this.statusMessage = 'Stem separation queued in background…';
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async splitPlacementStems(placementId: number) {
-    this.error = null;
-    try {
-      this.library = await backendIpc.splitPlacementStems(placementId);
-      this.statusMessage = 'Stem separation queued in background…';
-    } catch (e) {
-      this.error = String(e);
     }
   }
 
@@ -1256,13 +1160,13 @@ class ProjectStore {
    * When the library gains a file named like one of the open mix's missing songs, recompiles
    * the mix (without saving) so the song is found there.
    */
-  private async relinkMissingTracks() {
+  async relinkMissingTracks(libSnap: LibrarySnapshot) {
     const snap = this.snapshot;
     const missing = snap?.missing_tracks ?? [];
-    if (!snap || missing.length === 0 || !this.library) return;
+    if (!snap || missing.length === 0 || !libSnap) return;
     const fileName = (p: string) => (p.split(/[\\/]/).pop() ?? '').toLowerCase();
     const wanted = new Set(missing.map((m) => fileName(m.path)));
-    const fresh = this.library.tracks.filter(
+    const fresh = libSnap.tracks.filter(
       (t) => wanted.has(fileName(t.path)) && !this.relinkTried.has(t.path),
     );
     if (fresh.length === 0) return;

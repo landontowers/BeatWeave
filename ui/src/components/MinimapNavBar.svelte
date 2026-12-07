@@ -2,6 +2,7 @@
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
   import { formatDeckClipLabel } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
+  import { libraryStore } from '../stores/library.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { tutorial } from '../tutorials/tutorial.ts';
 
@@ -172,7 +173,7 @@
           trackId: p.track_id,
           asset,
           mixBpm: clipPlayBpm,
-          libraryTracks: projectStore.library?.tracks,
+          libraryTracks: libraryStore.snapshot.tracks,
         }).fullText}
         <div
           class="mm-clip"

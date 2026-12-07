@@ -6,9 +6,8 @@
   import type { LibraryFolder } from '../ipc/types';
   import { childFolders, folderCounts, folderPath, type LibrarySelection } from '../lib/libraryOrg';
   import { FOLDER_MIME, TRACK_MIME, libraryStore } from '../stores/library.svelte';
-  import { projectStore } from '../stores/project.svelte';
 
-  const lib = $derived(projectStore.library);
+  const lib = $derived(libraryStore.snapshot);
   const counts = $derived(folderCounts(lib));
   const unfiled = $derived(lib.tracks.filter((t) => !t.content_hash || !lib.song_folders[t.content_hash]).length);
   const crateCounts = $derived.by(() => {

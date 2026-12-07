@@ -58,7 +58,7 @@
   let libraryTreeOpen = $state(globalThis.localStorage?.getItem('djmix.dockTreeOpen') !== 'false');
   const filteredLibraryTracks = $derived.by(() => {
     const q = libraryQuery.trim().toLowerCase();
-    const list = libraryStore.filter(projectStore.library.tracks).filter((t) => {
+    const list = libraryStore.filter(libraryStore.snapshot.tracks).filter((t) => {
       if (!q) return true;
       const hay = `${t.title} ${t.artist ?? ''} ${t.key ?? ''} ${t.bpm ? Math.round(t.bpm) : ''} ${t.path}`.toLowerCase();
       return hay.includes(q);
@@ -161,7 +161,7 @@
   });
 
   const selectedStemEntry = $derived(
-    selectedAsset ? projectStore.libraryEntryForPath(selectedAsset.path) : null,
+    selectedAsset ? libraryStore.entryForPath(selectedAsset.path) : null,
   );
 
   const canSplitSelected = $derived.by(() => {
@@ -199,7 +199,7 @@
           trackId: selectedPlacement.track_id,
           asset: selectedAsset,
           mixBpm: playBpm,
-          libraryTracks: projectStore.library?.tracks,
+          libraryTracks: libraryStore.snapshot.tracks,
         })
       : null,
   );
@@ -426,8 +426,8 @@
           aria-selected={uiStore.dockTab === 'library'}
           onclick={() => (uiStore.dockTab = 'library')}
         >
-          Library ({projectStore.library.total})
-          {#if projectStore.library.pending > 0}
+          Library ({libraryStore.snapshot.total})
+          {#if libraryStore.snapshot.pending > 0}
             <span class="lib-dot" title="Analyzing in background"></span>
           {/if}
         </button>
@@ -502,7 +502,7 @@
         <div class="sec-title">
           <span>Track Library</span>
           <span class="badge tabular">
-            {projectStore.library.ready}/{projectStore.library.total} ready
+            {libraryStore.snapshot.ready}/{libraryStore.snapshot.total} ready
           </span>
         </div>
 
@@ -527,20 +527,20 @@
           </button>
         </div>
 
-        {#if projectStore.library.analyzing || projectStore.library.pending > 0}
-          {@const doneCount = projectStore.library.ready + projectStore.library.failed}
+        {#if libraryStore.snapshot.analyzing || libraryStore.snapshot.pending > 0}
+          {@const doneCount = libraryStore.snapshot.ready + libraryStore.snapshot.failed}
           {@const pctDone =
-            projectStore.library.total > 0
-              ? Math.round((doneCount / projectStore.library.total) * 100)
+            libraryStore.snapshot.total > 0
+              ? Math.round((doneCount / libraryStore.snapshot.total) * 100)
               : 0}
           <div class="lib-progress" use:tutorial={'console.analysis-progress'}>
             <div class="lib-progress-head tabular">
               <span>
-                {projectStore.library.analyzing
-                  ? `Analyzing: ${projectStore.library.analyzing}`
+                {libraryStore.snapshot.analyzing
+                  ? `Analyzing: ${libraryStore.snapshot.analyzing}`
                   : 'Queued for analysis'}
               </span>
-              <span>{projectStore.library.pending} left</span>
+              <span>{libraryStore.snapshot.pending} left</span>
             </div>
             <div class="lib-progress-bar">
               <div class="lib-progress-fill" style:width={`${pctDone}%`}></div>
@@ -548,8 +548,8 @@
           </div>
         {/if}
 
-        {#if (projectStore.library.stem_queued ?? 0) > 0}
-          {@const activeStem = projectStore.library.tracks.find((t) => t.stem_status === 'Splitting')}
+        {#if (libraryStore.snapshot.stem_queued ?? 0) > 0}
+          {@const activeStem = libraryStore.snapshot.tracks.find((t) => t.stem_status === 'Splitting')}
           {@const stemPct = Math.round(((activeStem?.stem_progress ?? 0.05) * 100))}
           <div class="lib-progress" use:tutorial={'console.stem-progress'}>
             <div class="lib-progress-head tabular">
@@ -558,7 +558,7 @@
                   ? `${activeStem.title}: ${activeStem.stem_stage ?? 'Splitting stems…'}`
                   : 'Queued for stem splitting'}
               </span>
-              <span>{projectStore.library.stem_queued} left</span>
+              <span>{libraryStore.snapshot.stem_queued} left</span>
             </div>
             <div class="lib-progress-bar">
               <div class="lib-progress-fill stem-fill" style:width={`${stemPct}%`}></div>
@@ -642,8 +642,8 @@
               : libraryStore.selection.kind === 'unfiled'
                 ? 'Not in a folder'
                 : libraryStore.selection.kind === 'folder'
-                  ? folderPath(projectStore.library.folders, libraryStore.selection.id)
-                  : `Crate: ${projectStore.library.crates.find((c) => c.id === libraryStore.selectedCrate)?.name ?? ''}`}
+                  ? folderPath(libraryStore.snapshot.folders, libraryStore.selection.id)
+                  : `Crate: ${libraryStore.snapshot.crates.find((c) => c.id === libraryStore.selectedCrate)?.name ?? ''}`}
           </span>
         </button>
         {#if libraryTreeOpen}
@@ -656,7 +656,7 @@
       <section class="section no-border lib-list-wrap scroller">
         {#if filteredLibraryTracks.length === 0}
           <div class="empty-card lib-empty">
-            {#if projectStore.library.total === 0}
+            {#if libraryStore.snapshot.total === 0}
               <p>
                 Import FLAC files or folders above. Tracks analyze and cache in the background so you
                 can add them to any deck anytime.
@@ -708,7 +708,7 @@
                         aria-label={`Remove ${entry.title} from library`}
                         use:tutorial={'console.library-remove'}
                         title="Remove from Library, its folder and every crate (keeps file on disk)"
-                        onclick={() => void projectStore.removeLibraryTrack(entry.path)}
+                        onclick={() => void libraryStore.removeTrack(entry.path)}
                       >
                         &times;
                       </button>
@@ -771,7 +771,7 @@
                           : 'Separate into Vocals, Drums, Bass, and Other stems'}
                         onclick={(e) => {
                           e.stopPropagation();
-                          void projectStore.splitTrackStems(entry.path);
+                          void libraryStore.splitTrackStems(entry.path);
                         }}
                       >
                         {entry.stem_status === 'Failed' ? 'Retry Stems' : 'Split Stems'}
@@ -1249,7 +1249,7 @@
                     class="ui-btn"
                     use:tutorial={'console.split-stems'}
                     title="Separate this track into Vocals, Drums, Bass, and Other stems (GPU accelerated)"
-                    onclick={() => void projectStore.splitPlacementStems(selectedPlacement.id)}
+                    onclick={() => void libraryStore.splitPlacementStems(selectedPlacement.id)}
                   >
                     {selectedStemEntry?.stem_status === 'Failed' ? 'Retry Split' : 'Split Stems'}
                   </button>

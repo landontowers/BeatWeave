@@ -3,6 +3,7 @@
   import { backendIpc } from '../ipc/client';
   import { revealLabel } from '../lib/platform';
   import { projectStore } from '../stores/project.svelte';
+  import { libraryStore } from '../stores/library.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import { tutorial } from '../tutorials/tutorial.ts';
 </script>
@@ -38,10 +39,10 @@
   </div>
 
   <div class="telemetry tabular">
-    {#if projectStore.library.analyzing || projectStore.library.pending > 0}
-      <span class="lib-busy" title={projectStore.library.analyzing ?? 'Queued for background analysis'}>
-        Library: {projectStore.library.ready}/{projectStore.library.total}
-        {projectStore.library.analyzing ? ` (${projectStore.library.analyzing})` : ''}
+    {#if libraryStore.snapshot.analyzing || libraryStore.snapshot.pending > 0}
+      <span class="lib-busy" title={libraryStore.snapshot.analyzing ?? 'Queued for background analysis'}>
+        Library: {libraryStore.snapshot.ready}/{libraryStore.snapshot.total}
+        {libraryStore.snapshot.analyzing ? ` (${libraryStore.snapshot.analyzing})` : ''}
       </span>
     {/if}
     {#if uiStore.hoverBeat !== null}

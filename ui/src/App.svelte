@@ -16,6 +16,7 @@
   import SetlistBar from './components/SetlistBar.svelte';
   import TutorialLayer from './components/TutorialLayer.svelte';
   import { setlistStore } from './stores/setlist.svelte';
+  import { libraryStore } from './stores/library.svelte';
   import { applyFxSettingsSchema } from './lib/manipSpecs';
 
   let topBarRef = $state<ReturnType<typeof TopTransportBar> | null>(null);
@@ -262,7 +263,11 @@
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
-    void projectStore.initLibrary();
+    void libraryStore.init({
+      onUpdated: (snap) => void projectStore.relinkMissingTracks(snap),
+      onStatus: (message) => (projectStore.statusMessage = message),
+      onError: (message) => (projectStore.error = message),
+    });
     void setlistStore.init();
     void backendIpc
       .getFxSettings()
@@ -288,7 +293,7 @@
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleWindowBlur);
       unlisten?.();
-      projectStore.disposeLibraryListener();
+      libraryStore.disposeListener();
     };
   });
 </script>

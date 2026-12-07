@@ -334,7 +334,7 @@
   }
 
   const libraryTracks = $derived.by(() => {
-    const ready = projectStore.library.tracks
+    const ready = libraryStore.snapshot.tracks
       .filter((t) => t.status === 'Ready')
       .filter((t) => matchesSearch(t, query));
     const shown = libraryStore.filter(ready);
@@ -405,7 +405,7 @@
   }
   const selectionName = $derived.by(() => {
     const s = librarySelection;
-    const lib = projectStore.library;
+    const lib = libraryStore.snapshot;
     if (s.kind === 'all') return 'All songs';
     if (s.kind === 'unfiled') return 'Not in a folder';
     if (s.kind === 'folder') return folderPath(lib.folders, s.id);
@@ -1003,13 +1003,13 @@
         onclick={() => void libraryStore.importFolders()}>+ Folder</button
       >
     </div>
-    {#if projectStore.library.analyzing || projectStore.library.pending > 0}
-      {@const done = projectStore.library.ready + projectStore.library.failed}
-      {@const pct = projectStore.library.total > 0 ? Math.round((done / projectStore.library.total) * 100) : 0}
+    {#if libraryStore.snapshot.analyzing || libraryStore.snapshot.pending > 0}
+      {@const done = libraryStore.snapshot.ready + libraryStore.snapshot.failed}
+      {@const pct = libraryStore.snapshot.total > 0 ? Math.round((done / libraryStore.snapshot.total) * 100) : 0}
       <div class="lib-progress" use:tutorial={'console.analysis-progress'}>
         <div class="lib-progress-head tabular">
-          <span class="what">{projectStore.library.analyzing ? `Analyzing: ${projectStore.library.analyzing}` : 'Queued for analysis'}</span>
-          <span>{projectStore.library.pending} left</span>
+          <span class="what">{libraryStore.snapshot.analyzing ? `Analyzing: ${libraryStore.snapshot.analyzing}` : 'Queued for analysis'}</span>
+          <span>{libraryStore.snapshot.pending} left</span>
         </div>
         <div class="lib-progress-bar"><div class="lib-progress-fill" style:width={`${pct}%`}></div></div>
       </div>
@@ -1111,7 +1111,7 @@
         </li>
       {:else}
         <li class="lib-empty">
-          {projectStore.library.total === 0
+          {libraryStore.snapshot.total === 0
             ? 'The library is empty: import songs with + Files or + Folder above.'
             : query.trim()
               ? 'No songs match.'

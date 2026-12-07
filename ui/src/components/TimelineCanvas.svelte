@@ -50,6 +50,7 @@
   } from '../lib/clipSplitSeam';
   import { formatDeckClipLabel, formatTrackDisplayName } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
+  import { libraryStore } from '../stores/library.svelte';
   import { setlistStore } from '../stores/setlist.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import type { TutorialId } from '../tutorials/index.ts';
@@ -905,7 +906,7 @@
             trackId: p.track_id,
             asset,
             mixBpm: clipPlayBpm,
-            libraryTracks: projectStore.library?.tracks,
+            libraryTracks: libraryStore.snapshot.tracks,
           });
           const pillX = Math.max(6, x0 + 6);
           const maxPillW = x0 + w - pillX + 2;
@@ -3023,7 +3024,7 @@
       label: formatTrackDisplayName({
         trackId: p.track_id,
         asset: snap?.compiled.tracks[p.track_id] ?? null,
-        libraryTracks: projectStore.library?.tracks,
+        libraryTracks: libraryStore.snapshot.tracks,
       }),
     };
     uiStore.dockCollapsed = false;
