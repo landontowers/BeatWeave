@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mix_analysis::{AnalysisCache, PeakBucket, WaveformPeaks, encode_flac_24bit};
-use mix_dsl::{AstPatch, apply_patch, compile_script, parse_script};
+use mix_dsl::{AstPatch, apply_patch_with_mix, compile_script, parse_script};
 use mix_stems::StemCache;
 use mix_types::{CompiledMix, MixError, Relock, TrackAsset};
 use serde::{Deserialize, Serialize};
@@ -140,7 +140,8 @@ impl EngineService {
     }
 
     pub fn apply_ast_patch(&mut self, patch: AstPatch) -> Result<ProjectSnapshot, MixError> {
-        let updated = apply_patch(&self.script_text, &patch).map_err(|e| MixError::Script(e.to_string()))?;
+        let updated = apply_patch_with_mix(&self.script_text, self.compiled.as_ref(), &patch)
+            .map_err(|e| MixError::Script(e.to_string()))?;
         self.commit_script_text(&updated)
     }
 

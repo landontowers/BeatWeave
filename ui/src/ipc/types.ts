@@ -139,6 +139,16 @@ export interface FxDefaults {
   hpf_res: number;
 }
 
+export type TempoCurveKind = 'Linear' | 'SCurve' | { SCurveWeighted: number };
+
+export interface TempoSegment {
+  start_beat: number;
+  end_beat: number | null;
+  start_bpm: number;
+  end_bpm: number;
+  curve: TempoCurveKind;
+}
+
 export interface CompiledMix {
   sample_rate: number;
   target_lufs: number;
@@ -150,6 +160,7 @@ export interface CompiledMix {
   decks: string[];
   fx_buses: string[];
   tracks: Record<string, TrackAsset>;
+  tempo_map?: { segments: TempoSegment[] };
   placements: TrackPlacement[];
   automations: AutomationTrack[];
   markers: TracklistMarker[];
@@ -233,6 +244,8 @@ export interface AstPatchPayload {
   call_id?: number;
   ids?: number[];
   replacement?: string;
+  value?: string;
+  beat?: number;
 }
 
 export type LibraryTrackStatus = 'Pending' | 'Analyzing' | 'Ready' | 'Failed';

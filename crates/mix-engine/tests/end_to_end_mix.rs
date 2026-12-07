@@ -112,8 +112,9 @@ timeline {
         })
         .unwrap();
     let origin = echo_track.keyframes[1].origin.clone().unwrap();
-    let patched_snap =
-        svc.apply_ast_patch(AstPatch::UpdateKeyframe { origin, replacement: "55% at +4b".into() }).unwrap();
+    let patched_snap = svc
+        .apply_ast_patch(AstPatch::UpdateKeyframe { origin, replacement: "55% at +4b".into(), value: None, beat: None })
+        .unwrap();
     assert!(patched_snap.script_text.contains("55% at +4b"));
 
     // Render full mix to 24-bit FLAC

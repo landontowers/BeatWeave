@@ -1,4 +1,4 @@
-import type { CompiledMix, Keyframe, TrackPlacement } from '../../ipc/types';
+import type { CompiledMix, Keyframe, TempoCurveKind, TempoSegment, TrackPlacement } from '../../ipc/types';
 import { curveShape } from '../curves.ts';
 import type { ManipSpec } from '../manipSpecs.ts';
 
@@ -85,9 +85,31 @@ export function distToCurve(
   return best;
 }
 
-/** Evaluates the mix's BPM at `beat` from `MasterTempoBpm` automation or fallback placement tempo. */
+function evalTempoCurve(curve: TempoCurveKind, u: number): number {
+  if (curve === 'Linear') return u;
+  if (curve === 'SCurve') return 0.5 - 0.5 * Math.cos(Math.PI * u);
+  return curveShape({ SCurveWeighted: { tension: curve.SCurveWeighted } }, u);
+}
+
+function bpmFromSegments(segments: TempoSegment[], beat: number): number {
+  if (beat <= 0) return segments[0].start_bpm;
+  for (const seg of segments) {
+    if (seg.end_beat === null) return seg.start_bpm;
+    if (beat < seg.end_beat) {
+      const u = Math.min(1, Math.max(0, (beat - seg.start_beat) / (seg.end_beat - seg.start_beat)));
+      return seg.start_bpm + (seg.end_bpm - seg.start_bpm) * evalTempoCurve(seg.curve, u);
+    }
+  }
+  return segments[segments.length - 1].end_bpm;
+}
+
+/** Evaluates the mix's BPM at `beat` from the compiler's `tempo_map` segments (or fallback fields). */
 export function evalMixBpmAtBeat(compiled: CompiledMix | null | undefined, beat: number, fallbackBpm = 128): number {
   if (!compiled) return fallbackBpm;
+  const segments = compiled.tempo_map?.segments;
+  if (segments && segments.length > 0) {
+    return bpmFromSegments(segments, beat);
+  }
   const tempoAuto = compiled.automations.find((a) => a.target === 'MasterTempoBpm');
   if (tempoAuto && tempoAuto.keyframes.length > 0) {
     const kfs = tempoAuto.keyframes;

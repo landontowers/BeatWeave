@@ -280,6 +280,7 @@ const TYPED_AST_PATCHES: AstPatchPayload[] = [
   { kind: 'ConnectKeyframes', left: ORIGIN_LEFT, right: ORIGIN_RIGHT },
   { kind: 'SetSegmentCurve', left: ORIGIN_LEFT, right: ORIGIN_RIGHT, curve: 's-curve' },
   { kind: 'ExtendFromPoint', anchor: ORIGIN_EXTEND, replacement: 'to 0.0 at beat 32', beat_is_after: true },
+  { kind: 'UpdateKeyframe', origin: ORIGIN_A, value: '75%', beat: 24 },
   { kind: 'DeleteStatements', ids: [7, 8] },
   { kind: 'UnrollTemplate', call_id: 2 },
 ];

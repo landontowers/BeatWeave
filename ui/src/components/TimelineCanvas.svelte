@@ -16,8 +16,6 @@
     beatToX as pureBeatToX,
     distToCurve as pureDistToCurve,
     evalMixBpmAtBeat as pureEvalMixBpmAtBeat,
-    fmtBeats,
-    songZeroBeat,
     valToY,
     xToBeat as pureXToBeat,
     yToNorm,
@@ -244,7 +242,6 @@
     deckId: string;
     spec: ManipSpec;
     songId: number | null;
-    songZeroBeat: number;
     minBeat: number;
     maxBeat: number;
     anchorOrigin: AstOrigin;
@@ -1882,17 +1879,15 @@
       }
 
       const valStr = preview.spec.formatDsl(preview.spec.fromNorm(preview.previewNorm));
-      const time =
-        preview.songId !== null
-          ? fmtBeats(preview.previewBeat - preview.songZeroBeat)
-          : `${preview.previewBeat.toFixed(4)}b`;
       const beatIsAfter = preview.previewBeat > preview.anchorBeat;
+      const beat = preview.previewBeat;
       pendingAnchor = null;
       uiStore.selectedKeyframe = null;
       await projectStore.patchAst({
         kind: 'ExtendFromPoint',
         anchor: preview.anchorOrigin,
-        replacement: `${valStr} at ${time}`,
+        value: valStr,
+        beat,
         beat_is_after: beatIsAfter,
       });
       return;
@@ -2111,7 +2106,6 @@
                 deckId,
                 spec,
                 songId: bounds.song?.id ?? null,
-                songZeroBeat: bounds.song ? songZeroBeat(bounds.song) : 0,
                 minBeat: spanBounds.minBeat,
                 maxBeat: spanBounds.maxBeat,
                 anchorOrigin: placed.origin,
@@ -2736,15 +2730,11 @@
         };
       } else {
         uiStore.selectedKeyframe = null;
-        // A song's effects are timed on the song's own beat grid.
-        const song = owningSong(committed.kf);
-        const time = song
-          ? fmtBeats(committed.beat - songZeroBeat(song))
-          : `${committed.beat.toFixed(4)}b`;
         await projectStore.patchAst({
           kind: 'UpdateKeyframe',
           origin: committed.kf.origin,
-          replacement: `${valStr} at ${time}`,
+          value: valStr,
+          beat: committed.beat,
         });
       }
     } else if (
@@ -2761,15 +2751,12 @@
         left.origin.stmt_id === right.origin.stmt_id &&
         left.origin.template_call_id === null
       ) {
-        const song = owningSong(left);
-        const time = song
-          ? fmtBeats(committed.beat - songZeroBeat(song))
-          : `${committed.beat.toFixed(4)}b`;
         await projectStore.patchAst({
           kind: 'InsertRampPoint',
           stmt_id: left.origin.stmt_id,
           after_node_id: left.origin.node_id,
-          replacement: `${valStr} at ${time}`,
+          value: valStr,
+          beat: committed.beat,
         });
       } else {
         await projectStore.addEffectKeyframe(

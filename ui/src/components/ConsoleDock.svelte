@@ -7,7 +7,6 @@
     type ManipCategory,
     type ManipSpec,
   } from '../lib/manipSpecs';
-  import { clampBeatToSong } from '../lib/effectPlacement';
   import { autoMutedStems } from '../lib/stemIsolation';
   import {
     selectEffectsForSongs,
@@ -367,15 +366,11 @@
     const skf = uiStore.selectedKeyframe;
     const spec = selectedKfSpec;
     if (!skf || !spec || !Number.isFinite(newBeat)) return;
-    const valStr = spec.formatDsl(skf.value);
-    // A song's effects are timed on the song's own beat grid, from its first downbeat.
-    const song = projectStore.snapshot?.compiled.placements.find((p) => p.id === skf.origin.song);
-    const zero = song ? song.set_start_beat - song.track_cue_in_beat : 0;
-    const clamped = clampBeatToSong(song, newBeat);
     await projectStore.patchAst({
       kind: 'UpdateKeyframe',
       origin: skf.origin,
-      replacement: `${valStr} at ${(clamped - zero).toFixed(4)}b`,
+      value: spec.formatDsl(skf.value),
+      beat: newBeat,
     });
     uiStore.selectedKeyframe = null;
   }

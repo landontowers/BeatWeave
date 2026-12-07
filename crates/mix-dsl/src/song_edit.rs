@@ -1719,6 +1719,59 @@ fn child_indent(src: &str, play_stmt: &Spanned<TimelineStmt>) -> String {
     format!("{}  ", line_indent(src, play_stmt.span.start))
 }
 
+/// Formats `"{val} at {beat}"` for a statement at `stmt_id`, converting mix beat `mix_beat` into the
+/// owning song's beat grid (and clamping to the song's span) when inside a `play` block.
+pub fn format_keyframe_text(
+    src: &str,
+    mix: Option<&CompiledMix>,
+    stmt_id: NodeId,
+    song_hint: Option<u64>,
+    val: &str,
+    mix_beat: f64,
+) -> Result<String, DslError> {
+    if val.trim().is_empty() {
+        return Err(DslError::Patch("keyframe value cannot be empty".into()));
+    }
+    if !mix_beat.is_finite() {
+        return Err(DslError::Patch("keyframe beat must be finite".into()));
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let mut cur = stmt_id;
+    let mut play_stmt_id = None;
+    loop {
+        if let Some(stmt) = index.stmts.get(&cur)
+            && matches!(stmt.node, TimelineStmt::Play(_))
+        {
+            play_stmt_id = Some(cur);
+            break;
+        }
+        match index.parent.get(&cur).and_then(|p| *p) {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+
+    if let Some(play_id) = play_stmt_id {
+        let compiled_owned;
+        let resolved_mix = match mix {
+            Some(m) => m,
+            None => {
+                compiled_owned = crate::compile_script(&ast, &HashMap::new())?;
+                &compiled_owned
+            }
+        };
+        if let Some(p) = resolved_mix.placements.iter().find(|p| {
+            song_hint.is_some_and(|pid| p.id == pid) || p.origin.as_ref().is_some_and(|o| o.stmt_id == play_id)
+        }) {
+            let clamped = mix_beat.clamp(p.set_start_beat, p.set_start_beat + p.duration_beats);
+            let song_beat = clamped - zero_beat(p);
+            return Ok(format!("{val} at {}", fmt_signed_beats(song_beat)));
+        }
+    }
+    Ok(format!("{val} at {}", fmt_beats(mix_beat)))
+}
+
 /// Inserts lines at the end of a song's block, creating the block if it has none.
 fn song_insert_edit(src: &str, play_stmt: &Spanned<TimelineStmt>, lines: &[String]) -> Edit {
     let TimelineStmt::Play(play) = &play_stmt.node else { unreachable!("song_insert_edit on a non-play statement") };

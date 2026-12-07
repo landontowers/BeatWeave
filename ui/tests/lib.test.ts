@@ -1157,6 +1157,24 @@ test('timeline geometry transforms coordinates, measures curve distance, and eva
         initial_bpm: 120,
         tempo_mode: 'AutoCrossfade',
         placements: [],
+        tempo_map: {
+          segments: [
+            { start_beat: 0, end_beat: 8, start_bpm: 120, end_bpm: 128, curve: 'SCurve' },
+            { start_beat: 8, end_beat: null, start_bpm: 128, end_bpm: 128, curve: 'Linear' },
+          ],
+        },
+        automations: [],
+      } as unknown as import('../src/ipc/types.ts').CompiledMix,
+      4,
+    ),
+    124,
+  );
+  assert.equal(
+    evalMixBpmAtBeat(
+      {
+        initial_bpm: 120,
+        tempo_mode: 'AutoCrossfade',
+        placements: [],
         automations: [
           {
             target: 'MasterTempoBpm',

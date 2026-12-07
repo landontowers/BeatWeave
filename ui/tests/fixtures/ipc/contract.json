@@ -88,6 +88,19 @@
       "beat_is_after": true
     },
     {
+      "kind": "UpdateKeyframe",
+      "origin": {
+        "node_id": 10,
+        "byte_start": 40,
+        "byte_end": 55,
+        "template_call_id": null,
+        "stmt_id": 3,
+        "song": 1
+      },
+      "value": "75%",
+      "beat": 24
+    },
+    {
       "kind": "DeleteStatements",
       "ids": [7, 8]
     },
