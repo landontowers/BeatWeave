@@ -11,5 +11,5 @@ rubato.workspace = true
 ebur128.workspace = true
 
 [build-dependencies]
-cc = "1"
+cc.workspace = true
 pkg-config.workspace = true

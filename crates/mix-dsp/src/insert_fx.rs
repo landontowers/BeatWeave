@@ -26,6 +26,10 @@ impl StereoPanner {
             *r *= angle.sin() * std::f64::consts::SQRT_2;
         }
     }
+
+    pub fn reset(&mut self) {
+        self.pan.snap(0.0);
+    }
 }
 
 /// Tempo-synced rhythmic trance gate / chopper.
@@ -75,6 +79,7 @@ impl TempoGate {
 
     pub fn reset(&mut self) {
         self.phase = 0.0;
+        self.mix.snap(0.0);
         self.env.snap(1.0);
     }
 }
@@ -127,6 +132,7 @@ impl Bitcrusher {
         self.counter = 0;
         self.hold_l = 0.0;
         self.hold_r = 0.0;
+        self.mix.snap(0.0);
     }
 }
 
@@ -178,6 +184,8 @@ impl Saturator {
     }
 
     pub fn reset(&mut self) {
+        self.drive.snap(1.0);
+        self.mix.snap(0.0);
         self.prev_l = 0.0;
         self.prev_r = 0.0;
     }
@@ -247,7 +255,9 @@ impl StereoFlanger {
     pub fn reset(&mut self) {
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);
+        self.write_idx = 0;
         self.phase = 0.0;
+        self.mix.snap(0.0);
     }
 }
 
@@ -426,6 +436,7 @@ impl StereoPhaser {
 
     pub fn reset(&mut self) {
         self.phase = 0.0;
+        self.mix.snap(0.0);
         self.x_prev_l = [0.0; 6];
         self.y_prev_l = [0.0; 6];
         self.x_prev_r = [0.0; 6];
@@ -502,6 +513,7 @@ impl StereoChorus {
         self.buf_r.fill(0.0);
         self.write_idx = 0;
         self.phase = 0.0;
+        self.mix.snap(0.0);
     }
 }
 
@@ -555,6 +567,7 @@ impl SidechainDuck {
     }
 
     pub fn reset(&mut self) {
+        self.mix.snap(0.0);
         self.env.snap(1.0);
     }
 }
@@ -810,5 +823,219 @@ mod tests {
         t_block.right.fill(0.8);
         trem.process(&mut t_block, bpm, 0.25);
         assert!(t_block.left[0].abs() < 0.05);
+    }
+
+    #[test]
+    fn all_insert_fx_are_block_size_invariant_finite_and_resettable() {
+        let sr = 48_000;
+        let bpm = 128.0;
+        let beats_per_sample = (bpm / 60.0) / sr as f64;
+        let total = 2048;
+        let chunk_sizes = [64_usize, 192, 512, 1280];
+        assert_eq!(chunk_sizes.iter().sum::<usize>(), total);
+
+        let make_input = |n: usize| -> StereoBlock {
+            let mut b = StereoBlock::new(n);
+            for i in 0..n {
+                let t = i as f64 / sr as f64;
+                b.left[i] = 0.65 * (2.0 * std::f64::consts::PI * 220.0 * t).sin() + 0.15;
+                b.right[i] = 0.55 * (2.0 * std::f64::consts::PI * 330.0 * t).cos() - 0.10;
+            }
+            b
+        };
+
+        macro_rules! verify_fx {
+            ($name:expr, $init:expr, $process:expr, $reset:expr) => {{
+                let run_single = |warm_reset: bool| -> Vec<(f64, f64)> {
+                    let mut fx = ($init)();
+                    if warm_reset {
+                        let mut warm = make_input(512);
+                        ($process)(&mut fx, &mut warm, 0.0);
+                        ($reset)(&mut fx);
+                    }
+                    let mut full = make_input(total);
+                    ($process)(&mut fx, &mut full, 0.0);
+                    full.left.into_iter().zip(full.right).collect()
+                };
+
+                let single = run_single(false);
+                let after_reset = run_single(true);
+
+                let mut fx_chunked = ($init)();
+                let full_in = make_input(total);
+                let mut chunked = Vec::with_capacity(total);
+                let mut off = 0_usize;
+                for &sz in &chunk_sizes {
+                    let mut chunk = StereoBlock::new(sz);
+                    chunk.left.copy_from_slice(&full_in.left[off..off + sz]);
+                    chunk.right.copy_from_slice(&full_in.right[off..off + sz]);
+                    ($process)(&mut fx_chunked, &mut chunk, off as f64 * beats_per_sample);
+                    for i in 0..sz {
+                        chunked.push((chunk.left[i], chunk.right[i]));
+                    }
+                    off += sz;
+                }
+
+                for (i, ((sl, sr_), (cl, cr))) in single.iter().zip(&chunked).enumerate() {
+                    assert!(sl.is_finite() && sr_.is_finite(), "{}: non-finite output at {i}", $name);
+                    assert!(
+                        (sl - cl).abs() < 1e-11 && (sr_ - cr).abs() < 1e-11,
+                        "{}: block-size mismatch at {i}: single=({sl},{sr_}) chunked=({cl},{cr})",
+                        $name
+                    );
+                }
+                for (i, ((sl, sr_), (rl, rr))) in single.iter().zip(&after_reset).enumerate() {
+                    assert!(
+                        (sl - rl).abs() < 1e-11 && (sr_ - rr).abs() < 1e-11,
+                        "{}: reset() state mismatch at {i}: fresh=({sl},{sr_}) reset=({rl},{rr})",
+                        $name
+                    );
+                }
+            }};
+        }
+
+        verify_fx!(
+            "StereoPanner",
+            || {
+                let mut f = StereoPanner::new(sr);
+                f.set_pan(-0.6);
+                f
+            },
+            |f: &mut StereoPanner, b: &mut StereoBlock, _| f.process(b),
+            |f: &mut StereoPanner| {
+                f.reset();
+                f.set_pan(-0.6);
+            }
+        );
+        verify_fx!(
+            "TempoGate",
+            || {
+                let mut f = TempoGate::new(sr);
+                f.set_params(0.8, 0.5, 0.4);
+                f
+            },
+            |f: &mut TempoGate, b: &mut StereoBlock, _| f.process(b, bpm),
+            |f: &mut TempoGate| {
+                f.reset();
+                f.set_params(0.8, 0.5, 0.4);
+            }
+        );
+        verify_fx!(
+            "Bitcrusher",
+            || {
+                let mut f = Bitcrusher::new(sr);
+                f.set_params(0.9, 6.0, 4);
+                f
+            },
+            |f: &mut Bitcrusher, b: &mut StereoBlock, _| f.process(b),
+            |f: &mut Bitcrusher| {
+                f.reset();
+                f.set_params(0.9, 6.0, 4);
+            }
+        );
+        verify_fx!(
+            "Saturator",
+            || {
+                let mut f = Saturator::new(sr);
+                f.set_params(0.8, 4.0);
+                f
+            },
+            |f: &mut Saturator, b: &mut StereoBlock, _| f.process(b),
+            |f: &mut Saturator| {
+                f.reset();
+                f.set_params(0.8, 4.0);
+            }
+        );
+        verify_fx!(
+            "StereoFlanger",
+            || {
+                let mut f = StereoFlanger::new(sr);
+                f.set_params(0.7, 0.6, 0.5);
+                f
+            },
+            |f: &mut StereoFlanger, b: &mut StereoBlock, _| f.process(b),
+            |f: &mut StereoFlanger| {
+                f.reset();
+                f.set_params(0.7, 0.6, 0.5);
+            }
+        );
+        verify_fx!(
+            "BeatRepeatRoll",
+            || {
+                let mut f = BeatRepeatRoll::new(sr);
+                f.set_params(true, 0.25, bpm);
+                f
+            },
+            |f: &mut BeatRepeatRoll, b: &mut StereoBlock, _| f.process(b),
+            |f: &mut BeatRepeatRoll| {
+                f.reset();
+                f.set_params(true, 0.25, bpm);
+            }
+        );
+        verify_fx!(
+            "StereoPhaser",
+            || {
+                let mut f = StereoPhaser::new(sr);
+                f.set_params(0.75, 0.8, 0.5);
+                f
+            },
+            |f: &mut StereoPhaser, b: &mut StereoBlock, _| f.process(b),
+            |f: &mut StereoPhaser| {
+                f.reset();
+                f.set_params(0.75, 0.8, 0.5);
+            }
+        );
+        verify_fx!(
+            "StereoChorus",
+            || {
+                let mut f = StereoChorus::new(sr);
+                f.set_params(0.7, 1.1, 5.0);
+                f
+            },
+            |f: &mut StereoChorus, b: &mut StereoBlock, _| f.process(b),
+            |f: &mut StereoChorus| {
+                f.reset();
+                f.set_params(0.7, 1.1, 5.0);
+            }
+        );
+        verify_fx!(
+            "SidechainDuck",
+            || {
+                let mut f = SidechainDuck::new(sr);
+                f.set_params(0.9, 1.0, 0.55);
+                f
+            },
+            |f: &mut SidechainDuck, b: &mut StereoBlock, beat0| f.process(b, bpm, beat0),
+            |f: &mut SidechainDuck| {
+                f.reset();
+                f.set_params(0.9, 1.0, 0.55);
+            }
+        );
+        verify_fx!(
+            "TempoAutoPan",
+            || {
+                let mut f = TempoAutoPan::new(sr);
+                f.set_params(0.9, 2.0);
+                f
+            },
+            |f: &mut TempoAutoPan, b: &mut StereoBlock, beat0| f.process(b, bpm, beat0),
+            |f: &mut TempoAutoPan| {
+                f.reset();
+                f.set_params(0.9, 2.0);
+            }
+        );
+        verify_fx!(
+            "TempoTremolo",
+            || {
+                let mut f = TempoTremolo::new(sr);
+                f.set_params(0.85, 0.5);
+                f
+            },
+            |f: &mut TempoTremolo, b: &mut StereoBlock, beat0| f.process(b, bpm, beat0),
+            |f: &mut TempoTremolo| {
+                f.reset();
+                f.set_params(0.85, 0.5);
+            }
+        );
     }
 }

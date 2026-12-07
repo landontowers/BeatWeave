@@ -10,6 +10,9 @@
     "frontendDist": "../../ui/dist"
   },
   "app": {
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost"
+    },
     "windows": [
       {
         "title": "DjMixScripter",
@@ -21,7 +24,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["deb", "appimage", "rpm", "dmg", "app"],
     "category": "Music",
     "shortDescription": "Offline, script-driven DJ set mixer with bidirectional timeline GUI",
     "longDescription": "DjMixScripter mixes FLAC tracks along a bars-and-beats timeline with hardware-accelerated stem separation, automated EQ/filters/FX, and 24-bit FLAC + CUE export.",
@@ -41,7 +44,15 @@
       "deb": {
         "depends": [
           "libasound2",
-          "libwebkit2gtk-4.1-0"
+          "libwebkit2gtk-4.1-0",
+          "xdg-utils"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "alsa-lib",
+          "webkit2gtk4.1",
+          "xdg-utils"
         ]
       }
     }
