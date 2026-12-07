@@ -56,7 +56,6 @@ export const backendIpc = {
     return invoke('setlist_redo');
   },
 
-  /** Writes the setlist's generated mix; returns its path for `openProject`. */
   /** A song's album art as a small JPEG data URL, or null when it has none. */
   songArt(hash: string, path: string): Promise<string | null> {
     return invoke('song_art', { hash, path });
@@ -67,6 +66,7 @@ export const backendIpc = {
     return invoke('song_cover', { hash, path });
   },
 
+  /** Writes the setlist's generated mix; returns its path for `openProject`. */
   setlistPreview(): Promise<string> {
     return invoke('setlist_preview');
   },
@@ -135,20 +135,8 @@ export const backendIpc = {
     return invoke('open_project', { path });
   },
 
-  newProject(path: string): Promise<ProjectSnapshot> {
-    return invoke('new_project', { path });
-  },
-
-  openLastProject(): Promise<ProjectSnapshot | null> {
-    return invoke('open_last_project');
-  },
-
   setDeckCount(count: number): Promise<ProjectSnapshot> {
     return invoke('set_deck_count', { count });
-  },
-
-  setEchoTime(beats: number): Promise<ProjectSnapshot> {
-    return invoke('set_echo_time', { beats });
   },
 
   setFxDefault(key: string, value: number): Promise<ProjectSnapshot> {

@@ -665,13 +665,6 @@ impl LibraryIndex {
         }
     }
 
-    pub fn refresh_stem_cache(&mut self, stem_cache: &StemCache) {
-        for entry in self.entries.values_mut() {
-            populate_stem_cache_state(entry, Some(stem_cache));
-        }
-        self.persist();
-    }
-
     /// Queues a track by filesystem path for background stem splitting (importing it if missing).
     /// Returns `true` if a new split job was queued.
     pub fn request_stem_split(

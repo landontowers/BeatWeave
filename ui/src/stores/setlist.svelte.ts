@@ -1,6 +1,7 @@
 import { message } from '@tauri-apps/plugin-dialog';
 import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
 import type { SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
+import { fmtBars } from '../lib/format';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
 
@@ -611,12 +612,6 @@ class SetlistStore {
     const view = await this.run('Deleting', () => backendIpc.transitionDelete(id));
     if (view) this.setlist = view;
   }
-}
-
-/** `16 bars`, `1 bar`, `4.5 bars`. */
-export function fmtBars(beats: number): string {
-  const bars = Math.round((beats / 4) * 100) / 100;
-  return `${bars} ${bars === 1 ? 'bar' : 'bars'}`;
 }
 
 export const setlistStore = new SetlistStore();

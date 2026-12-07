@@ -152,108 +152,23 @@ pub fn compile_script(
                             let names = ["A", "B", "C", "D"];
                             mix.decks = names[..count].iter().map(|s| s.to_string()).collect();
                         }
-                        "echo_time" => {
-                            let v = eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
-                            mix.default_echo_beats = v;
-                            mix.fx_defaults.echo_beats = v;
-                        }
-                        "gate_rate" => {
-                            mix.fx_defaults.gate_rate_beats =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
-                        }
-                        "gate_duty" => {
-                            mix.fx_defaults.gate_duty = eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.9);
-                        }
-                        "roll_beats" => {
-                            mix.fx_defaults.roll_beats = eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
-                        }
-                        "crush_bits" => {
-                            mix.fx_defaults.crush_bits = eval_number(&a.value, &HashMap::new())?.clamp(2.0, 24.0);
-                        }
-                        "crush_downsample" => {
-                            mix.fx_defaults.crush_downsample =
-                                eval_number(&a.value, &HashMap::new())?.clamp(1.0, 32.0).round();
-                        }
-                        "drive_amount" => {
-                            mix.fx_defaults.drive_amount = eval_number(&a.value, &HashMap::new())?.clamp(1.0, 10.0);
-                        }
-                        "flanger_rate" => {
-                            mix.fx_defaults.flanger_rate_hz = eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
-                        }
-                        "flanger_feedback" => {
-                            mix.fx_defaults.flanger_feedback =
-                                eval_number(&a.value, &HashMap::new())?.clamp(-0.85, 0.85);
-                        }
-                        "phaser_rate" => {
-                            mix.fx_defaults.phaser_rate_hz = eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
-                        }
-                        "phaser_feedback" => {
-                            mix.fx_defaults.phaser_feedback =
-                                eval_number(&a.value, &HashMap::new())?.clamp(-0.85, 0.85);
-                        }
-                        "chorus_rate" => {
-                            mix.fx_defaults.chorus_rate_hz = eval_number(&a.value, &HashMap::new())?.clamp(0.05, 5.0);
-                        }
-                        "chorus_depth" => {
-                            mix.fx_defaults.chorus_depth_ms = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 12.0);
-                        }
-                        "duck_rate" => {
-                            mix.fx_defaults.duck_rate_beats = eval_number(&a.value, &HashMap::new())?.clamp(0.25, 4.0);
-                        }
-                        "duck_release" => {
-                            mix.fx_defaults.duck_release = eval_number(&a.value, &HashMap::new())?.clamp(0.15, 0.95);
-                        }
-                        "autopan_rate" => {
-                            mix.fx_defaults.autopan_rate_beats =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.25, 8.0);
-                        }
-                        "tremolo_rate" => {
-                            mix.fx_defaults.tremolo_rate_beats =
-                                eval_number(&a.value, &HashMap::new())?.clamp(0.125, 4.0);
-                        }
-                        "echo_feedback" => {
-                            mix.fx_defaults.echo_feedback = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
-                        }
-                        "echo_damping" => {
-                            mix.fx_defaults.echo_damping = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
-                        }
-                        "reverb_size" => {
-                            mix.fx_defaults.reverb_size = eval_number(&a.value, &HashMap::new())?.clamp(0.1, 0.96);
-                        }
-                        "reverb_damping" => {
-                            mix.fx_defaults.reverb_damping = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
-                        }
-                        "shimmer_beats" => {
-                            mix.fx_defaults.shimmer_beats = eval_number(&a.value, &HashMap::new())?.clamp(0.0625, 4.0);
-                        }
-                        "shimmer_feedback" => {
-                            mix.fx_defaults.shimmer_feedback = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 0.95);
-                        }
-                        "riser_res" => {
-                            mix.fx_defaults.riser_res = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
-                        }
-                        "riser_style" => {
-                            mix.fx_defaults.riser_style =
-                                eval_number(&a.value, &HashMap::new())?.round().clamp(0.0, 5.0);
-                        }
-                        "riser_pitch" => {
-                            mix.fx_defaults.riser_pitch = eval_number(&a.value, &HashMap::new())?.clamp(-24.0, 24.0);
-                        }
-                        "riser_range" => {
-                            mix.fx_defaults.riser_range = eval_number(&a.value, &HashMap::new())?.clamp(0.0, 48.0);
-                        }
-                        "lpf_res" => {
-                            mix.fx_defaults.lpf_res = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
-                        }
-                        "hpf_res" => {
-                            mix.fx_defaults.hpf_res = eval_number(&a.value, &HashMap::new())?.clamp(0.5, 8.0);
-                        }
                         other => {
-                            return Err(DslError::Compile {
-                                start: a.span.start,
-                                end: a.span.end,
-                                msg: format!("unknown 'set' property '{other}'"),
-                            });
+                            if let Some(setting) = mix_types::find_fx_setting(other) {
+                                let mut v = eval_number(&a.value, &HashMap::new())?.clamp(setting.min, setting.max);
+                                if setting.round {
+                                    v = v.round();
+                                }
+                                (setting.set)(&mut mix.fx_defaults, v);
+                                if setting.key == "echo_time" {
+                                    mix.default_echo_beats = v;
+                                }
+                            } else {
+                                return Err(DslError::Compile {
+                                    start: a.span.start,
+                                    end: a.span.end,
+                                    msg: format!("unknown 'set' property '{other}'"),
+                                });
+                            }
                         }
                     }
                 }
@@ -1986,6 +1901,26 @@ timeline {
                     let _ = compile_script(&ast, &HashMap::new());
                 }
                 prop_assert!(t0.elapsed() < std::time::Duration::from_secs(1), "slow compile on:\n{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn fx_settings_compile_at_both_bounds_of_their_ranges() {
+        for setting in mix_types::FX_SETTINGS {
+            for bound in [setting.min, setting.max] {
+                let script =
+                    format!("set {{\n  {} = {:.4}{}\n}}\ntimeline {{\n}}\n", setting.key, bound, setting.suffix);
+                let ast = parse_script(&script).unwrap_or_else(|e| panic!("parse failed for {}: {e}", setting.key));
+                let mix = compile_script(&ast, &HashMap::new())
+                    .unwrap_or_else(|e| panic!("compile failed for {}: {e}", setting.key));
+                let expected = if setting.round { bound.round() } else { (bound * 10_000.0).round() / 10_000.0 };
+                let actual = (setting.get)(&mix.fx_defaults);
+                assert!(
+                    (actual - expected).abs() < 1e-3,
+                    "setting {} at bound {bound}: expected {expected}, got {actual}",
+                    setting.key
+                );
             }
         }
     }

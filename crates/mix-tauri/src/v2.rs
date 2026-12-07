@@ -31,6 +31,8 @@ use crate::AppState;
 pub struct Playing {
     /// The script file the engine has loaded.
     pub script: PathBuf,
+    /// The engine document revision observed when `Playing` was read (for CAS publish).
+    pub generation: u64,
     /// The playhead, in mix beats, and the tempo there.
     pub beat: f64,
     pub bpm: f64,
@@ -45,8 +47,8 @@ pub trait AppAccess {
     fn playing(&self) -> Option<Playing> {
         None
     }
-    /// Gives the engine `script` (it carries on playing) and saves it as its script file.
-    fn publish(&self, _script: &str) -> Result<(), String> {
+    /// Gives the engine `script` only if the engine still holds `expected` (CAS publish).
+    fn publish(&self, _expected: &Playing, _script: &str) -> Result<(), String> {
         Err("there is no engine".into())
     }
 }
@@ -67,14 +69,15 @@ impl AppAccess for AppState {
         };
         let eng = self.engine.relock();
         let script = eng.script_path()?.to_path_buf();
+        let generation = eng.generation();
         let tempo = &eng.compiled().ok()?.tempo_map;
         let beat = tempo.seconds_to_beat(sec);
-        Some(Playing { script, beat, bpm: tempo.bpm_at_beat(beat) })
+        Some(Playing { script, generation, beat, bpm: tempo.bpm_at_beat(beat) })
     }
-    fn publish(&self, script: &str) -> Result<(), String> {
+    fn publish(&self, expected: &Playing, script: &str) -> Result<(), String> {
         let snap = {
             let mut eng = self.engine.relock();
-            eng.commit_script_text(script).map_err(|e| e.to_string())?
+            eng.commit_script_if(&expected.script, expected.generation, script).map_err(|e| e.to_string())?
         };
         self.library.emit_project(&snap);
         Ok(())
@@ -697,7 +700,7 @@ pub(crate) fn setlist_edit_impl(v2: &V2State, app: &dyn AppAccess, edit: Setlist
         && loaded.set.to_text() != before
     {
         let script = live_check(live, &loaded.set, &loaded.store, &loaded.songs())?;
-        app.publish(&script)?;
+        app.publish(&live.playing, &script)?;
     }
     commit(v2, &path, before, &loaded)?;
     build_view(v2, &loaded, &path)
@@ -804,13 +807,6 @@ pub struct SetlistExported {
     warnings: Vec<String>,
 }
 
-/// A file name made safe: no path separators, never empty.
-fn safe_file_name(raw: &str, fallback: &str) -> String {
-    let cleaned: String =
-        raw.trim().chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { fallback.to_string() } else { cleaned }
-}
-
 /// Renders the open setlist, as it plays now, to `<setlist folder>/exports/<name>/<name>.flac`
 /// (24-bit), with a CUE sheet and a tracklist when `cue_sheet` is set. Rendering uses an engine
 /// of its own, so playback carries on meanwhile. Progress goes to the `setlist-export-progress`
@@ -843,12 +839,11 @@ pub(crate) fn setlist_export_impl(
     progress: &mut dyn FnMut(f64),
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<SetlistExported, String> {
-    use mix_engine::metadata::{format_cue_timestamp, format_hms_timestamp};
     let path = current_path(v2)?;
     let loaded = Loaded::open(v2, app, &path)?;
     let compiled = loaded.compile().map_err(|e| format!("the setlist can't be built: {e}"))?;
     let view = build_view(v2, &loaded, &path)?;
-    let safe = safe_file_name(&name, &safe_file_name(&loaded.set.name, "setlist"));
+    let safe = mix_engine::safe_file_name(&name, &mix_engine::safe_file_name(&loaded.set.name, "setlist"));
     let dir = mix_types::fsx::create_dir_within(path.parent().unwrap_or(Path::new(".")), &["exports", &safe])
         .map_err(|e| e.to_string())?;
 
@@ -882,28 +877,27 @@ pub(crate) fn setlist_export_impl(
 
     if cue_sheet {
         // Each song from where it comes in (the start of the transition into it).
-        // Names and tags on one line each: a line break in a tag must not add CUE commands.
-        let line = mix_dsl::lexer::one_line;
-        let clean = |s: &str| line(s).replace('"', "'");
-        let mut cue = format!("TITLE \"{}\"\nFILE \"{}\" WAVE\n", clean(&loaded.set.name), clean(&flac_name));
-        let mut txt = format!("{}\n\n", line(&loaded.set.name));
-        for (n, song) in view.songs.iter().enumerate() {
-            cue.push_str(&format!("  TRACK {:02} AUDIO\n    TITLE \"{}\"\n", n + 1, clean(&song.title)));
-            if let Some(artist) = &song.artist {
-                cue.push_str(&format!("    PERFORMER \"{}\"\n", clean(artist)));
-            }
-            cue.push_str(&format!("    INDEX 01 {}\n", format_cue_timestamp(song.start_sec)));
-            let hms = format_hms_timestamp(song.start_sec);
-            let hms = hms.split('.').next().unwrap_or(&hms);
-            match &song.artist {
-                Some(artist) => txt.push_str(&format!("{hms}  {} - {}\n", line(artist), line(&song.title))),
-                None => txt.push_str(&format!("{hms}  {}\n", line(&song.title))),
-            }
-        }
-        for (file, text) in [(format!("{safe}.cue"), cue), (format!("{safe} tracklist.txt"), txt)] {
-            mix_types::write_replace(dir.join(&file), text).map_err(|e| e.to_string())?;
-            files.push(file);
-        }
+        let tracks: Vec<mix_engine::CueTrack> = view
+            .songs
+            .iter()
+            .map(|song| mix_engine::CueTrack {
+                title: song.title.clone(),
+                performer: song.artist.clone(),
+                start_sec: song.start_sec,
+            })
+            .collect();
+        let cue_file = format!("{safe}.cue");
+        let txt_file = format!("{safe} tracklist.txt");
+        mix_engine::export_cue_and_tracklist(
+            &loaded.set.name,
+            &flac_name,
+            &tracks,
+            &dir.join(&cue_file),
+            &dir.join(&txt_file),
+        )
+        .map_err(|e| e.to_string())?;
+        files.push(cue_file);
+        files.push(txt_file);
     }
     Ok(SetlistExported { dir: dir.to_string_lossy().into_owned(), files, warnings: compiled.warnings })
 }
@@ -981,7 +975,7 @@ fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<Setlist
     if let Some(live) = live_before(v2, app, &path, &loaded) {
         let set = Setlist::parse(&text).map_err(|e| e.to_string())?;
         let script = live_check(&live, &set, &loaded.store, &loaded.songs())?;
-        app.publish(&script)?;
+        app.publish(&live.playing, &script)?;
     }
     {
         let mut s = v2.session.relock();
@@ -1304,7 +1298,7 @@ fn change_store_live(
         let mut trial = TransitionStore::in_memory(loaded.store.all().to_vec());
         change(&mut trial).map_err(|e| e.to_string())?;
         let script = live_check(&live, &loaded.set, &trial, &loaded.songs())?;
-        app.publish(&script)?;
+        app.publish(&live.playing, &script)?;
     }
     change(&mut loaded.store).map_err(|e| e.to_string())
 }
@@ -1367,7 +1361,13 @@ pub(crate) mod tests {
         fn playing(&self) -> Option<Playing> {
             self.playing.lock().unwrap().clone()
         }
-        fn publish(&self, script: &str) -> Result<(), String> {
+        fn publish(&self, expected: &Playing, script: &str) -> Result<(), String> {
+            let current = self.playing.lock().unwrap().clone();
+            if let Some(cur) = current
+                && (cur.script != expected.script || cur.generation != expected.generation)
+            {
+                return Err("engine document changed while preparing edit".into());
+            }
             self.published.lock().unwrap().push(script.to_string());
             Ok(())
         }
@@ -1375,7 +1375,8 @@ pub(crate) mod tests {
 
     impl FakeLibrary {
         fn play(&self, script: &str, beat: f64) {
-            *self.playing.lock().unwrap() = Some(Playing { script: PathBuf::from(script), beat, bpm: 120.0 });
+            *self.playing.lock().unwrap() =
+                Some(Playing { script: PathBuf::from(script), generation: 1, beat, bpm: 120.0 });
         }
         fn published(&self) -> usize {
             self.published.lock().unwrap().len()

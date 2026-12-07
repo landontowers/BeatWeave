@@ -1,9 +1,11 @@
 use mix_types::AstOrigin;
+use serde::{Deserialize, Serialize};
 
 use crate::error::DslError;
 
 /// Bidirectional GUI -> DSL patch operations that preserve formatting and comments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
 pub enum AstPatch {
     /// Replaces an arbitrary AST span (e.g. a keyframe value+time or a template argument).
     ReplaceSpan { byte_start: usize, byte_end: usize, replacement: String },

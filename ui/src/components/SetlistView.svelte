@@ -5,6 +5,7 @@
   import { projectStore } from '../stores/project.svelte';
   import { runAround, type LiveZone } from '../lib/setlistMoves';
   import { MIX_FILTER, SETLIST_FILTER } from '../lib/dialogFilters';
+  import { barsLabel as bars, bpmLabel as bpm, clock } from '../lib/format';
   import { parseNumberField } from '../lib/numberField';
   import { modKey, revealLabel } from '../lib/platform';
   import { setlistStore } from '../stores/setlist.svelte';
@@ -68,26 +69,6 @@
 
   function lockedShort(z: LiveZone): string {
     return z === 'armed' ? 'Up next' : z === 'played' ? 'Played' : 'Playing';
-  }
-
-  function clock(sec: number): string {
-    const s = Math.max(0, Math.round(sec));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const ss = String(s % 60).padStart(2, '0');
-    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
-  }
-
-  function bpm(v: number | null): string {
-    if (v === null) return '—';
-    return Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/0$/, '');
-  }
-
-  function bars(beats: number): string {
-    const b = Math.abs(beats) / 4;
-    if (b === 0) return 'cut';
-    const n = `${Number.isInteger(b) ? b : b.toFixed(1)} bar${b === 1 ? '' : 's'}`;
-    return beats < 0 ? `${n} gap` : n;
   }
 
   const renderedCount = $derived(setlistStore.setlist?.songs.filter((s) => s.rendered).length ?? 0);

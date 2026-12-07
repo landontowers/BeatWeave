@@ -4,6 +4,7 @@
   // song (and where it mixes in and out), the transport, and what comes next.
 
   import type { SetlistJoint, SetlistSong } from '../ipc/types';
+  import { bpmLabel as bpm, clock } from '../lib/format';
   import { projectStore } from '../stores/project.svelte';
   import { setlistStore } from '../stores/setlist.svelte';
 
@@ -43,19 +44,6 @@
     if (next && now >= mixOutStart) return `Mixing into ${next.title}`;
     return null;
   });
-
-  function clock(sec: number): string {
-    const s = Math.max(0, Math.round(sec));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const ss = String(s % 60).padStart(2, '0');
-    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
-  }
-
-  function bpm(v: number | null): string {
-    if (v === null) return '—';
-    return Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/0$/, '');
-  }
 
   function initials(s: SetlistSong): string {
     const words = s.title.replace(/[^\p{L}\p{N} ]/gu, ' ').trim().split(/\s+/);

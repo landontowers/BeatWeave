@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { FLAC_FILTER, MIX_FILTER, SETLIST_FILTER } from '../src/lib/dialogFilters.ts';
+import { barsLabel, bpmLabel, clock, fmtBars, formatDuration } from '../src/lib/format.ts';
 import { parseNumberField } from '../src/lib/numberField.ts';
 
 import {
@@ -1086,4 +1087,15 @@ test('parseNumberField rejects blank or invalid inputs and dialog filters cover 
   assert.deepEqual(FLAC_FILTER.extensions, ['flac', 'FLAC']);
   assert.deepEqual(SETLIST_FILTER.extensions, ['set', 'SET']);
   assert.deepEqual(MIX_FILTER.extensions, ['mix', 'MIX']);
+
+  assert.equal(clock(65), '1:05');
+  assert.equal(clock(3661), '1:01:01');
+  assert.equal(bpmLabel(null), '—');
+  assert.equal(bpmLabel(124), '124');
+  assert.equal(bpmLabel(124.5), '124.5');
+  assert.equal(barsLabel(0), 'cut');
+  assert.equal(barsLabel(-16), '4 bars gap');
+  assert.equal(fmtBars(4), '1 bar');
+  assert.equal(formatDuration(null), '--:--');
+  assert.equal(formatDuration(90), '1:30');
 });

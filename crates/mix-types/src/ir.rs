@@ -310,6 +310,70 @@ impl Default for FxDefaults {
     }
 }
 
+/// Shared schema entry for every effect setting accepted in a script's `set { }` block.
+#[derive(Debug, Clone, Copy)]
+pub struct FxSetting {
+    pub key: &'static str,
+    pub param: Option<&'static str>,
+    pub min: f64,
+    pub max: f64,
+    pub suffix: &'static str,
+    pub round: bool,
+    pub get: fn(&FxDefaults) -> f64,
+    pub set: fn(&mut FxDefaults, f64),
+}
+
+macro_rules! fx_setting {
+    ($key:literal, $param:expr, $field:ident, $min:expr, $max:expr, $suffix:literal, $round:expr) => {
+        FxSetting {
+            key: $key,
+            param: $param,
+            min: $min,
+            max: $max,
+            suffix: $suffix,
+            round: $round,
+            get: |d| d.$field,
+            set: |d, v| d.$field = v,
+        }
+    };
+}
+
+pub const FX_SETTINGS: &[FxSetting] = &[
+    fx_setting!("echo_time", Some("echo.time"), echo_beats, 0.0625, 4.0, "b", false),
+    fx_setting!("echo_feedback", Some("echo.feedback"), echo_feedback, 0.0, 0.95, "", false),
+    fx_setting!("echo_damping", Some("echo.damping"), echo_damping, 0.0, 0.95, "", false),
+    fx_setting!("reverb_size", None, reverb_size, 0.1, 0.96, "", false),
+    fx_setting!("reverb_damping", None, reverb_damping, 0.0, 0.95, "", false),
+    fx_setting!("gate_rate", Some("gate.rate"), gate_rate_beats, 0.0625, 4.0, "", false),
+    fx_setting!("gate_duty", Some("gate.duty"), gate_duty, 0.1, 0.9, "", false),
+    fx_setting!("roll_beats", Some("roll.beats"), roll_beats, 0.0625, 4.0, "", false),
+    fx_setting!("crush_bits", Some("crush.bits"), crush_bits, 2.0, 24.0, "", false),
+    fx_setting!("crush_downsample", Some("crush.downsample"), crush_downsample, 1.0, 32.0, "", true),
+    fx_setting!("drive_amount", Some("drive.amount"), drive_amount, 1.0, 10.0, "", false),
+    fx_setting!("flanger_rate", Some("flanger.rate"), flanger_rate_hz, 0.05, 5.0, "", false),
+    fx_setting!("flanger_feedback", Some("flanger.feedback"), flanger_feedback, -0.85, 0.85, "", false),
+    fx_setting!("phaser_rate", Some("phaser.rate"), phaser_rate_hz, 0.05, 5.0, "", false),
+    fx_setting!("phaser_feedback", Some("phaser.feedback"), phaser_feedback, -0.85, 0.85, "", false),
+    fx_setting!("chorus_rate", Some("chorus.rate"), chorus_rate_hz, 0.05, 5.0, "", false),
+    fx_setting!("chorus_depth", Some("chorus.depth"), chorus_depth_ms, 0.5, 12.0, "", false),
+    fx_setting!("duck_rate", Some("duck.rate"), duck_rate_beats, 0.25, 4.0, "", false),
+    fx_setting!("duck_release", Some("duck.release"), duck_release, 0.15, 0.95, "", false),
+    fx_setting!("autopan_rate", Some("autopan.rate"), autopan_rate_beats, 0.25, 8.0, "", false),
+    fx_setting!("tremolo_rate", Some("tremolo.rate"), tremolo_rate_beats, 0.125, 4.0, "", false),
+    fx_setting!("shimmer_beats", Some("shimmer.beats"), shimmer_beats, 0.0625, 4.0, "", false),
+    fx_setting!("shimmer_feedback", Some("shimmer.feedback"), shimmer_feedback, 0.0, 0.95, "", false),
+    fx_setting!("riser_res", Some("riser.res"), riser_res, 0.5, 8.0, "", false),
+    fx_setting!("riser_style", Some("riser.style"), riser_style, 0.0, 5.0, "", true),
+    fx_setting!("riser_pitch", Some("riser.pitch"), riser_pitch, -24.0, 24.0, "", false),
+    fx_setting!("riser_range", Some("riser.range"), riser_range, 0.0, 48.0, "", false),
+    fx_setting!("lpf_res", Some("lpf.res"), lpf_res, 0.5, 8.0, "", false),
+    fx_setting!("hpf_res", Some("hpf.res"), hpf_res, 0.5, 8.0, "", false),
+];
+
+pub fn find_fx_setting(key: &str) -> Option<&'static FxSetting> {
+    FX_SETTINGS.iter().find(|s| s.key == key)
+}
+
 /// Flattened, sample-accurate Timeline IR consumed by `mix-engine`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledMix {

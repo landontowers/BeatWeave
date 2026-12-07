@@ -368,8 +368,16 @@ describe('setlistStore', () => {
     expect(projectStore.undoStack).toEqual(['v1', 'bad step']);
     expect(projectStore.redoStack).toEqual(['v3']);
 
-    // Live setlist reload replaces the script and clears stale undo/redo history.
-    await projectStore.adoptSnapshot(makeSnapshot('/sets/preview.mix', 'live set'));
+    // Live setlist reload replaces the script and clears stale undo/redo history, while
+    // snapshots for another document or older generation are ignored.
+    projectStore.snapshot = { ...makeSnapshot('/sets/preview.mix', 'cur'), generation: 5 };
+    projectStore.undoStack = ['old'];
+    await projectStore.adoptSnapshot({ ...makeSnapshot('/ws/other.mix', 'wrong'), generation: 99 });
+    expect(projectStore.snapshot?.script_text).toBe('cur');
+    await projectStore.adoptSnapshot({ ...makeSnapshot('/sets/preview.mix', 'stale'), generation: 3 });
+    expect(projectStore.snapshot?.script_text).toBe('cur');
+    await projectStore.adoptSnapshot({ ...makeSnapshot('/sets/preview.mix', 'live set'), generation: 6 });
+    expect(projectStore.snapshot?.script_text).toBe('live set');
     expect(projectStore.undoStack).toEqual([]);
     expect(projectStore.redoStack).toEqual([]);
   });

@@ -165,36 +165,8 @@ pub fn auto_transition(from_hash: &str, from: &SongInfo, to_hash: &str, to: &Son
 /// Effect settings a transition may set: its `fx` key, the deck parameter it drives, and the
 /// value it returns to when nothing sets it.
 fn fx_param(key: &str, d: &FxDefaults) -> Option<(&'static str, f64)> {
-    Some(match key {
-        "echo_time" => ("echo.time", d.echo_beats),
-        "echo_feedback" => ("echo.feedback", d.echo_feedback),
-        "echo_damping" => ("echo.damping", d.echo_damping),
-        "gate_rate" => ("gate.rate", d.gate_rate_beats),
-        "gate_duty" => ("gate.duty", d.gate_duty),
-        "roll_beats" => ("roll.beats", d.roll_beats),
-        "crush_bits" => ("crush.bits", d.crush_bits),
-        "crush_downsample" => ("crush.downsample", d.crush_downsample),
-        "drive_amount" => ("drive.amount", d.drive_amount),
-        "flanger_rate" => ("flanger.rate", d.flanger_rate_hz),
-        "flanger_feedback" => ("flanger.feedback", d.flanger_feedback),
-        "phaser_rate" => ("phaser.rate", d.phaser_rate_hz),
-        "phaser_feedback" => ("phaser.feedback", d.phaser_feedback),
-        "chorus_rate" => ("chorus.rate", d.chorus_rate_hz),
-        "chorus_depth" => ("chorus.depth", d.chorus_depth_ms),
-        "duck_rate" => ("duck.rate", d.duck_rate_beats),
-        "duck_release" => ("duck.release", d.duck_release),
-        "autopan_rate" => ("autopan.rate", d.autopan_rate_beats),
-        "tremolo_rate" => ("tremolo.rate", d.tremolo_rate_beats),
-        "shimmer_beats" => ("shimmer.beats", d.shimmer_beats),
-        "shimmer_feedback" => ("shimmer.feedback", d.shimmer_feedback),
-        "riser_res" => ("riser.res", d.riser_res),
-        "riser_style" => ("riser.style", d.riser_style),
-        "riser_pitch" => ("riser.pitch", d.riser_pitch),
-        "riser_range" => ("riser.range", d.riser_range),
-        "lpf_res" => ("lpf.res", d.lpf_res),
-        "hpf_res" => ("hpf.res", d.hpf_res),
-        _ => return None,
-    })
+    let s = mix_types::find_fx_setting(key)?;
+    s.param.map(|p| (p, (s.get)(d)))
 }
 
 /// A stem lane's effect as a deck effect: its `fader` drives the stem's level on the song's

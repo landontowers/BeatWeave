@@ -81,13 +81,6 @@ impl StemEngine {
         Self { cache_root: cache_root.into(), loaded: Mutex::new(None) }
     }
 
-    pub fn active_provider(&self) -> Option<ExecutionProviderKind> {
-        self.backend().as_ref().map(|b| match b {
-            LoadedBackend::Gpu { provider, .. } => *provider,
-            LoadedBackend::Cpu(_) => ExecutionProviderKind::CpuSimd,
-        })
-    }
-
     /// The loaded model. A split that panicked while holding it may have left the model in any
     /// state, so after a panic the model is dropped and the next split loads a fresh one.
     fn backend(&self) -> std::sync::MutexGuard<'_, Option<LoadedBackend>> {

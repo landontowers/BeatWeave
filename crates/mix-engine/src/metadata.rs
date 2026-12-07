@@ -2,6 +2,30 @@ use std::path::Path;
 
 use mix_types::{CompiledMix, MixError};
 
+/// Sanitises an export or bundle name by stripping path separators, colons, control characters,
+/// and falling back to `fallback` when blank or `.` / `..`.
+pub fn safe_file_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String =
+        raw.trim().chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0' | '\r' | '\n') { '_' } else { c }).collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { fallback.to_string() } else { cleaned }
+}
+
+/// A single entry written to a CUE sheet and human-readable tracklist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CueTrack {
+    pub title: String,
+    pub performer: Option<String>,
+    pub start_sec: f64,
+}
+
+fn clean_line(s: &str) -> String {
+    s.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect::<String>().trim().to_string()
+}
+
+fn clean_cue_quoted(s: &str) -> String {
+    clean_line(s).replace('"', "'")
+}
+
 /// Formats seconds into standard `.cue` `MM:SS:FF` (75 frames per second).
 pub fn format_cue_timestamp(sec: f64) -> String {
     let total_frames = (sec.max(0.0) * 75.0).round() as u64;
@@ -23,24 +47,56 @@ pub fn format_hms_timestamp(sec: f64) -> String {
     format!("{hrs:02}:{mins:02}:{secs:02}.{ms:03}")
 }
 
-pub fn format_cue_sheet(mix: &CompiledMix, audio_filename: &str) -> String {
+pub fn format_cue_tracks(title: &str, audio_filename: &str, tracks: &[CueTrack]) -> String {
     let mut out = String::new();
-    out.push_str("TITLE \"DjMixScripter Set\"\n");
-    out.push_str(&format!("FILE \"{audio_filename}\" FLAC\n"));
+    out.push_str(&format!("TITLE \"{}\"\n", clean_cue_quoted(title)));
+    out.push_str(&format!("FILE \"{}\" WAVE\n", clean_cue_quoted(audio_filename)));
 
-    let mut markers = mix.markers.clone();
-    markers.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
-
-    for (idx, m) in markers.iter().enumerate() {
+    for (idx, m) in tracks.iter().enumerate() {
         let track_num = idx + 1;
         out.push_str(&format!("  TRACK {track_num:02} AUDIO\n"));
-        out.push_str(&format!("    TITLE \"{}\"\n", m.title));
+        out.push_str(&format!("    TITLE \"{}\"\n", clean_cue_quoted(&m.title)));
         if let Some(perf) = &m.performer {
-            out.push_str(&format!("    PERFORMER \"{perf}\"\n"));
+            out.push_str(&format!("    PERFORMER \"{}\"\n", clean_cue_quoted(perf)));
         }
         out.push_str(&format!("    INDEX 01 {}\n", format_cue_timestamp(m.start_sec)));
     }
     out
+}
+
+pub fn format_cue_sheet(mix: &CompiledMix, audio_filename: &str) -> String {
+    let mut markers = mix.markers.clone();
+    markers.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    let tracks: Vec<CueTrack> = markers
+        .into_iter()
+        .map(|m| CueTrack { title: m.title, performer: m.performer, start_sec: m.start_sec })
+        .collect();
+    format_cue_tracks("DjMixScripter Set", audio_filename, &tracks)
+}
+
+pub fn format_readable_tracklist(heading: &str, tracks: &[CueTrack]) -> String {
+    let mut out = format!("{}\n\n", clean_line(heading));
+    for t in tracks {
+        let hms = format_hms_timestamp(t.start_sec);
+        let hms = hms.split('.').next().unwrap_or(&hms);
+        match &t.performer {
+            Some(perf) => out.push_str(&format!("{hms}  {} - {}\n", clean_line(perf), clean_line(&t.title))),
+            None => out.push_str(&format!("{hms}  {}\n", clean_line(&t.title))),
+        }
+    }
+    out
+}
+
+pub fn export_cue_and_tracklist(
+    title: &str,
+    audio_filename: &str,
+    tracks: &[CueTrack],
+    cue_path: &Path,
+    txt_path: &Path,
+) -> Result<(), MixError> {
+    mix_types::write_replace(cue_path, format_cue_tracks(title, audio_filename, tracks))?;
+    mix_types::write_replace(txt_path, format_readable_tracklist(title, tracks))?;
+    Ok(())
 }
 
 pub fn format_tracklist_txt(mix: &CompiledMix) -> String {
@@ -110,11 +166,21 @@ mod tests {
         };
 
         let cue = format_cue_sheet(&mix, "set.flac");
-        assert!(cue.contains("FILE \"set.flac\" FLAC"));
+        assert!(cue.contains("FILE \"set.flac\" WAVE"));
         assert!(cue.contains("TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00"));
         assert!(
             cue.contains("TRACK 02 AUDIO\n    TITLE \"Second\"\n    PERFORMER \"Artist B\"\n    INDEX 01 00:32:00")
         );
+
+        let escaped = format_cue_tracks(
+            "Live \"Set\"\nNight",
+            "mix.flac",
+            &[CueTrack { title: "Song \"A\"\n2".into(), performer: None, start_sec: 0.0 }],
+        );
+        assert!(escaped.contains("TITLE \"Live 'Set' Night\""));
+        assert!(escaped.contains("TITLE \"Song 'A' 2\""));
+        assert_eq!(safe_file_name("my:mix/1", "fallback"), "my_mix_1");
+        assert_eq!(safe_file_name("  .. ", "fallback"), "fallback");
 
         let txt = format_tracklist_txt(&mix);
         assert!(txt.contains("00:00:00.000 - First"));

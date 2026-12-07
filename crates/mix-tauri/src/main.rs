@@ -14,7 +14,7 @@ use mix_engine::{
     RenderOptions, TransportHandle,
 };
 use mix_stems::{StemCache, StemEngine, StemSplitProgress};
-use mix_types::{AstOrigin, CompiledMix, Relock, StemKind, TrackPlacement};
+use mix_types::{CompiledMix, Relock, StemKind, TrackPlacement};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
@@ -378,42 +378,6 @@ impl From<RenderOptionsDto> for RenderOptions {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind")]
-enum AstPatchDto {
-    ReplaceSpan { byte_start: usize, byte_end: usize, replacement: String },
-    UpdateKeyframe { origin: AstOrigin, replacement: String },
-    DeleteKeyframe { origin: AstOrigin },
-    InsertRampPoint { stmt_id: u64, after_node_id: u64, replacement: String },
-    ConnectKeyframes { left: AstOrigin, right: AstOrigin },
-    SetSegmentCurve { left: AstOrigin, right: AstOrigin, curve: Option<String> },
-    ExtendFromPoint { anchor: AstOrigin, replacement: String, beat_is_after: bool },
-    DeleteStatements { ids: Vec<u64> },
-    UnrollTemplate { call_id: u64 },
-}
-
-impl From<AstPatchDto> for AstPatch {
-    fn from(d: AstPatchDto) -> Self {
-        match d {
-            AstPatchDto::ReplaceSpan { byte_start, byte_end, replacement } => {
-                AstPatch::ReplaceSpan { byte_start, byte_end, replacement }
-            }
-            AstPatchDto::UpdateKeyframe { origin, replacement } => AstPatch::UpdateKeyframe { origin, replacement },
-            AstPatchDto::DeleteKeyframe { origin } => AstPatch::DeleteKeyframe { origin },
-            AstPatchDto::InsertRampPoint { stmt_id, after_node_id, replacement } => {
-                AstPatch::InsertRampPoint { stmt_id, after_node_id, replacement }
-            }
-            AstPatchDto::ConnectKeyframes { left, right } => AstPatch::ConnectKeyframes { left, right },
-            AstPatchDto::SetSegmentCurve { left, right, curve } => AstPatch::SetSegmentCurve { left, right, curve },
-            AstPatchDto::ExtendFromPoint { anchor, replacement, beat_is_after } => {
-                AstPatch::ExtendFromPoint { anchor, replacement, beat_is_after }
-            }
-            AstPatchDto::DeleteStatements { ids } => AstPatch::DeleteStatements { ids },
-            AstPatchDto::UnrollTemplate { call_id } => AstPatch::UnrollTemplate { call_id },
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
 struct PlaybackCursorDto {
     sample: usize,
@@ -430,18 +394,6 @@ struct BeatPositionDto {
     bpm: f64,
 }
 
-fn last_project_file(cache_dir: &Path) -> PathBuf {
-    cache_dir.join("last_project.txt")
-}
-
-fn save_last_project(cache_dir: &Path, path: &Path) {
-    let file = last_project_file(cache_dir);
-    if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = mix_types::write_replace(&file, path.to_string_lossy().as_bytes());
-}
-
 #[tauri::command]
 async fn open_project(state: State<'_, AppState>, path: String) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
@@ -451,173 +403,28 @@ async fn open_project(state: State<'_, AppState>, path: String) -> Result<Projec
         let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
         mix_engine::warm_analysis(&cache_dir, Some(&p), &text);
         let mut eng = engine.relock();
-        let snap = eng.load_script(&p).map_err(|e| e.to_string())?;
-        save_last_project(&cache_dir, &p);
-        Ok(snap)
+        eng.load_script(&p).map_err(|e| e.to_string())
     })
     .await
 }
 
-#[tauri::command]
-async fn new_project(state: State<'_, AppState>, path: String) -> Result<ProjectSnapshot, String> {
-    let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
-    spawn_command(move || {
-        let starter = r#"set {
-  sample_rate = 44100
-  target_lufs = -14.0
-  default_pitch_mode = key_lock
-  initial_bpm = 128.0
-  deck_count = 2
-}
-
-timeline {
-}
-"#;
-        let p = PathBuf::from(&path);
-        mix_types::write_replace(&p, starter).map_err(|e| e.to_string())?;
-        let mut eng = engine.relock();
-        let snap = eng.load_script(&p).map_err(|e| e.to_string())?;
-        save_last_project(&cache_dir, &p);
-        Ok(snap)
-    })
-    .await
-}
-
-#[tauri::command]
-async fn open_last_project(state: State<'_, AppState>) -> Result<Option<ProjectSnapshot>, String> {
-    let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
-    spawn_command(move || {
-        let Ok(raw) = std::fs::read_to_string(last_project_file(&cache_dir)) else {
-            return Ok(None);
-        };
-        let path_str = raw.trim();
-        if path_str.is_empty() {
-            return Ok(None);
-        }
-        let path = Path::new(path_str);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Ok(None);
-        };
-        mix_engine::warm_analysis(&cache_dir, Some(path), &text);
-        let mut eng = engine.relock();
-        eng.load_script(path).map(Some).map_err(|e| format!("Couldn't reopen {}: {e}", path.display()))
-    })
-    .await
-}
-
-#[tauri::command]
-fn set_echo_time(state: State<'_, AppState>, beats: f64) -> Result<ProjectSnapshot, String> {
-    catch_command(|| {
-        let beats = beats.clamp(0.0625, 4.0);
-        let mut eng = state.engine.relock();
-        let snap = eng.snapshot().map_err(|e| e.to_string())?;
-        let text = snap.script_text;
-
-        let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
-        let mut patched = None;
-        for item in &ast.items {
-            if let mix_dsl::ast::TopItem::Set(assigns) = &item.node {
-                if let Some(et) = assigns.iter().find(|a| a.key == "echo_time") {
-                    patched = Some(AstPatch::ReplaceSpan {
-                        byte_start: et.value.span.start,
-                        byte_end: et.value.span.end,
-                        replacement: format!("{beats:.4}b"),
-                    });
-                } else {
-                    patched = Some(AstPatch::ReplaceSpan {
-                        byte_start: item.span.end - 1,
-                        byte_end: item.span.end - 1,
-                        replacement: format!("  echo_time = {beats:.4}b\n"),
-                    });
-                }
-                break;
-            }
-        }
-
-        let patch = patched.unwrap_or_else(|| AstPatch::ReplaceSpan {
-            byte_start: 0,
-            byte_end: 0,
-            replacement: format!("set {{\n  echo_time = {beats:.4}b\n}}\n\n"),
-        });
-        eng.apply_ast_patch(patch).map_err(|e| e.to_string())
-    })
+fn set_fx_default_in_text(text: &str, key: &str, value: f64) -> Result<String, String> {
+    let setting = mix_types::find_fx_setting(key).ok_or_else(|| format!("unknown effect setting '{key}'"))?;
+    let mut v = value.clamp(setting.min, setting.max);
+    if setting.round {
+        v = v.round();
+    }
+    let rendered = format!("{v:.4}{}", setting.suffix);
+    mix_dsl::set_block::upsert(text, &[(key, rendered)]).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn set_fx_default(state: State<'_, AppState>, key: String, value: f64) -> Result<ProjectSnapshot, String> {
     catch_command(|| {
-        // (key, min, max, DSL suffix)
-        const KEYS: &[(&str, f64, f64, &str)] = &[
-            ("echo_time", 0.0625, 4.0, "b"),
-            ("echo_feedback", 0.0, 0.95, ""),
-            ("echo_damping", 0.0, 0.95, ""),
-            ("reverb_size", 0.1, 0.96, ""),
-            ("reverb_damping", 0.0, 0.95, ""),
-            ("gate_rate", 0.0625, 4.0, ""),
-            ("gate_duty", 0.1, 0.9, ""),
-            ("roll_beats", 0.0625, 4.0, ""),
-            ("crush_bits", 2.0, 24.0, ""),
-            ("crush_downsample", 1.0, 32.0, ""),
-            ("drive_amount", 1.0, 10.0, ""),
-            ("flanger_rate", 0.05, 5.0, ""),
-            ("flanger_feedback", -0.85, 0.85, ""),
-            ("phaser_rate", 0.05, 5.0, ""),
-            ("phaser_feedback", -0.85, 0.85, ""),
-            ("chorus_rate", 0.05, 5.0, ""),
-            ("chorus_depth", 0.5, 12.0, ""),
-            ("duck_rate", 0.25, 4.0, ""),
-            ("duck_release", 0.15, 0.95, ""),
-            ("autopan_rate", 0.25, 8.0, ""),
-            ("tremolo_rate", 0.125, 4.0, ""),
-            ("shimmer_beats", 0.0625, 4.0, ""),
-            ("shimmer_feedback", 0.0, 0.95, ""),
-            ("riser_res", 0.5, 8.0, ""),
-            ("riser_style", 0.0, 5.0, ""),
-            ("riser_pitch", -24.0, 24.0, ""),
-            ("riser_range", 0.0, 48.0, ""),
-            ("lpf_res", 0.5, 8.0, ""),
-            ("hpf_res", 0.5, 8.0, ""),
-        ];
-        let &(_, lo, hi, suffix) =
-            KEYS.iter().find(|(k, ..)| *k == key.as_str()).ok_or_else(|| format!("unknown effect setting '{key}'"))?;
-        let v = value.clamp(lo, hi);
-
         let mut eng = state.engine.relock();
         let snap = eng.snapshot().map_err(|e| e.to_string())?;
-        let text = snap.script_text;
-        let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
-
-        let rendered = format!("{v:.4}{suffix}");
-        let mut patched = None;
-        for item in &ast.items {
-            if let mix_dsl::ast::TopItem::Set(assigns) = &item.node {
-                if let Some(a) = assigns.iter().find(|a| a.key == key) {
-                    patched = Some(AstPatch::ReplaceSpan {
-                        byte_start: a.value.span.start,
-                        byte_end: a.value.span.end,
-                        replacement: rendered.clone(),
-                    });
-                } else {
-                    patched = Some(AstPatch::ReplaceSpan {
-                        byte_start: item.span.end - 1,
-                        byte_end: item.span.end - 1,
-                        replacement: format!("  {key} = {rendered}\n"),
-                    });
-                }
-                break;
-            }
-        }
-        let patch = patched.unwrap_or_else(|| AstPatch::ReplaceSpan {
-            byte_start: 0,
-            byte_end: 0,
-            replacement: format!("set {{\n  {key} = {rendered}\n}}\n\n"),
-        });
-        eng.apply_ast_patch(patch).map_err(|e| e.to_string())
+        let updated = set_fx_default_in_text(&snap.script_text, &key, value)?;
+        eng.commit_script_text(&updated).map_err(|e| e.to_string())
     })
 }
 
@@ -625,40 +432,21 @@ fn patch_deck_count_in_text(text: &str, min_count: usize, exact: bool) -> Result
     let target = min_count.clamp(1, 4);
     let ast = mix_dsl::parse_script(text).map_err(|e| e.to_string())?;
     let mut current_count = 2usize;
-    let mut patch = None;
     for item in &ast.items {
         if let mix_dsl::ast::TopItem::Set(assigns) = &item.node {
-            if let Some(dc) = assigns.iter().find(|a| a.key == "deck_count") {
-                if let mix_dsl::ast::Expr::Number(n, _) = dc.value.node {
-                    current_count = n.round().clamp(1.0, 4.0) as usize;
-                }
-                if exact || current_count < target {
-                    patch = Some(AstPatch::ReplaceSpan {
-                        byte_start: dc.value.span.start,
-                        byte_end: dc.value.span.end,
-                        replacement: target.to_string(),
-                    });
-                }
-            } else if exact || current_count < target {
-                patch = Some(AstPatch::ReplaceSpan {
-                    byte_start: item.span.end - 1,
-                    byte_end: item.span.end - 1,
-                    replacement: format!("  deck_count = {target}\n"),
-                });
+            if let Some(dc) = assigns.iter().find(|a| a.key == "deck_count")
+                && let mix_dsl::ast::Expr::Number(n, _) = dc.value.node
+            {
+                current_count = n.round().clamp(1.0, 4.0) as usize;
             }
             break;
         }
     }
-    let Some(p) = patch.or_else(|| {
-        (exact || current_count < target).then(|| AstPatch::ReplaceSpan {
-            byte_start: 0,
-            byte_end: 0,
-            replacement: format!("set {{\n  deck_count = {target}\n}}\n\n"),
-        })
-    }) else {
+    if !exact && current_count >= target {
         return Ok(text.to_string());
-    };
-    mix_dsl::apply_patch(text, &p).map_err(|e| e.to_string())
+    }
+    let edits = mix_dsl::set_block::set_edits(&ast, &[("deck_count", target.to_string())]);
+    Ok(mix_dsl::set_block::apply_byte_edits(text, edits))
 }
 
 #[tauri::command]
@@ -738,33 +526,10 @@ fn build_add_song_script(
 
     // If no tracks are currently placed on any deck, default master initial_bpm to this first song's BPM.
     if decks_empty {
-        let mut found_set = false;
-        for item in &ast.items {
-            if let mix_dsl::ast::TopItem::Set(assigns) = &item.node {
-                found_set = true;
-                if let Some(ib) = assigns.iter().find(|a| a.key == "initial_bpm") {
-                    edits.push((ib.value.span.start, ib.value.span.end, format!("{bpm:.2}")));
-                } else {
-                    edits.push((item.span.end - 1, item.span.end - 1, format!("  initial_bpm = {bpm:.2}\n")));
-                }
-                break;
-            }
-        }
-        if !found_set {
-            edits.push((0, 0, format!("set {{\n  initial_bpm = {bpm:.2}\n}}\n\n")));
-        }
+        edits.extend(mix_dsl::set_block::set_edits(&ast, &[("initial_bpm", format!("{bpm:.2}"))]));
     }
 
-    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    let mut updated = text.to_string();
-    let mut limit = usize::MAX;
-    for (s, e, rep) in edits {
-        if s <= e && e <= limit && e <= updated.len() {
-            updated.replace_range(s..e, &rep);
-            limit = s;
-        }
-    }
-    Ok(updated)
+    Ok(mix_dsl::set_block::apply_byte_edits(text, edits))
 }
 
 #[tauri::command]
@@ -1148,6 +913,24 @@ fn reset_track_bpm(state: State<'_, AppState>, track_id: String) -> Result<Proje
     edit_script(&state, |src, mix| song_edit::set_track_bpm(src, mix, &track_id, detected))
 }
 
+fn update_set_tempo_in_text(text: &str, mode_str: Option<&str>, bpm_val: Option<f64>) -> Result<String, String> {
+    let ast = mix_dsl::parse_script(text).map_err(|e| e.to_string())?;
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    if let Some(m) = mode_str {
+        pairs.push(("tempo_mode", m.to_string()));
+    }
+    if let Some(bpm) = bpm_val {
+        pairs.push(("initial_bpm", format!("{:.2}", bpm.clamp(40.0, 240.0))));
+    }
+    let mut edits = mix_dsl::set_block::set_edits(&ast, &pairs);
+    // Choosing a tempo mode hands the tempo to it: scripted `ramp tempo` / `set tempo` lines
+    // would override either mode while the panel showed another tempo, so they go.
+    if mode_str.is_some() {
+        edits.extend(scripted_tempo_lines(text, &ast).into_iter().map(|(s, e)| (s, e, String::new())));
+    }
+    Ok(mix_dsl::set_block::apply_byte_edits(text, edits))
+}
+
 fn update_set_tempo(
     state: &State<'_, AppState>,
     mode_str: Option<&str>,
@@ -1155,74 +938,12 @@ fn update_set_tempo(
 ) -> Result<ProjectSnapshot, String> {
     let mut eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let text = snap.script_text;
-    let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
-
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut found_set = false;
-
-    for item in &ast.items {
-        if let mix_dsl::ast::TopItem::Set(assigns) = &item.node {
-            found_set = true;
-            if let Some(m) = mode_str {
-                if let Some(tm) = assigns.iter().find(|a| a.key == "tempo_mode") {
-                    edits.push((tm.value.span.start, tm.value.span.end, m.to_string()));
-                } else {
-                    edits.push((item.span.end - 1, item.span.end - 1, format!("  tempo_mode = {m}\n")));
-                }
-            }
-            if let Some(bpm) = bpm_val {
-                let clamped = bpm.clamp(40.0, 240.0);
-                if let Some(ib) = assigns.iter().find(|a| a.key == "initial_bpm") {
-                    edits.push((ib.value.span.start, ib.value.span.end, format!("{clamped:.2}")));
-                } else {
-                    edits.push((item.span.end - 1, item.span.end - 1, format!("  initial_bpm = {clamped:.2}\n")));
-                }
-            }
-            break;
-        }
-    }
-
-    // Choosing a tempo mode hands the tempo to it: scripted `ramp tempo` / `set tempo` lines
-    // would override either mode while the panel showed another tempo, so they go.
-    if mode_str.is_some() {
-        edits.extend(scripted_tempo_lines(&text, &ast).into_iter().map(|(s, e)| (s, e, String::new())));
-    }
-
-    let mut updated = text.clone();
-    if !found_set {
-        let mut lines = String::new();
-        if let Some(m) = mode_str {
-            lines.push_str(&format!("  tempo_mode = {m}\n"));
-        }
-        if let Some(bpm) = bpm_val {
-            lines.push_str(&format!("  initial_bpm = {:.2}\n", bpm.clamp(40.0, 240.0)));
-        }
-        apply_edits(&mut updated, edits);
-        if !lines.is_empty() {
-            updated.insert_str(0, &format!("set {{\n{lines}}}\n\n"));
-        }
-    } else {
-        apply_edits(&mut updated, edits);
-    }
+    let updated = update_set_tempo_in_text(&snap.script_text, mode_str, bpm_val)?;
 
     if let Some(p) = &snap.script_path {
         mix_types::write_replace(p, &updated).map_err(|e| e.to_string())?;
     }
     eng.update_script_text(&updated).map_err(|e| e.to_string())
-}
-
-/// Byte-range replacements, applied from the end so earlier ranges stay valid; one overlapping
-/// a range already applied is skipped.
-fn apply_edits(text: &mut String, mut edits: Vec<(usize, usize, String)>) {
-    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    let mut last_start = usize::MAX;
-    for (s, e, rep) in edits {
-        if e <= last_start && s <= e && e <= text.len() {
-            text.replace_range(s..e, &rep);
-            last_start = s;
-        }
-    }
 }
 
 /// The whole lines of the timeline's `ramp tempo` and `set tempo` statements (in `at` blocks
@@ -1758,10 +1479,10 @@ async fn update_script_text(state: State<'_, AppState>, text: String, save: bool
 }
 
 #[tauri::command]
-fn apply_ast_patch(state: State<'_, AppState>, patch: AstPatchDto) -> Result<ProjectSnapshot, String> {
+fn apply_ast_patch(state: State<'_, AppState>, patch: AstPatch) -> Result<ProjectSnapshot, String> {
     catch_command(|| {
         let mut eng = state.engine.relock();
-        eng.apply_ast_patch(patch.into()).map_err(|e| e.to_string())
+        eng.apply_ast_patch(patch).map_err(|e| e.to_string())
     })
 }
 
@@ -1898,18 +1619,6 @@ fn get_cursor(state: State<'_, AppState>) -> Result<PlaybackCursorDto, String> {
     })
 }
 
-fn sanitize_export_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | '\0' => '_',
-            _ => c,
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "mix_export".to_string() } else { cleaned }
-}
-
 fn resolve_export_base(
     setlist_dir: Option<&Path>,
     workspace_dir: &Path,
@@ -1977,7 +1686,7 @@ async fn render_bundle(
         let mix = eng.compiled().map_err(|e| e.to_string())?.clone();
         (mix, eng.stem_cache().clone(), eng.snapshot().ok().and_then(|s| s.script_path))
     };
-    let safe_name = sanitize_export_name(&name);
+    let safe_name = mix_engine::safe_file_name(&name, "mix_export");
     let dir = resolve_export_dir(&app, &v2, script_path.as_deref(), &safe_name)?;
     let opts: RenderOptions = options.into();
     let cancel = Arc::clone(&state.export_cancel);
@@ -2113,10 +1822,7 @@ fn main() {
             v2::transition_rename,
             v2::transition_delete,
             open_project,
-            new_project,
-            open_last_project,
             set_deck_count,
-            set_echo_time,
             set_fx_default,
             add_song_to_deck,
             get_library,
@@ -2170,9 +1876,8 @@ mod tests {
     fn choosing_a_tempo_mode_removes_the_scripted_tempo_lines() {
         let src = "set { initial_bpm = 145 }\ntimeline {\n  ramp tempo from 145 at 32b to 142.5 at 120b curve s_curve\n  at 200b {\n    set tempo = 150 at 200b\n    ramp deck[A].fader from 100% at 200b to 0% at 210b\n  }\n}\n";
         let ast = mix_dsl::parse_script(src).unwrap();
-        let mut out = src.to_string();
-        apply_edits(
-            &mut out,
+        let out = mix_dsl::set_block::apply_byte_edits(
+            src,
             scripted_tempo_lines(src, &ast).into_iter().map(|(s, e)| (s, e, String::new())).collect(),
         );
         assert_eq!(
@@ -2335,8 +2040,7 @@ mod tests {
         let patches = fixture["astPatches"].as_array().expect("astPatches array");
         assert_eq!(patches.len(), 9);
         for raw in patches {
-            let dto: AstPatchDto = serde_json::from_value(raw.clone()).expect("AstPatchDto deserializes");
-            let _patch: AstPatch = dto.into();
+            let _patch: AstPatch = serde_json::from_value(raw.clone()).expect("AstPatch deserializes");
         }
 
         let edits = fixture["setlistEdits"].as_array().expect("setlistEdits array");
@@ -2401,5 +2105,41 @@ mod tests {
         // Workspace script with no open setlist falls back to the OS user exports dir (`None`).
         let got = resolve_export_base(None, &data_ws, Some(&ws_script), "scratch").unwrap();
         assert_eq!(got, None);
+    }
+
+    #[test]
+    fn set_block_patchers_add_update_and_compile_cleanly() {
+        use mix_types::TempoMode;
+        use std::collections::HashMap;
+
+        // 1. No `set` block at all -> prepends one and compiles to clamped value.
+        let s1 = set_fx_default_in_text("timeline {\n}\n", "echo_time", 2.0).unwrap();
+        let m1 = mix_dsl::compile_script(&mix_dsl::parse_script(&s1).unwrap(), &HashMap::new()).unwrap();
+        assert!((m1.default_echo_beats - 2.0).abs() < 1e-4);
+
+        // 2. Absent key inserted, then existing key updated cleanly.
+        let s2 = set_fx_default_in_text(&s1, "crush_bits", 99.0).unwrap();
+        let s3 = set_fx_default_in_text(&s2, "crush_bits", 10.0).unwrap();
+        let m3 = mix_dsl::compile_script(&mix_dsl::parse_script(&s3).unwrap(), &HashMap::new()).unwrap();
+        assert!((m3.fx_defaults.crush_bits - 10.0).abs() < 1e-4);
+        assert!(set_fx_default_in_text(&s3, "nonexistent", 1.0).is_err());
+
+        // 3. Deck count expands only when below min_count unless `exact = true`.
+        let d1 = patch_deck_count_in_text("timeline {\n}\n", 3, false).unwrap();
+        let md1 = mix_dsl::compile_script(&mix_dsl::parse_script(&d1).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(md1.decks.len(), 3);
+        let d2 = patch_deck_count_in_text(&d1, 2, false).unwrap();
+        assert_eq!(d2, d1, "exact=false does not shrink deck count");
+        let d3 = patch_deck_count_in_text(&d1, 2, true).unwrap();
+        let md3 = mix_dsl::compile_script(&mix_dsl::parse_script(&d3).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(md3.decks.len(), 2);
+
+        // 4. `update_set_tempo_in_text` sets mode/BPM and strips scripted tempo lines.
+        let scripted = "set {\n  initial_bpm = 120.0\n}\ntimeline {\n  ramp tempo from 120 at 0b to 128 at 8b\n}\n";
+        let updated = update_set_tempo_in_text(scripted, Some("manual"), Some(132.0)).unwrap();
+        assert!(!updated.contains("ramp tempo"), "{updated}");
+        let mt = mix_dsl::compile_script(&mix_dsl::parse_script(&updated).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(mt.tempo_mode, TempoMode::Manual);
+        assert!((mt.initial_bpm - 132.0).abs() < 1e-4);
     }
 }

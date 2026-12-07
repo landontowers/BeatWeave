@@ -173,43 +173,6 @@ class ProjectStore {
     }
   }
 
-  async newProject(path: string) {
-    this.error = null;
-    this.statusMessage = `Creating ${path}...`;
-    try {
-      const snap = await backendIpc.newProject(path);
-      this.undoStack = [];
-      this.redoStack = [];
-      this.selectedPlacementId = null;
-      this.loopSelectMode = false;
-      this.loopRegion = null;
-      this.inBeat = null;
-      this.outBeat = null;
-      await this.applySnapshot(snap);
-      this.statusMessage = `Created ${path}`;
-    } catch (e) {
-      this.error = String(e);
-      this.statusMessage = 'Create failed';
-    }
-  }
-
-  async openLastProject() {
-    try {
-      const snap = await backendIpc.openLastProject();
-      if (!snap) return;
-      this.undoStack = [];
-      this.redoStack = [];
-      this.selectedPlacementId = null;
-      this.loopSelectMode = false;
-      this.loopRegion = null;
-      await this.applySnapshot(snap);
-      this.statusMessage = `Loaded ${snap.script_path ?? 'last mix'}${this.trackLocationNote(snap)}`;
-    } catch (e) {
-      this.error = String(e);
-      this.statusMessage = 'Could not reopen last mix';
-    }
-  }
-
   async initLibrary() {
     try {
       if (!this.unlistenLibrary) {
@@ -466,20 +429,6 @@ class ProjectStore {
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       this.statusMessage = `Set ${label} to ${Number(value.toFixed(3))}`;
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async setEchoTime(beats: number) {
-    if (!this.snapshot || !Number.isFinite(beats)) return;
-    this.error = null;
-    const prev = this.snapshot.script_text;
-    try {
-      const snap = await backendIpc.setEchoTime(beats);
-      if (prev !== snap.script_text) this.pushUndo(prev);
-      await this.applySnapshot(snap);
-      this.statusMessage = `Set default echo time to ${beats}b`;
     } catch (e) {
       this.error = String(e);
     }
@@ -1470,9 +1419,13 @@ class ProjectStore {
   }
 
   /** Takes a snapshot the backend sent unasked (a playing setlist was edited), with waveforms
-   * for any songs it adds. Clears the previous script's undo/redo history so undoing cannot
-   * revert the timeline behind the regenerated setlist. */
+   * for any songs it adds. Ignores events for a different document or older generation and
+   * clears stale undo/redo history so undoing cannot revert behind the regenerated setlist. */
   async adoptSnapshot(snap: ProjectSnapshot) {
+    if (this.snapshot) {
+      if (this.snapshot.script_path !== snap.script_path) return;
+      if ((snap.generation ?? 0) < (this.snapshot.generation ?? 0)) return;
+    }
     this.undoStack = [];
     this.redoStack = [];
     await this.applySnapshot(snap);

@@ -18,8 +18,8 @@ pub use library::{
 pub use library_org::{LibraryCrate, LibraryFolder, LibraryOrganization, OrganizeAction};
 pub use locate::TrackLocator;
 pub use metadata::{
-    export_metadata, format_cue_sheet, format_cue_timestamp, format_hms_timestamp, format_tracklist_json,
-    format_tracklist_txt,
+    CueTrack, export_cue_and_tracklist, export_metadata, format_cue_sheet, format_cue_timestamp, format_cue_tracks,
+    format_hms_timestamp, format_readable_tracklist, format_tracklist_json, format_tracklist_txt, safe_file_name,
 };
 pub use paths::{default_cache_dir, library_index_path};
 pub use player::{PreviewTransport, TransportHandle, play_audio_blocking};

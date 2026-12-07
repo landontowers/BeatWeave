@@ -32,10 +32,6 @@ impl TruePeakLimiter {
         }
     }
 
-    pub fn set_ceiling_db(&mut self, ceiling_dbtp: f64) {
-        self.ceiling_lin = db_to_lin(ceiling_dbtp);
-    }
-
     pub fn latency_samples(&self) -> usize {
         self.delay_l.len()
     }

@@ -21,6 +21,9 @@ pub struct ProjectSnapshot {
     pub script_path: Option<PathBuf>,
     pub script_text: String,
     pub compiled: CompiledMix,
+    /// Monotonic document revision bumped on every load or compile for compare-and-swap updates.
+    #[serde(default)]
+    pub generation: u64,
     /// Tracks whose file is neither at its path nor in the library: they play silent.
     #[serde(default)]
     pub missing_tracks: Vec<MissingTrack>,
@@ -50,6 +53,7 @@ pub struct EngineService {
     script_path: Option<PathBuf>,
     script_text: String,
     compiled: Option<CompiledMix>,
+    generation: u64,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
     live_stems: Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>,
     cache_dir: PathBuf,
@@ -69,6 +73,7 @@ impl EngineService {
             script_path: None,
             script_text: String::new(),
             compiled: None,
+            generation: 0,
             live_mix: Arc::new(std::sync::RwLock::new((0, CompiledMix::default()))),
             live_stems: Arc::new(std::sync::RwLock::new((0, HashMap::new()))),
             cache_dir,
@@ -119,6 +124,26 @@ impl EngineService {
         Ok(snap)
     }
 
+    /// Compare-and-swap commit: fails if the engine switched documents or compiled again since
+    /// `(expected_path, expected_generation)` was read.
+    pub fn commit_script_if(
+        &mut self,
+        expected_path: &Path,
+        expected_generation: u64,
+        text: &str,
+    ) -> Result<ProjectSnapshot, MixError> {
+        if self.script_path.as_deref() != Some(expected_path) || self.generation != expected_generation {
+            return Err(MixError::DspProcess(
+                "engine document changed while preparing edit; reload and try again".into(),
+            ));
+        }
+        self.commit_script_text(text)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The script file loaded, if any.
     pub fn script_path(&self) -> Option<&Path> {
         self.script_path.as_deref()
@@ -134,6 +159,7 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            generation: self.generation,
             missing_tracks: self.missing_tracks.clone(),
             relocated_tracks: self.relocated_tracks.clone(),
         })
@@ -328,16 +354,6 @@ impl EngineService {
         }
     }
 
-    pub fn render_slice_audio(
-        &self,
-        start_sec: f64,
-        end_sec: Option<f64>,
-        opts: &RenderOptions,
-    ) -> Result<crate::renderer::RenderedAudio, MixError> {
-        let mix = self.compiled()?;
-        render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)
-    }
-
     /// Re-bins cached `WaveformPeaks` for `track_id` into `target_buckets` for GUI rendering,
     /// loading `<hash>.peaks` lazily on first request.
     pub fn get_waveform_peaks(
@@ -464,6 +480,7 @@ impl EngineService {
 
         self.script_text = text.to_string();
         self.compiled = Some(compiled.clone());
+        self.generation = self.generation.wrapping_add(1);
         self.missing_tracks = missing_tracks;
         self.relocated_tracks = relocated_tracks;
         if let Ok(mut guard) = self.live_mix.write() {
@@ -475,6 +492,7 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            generation: self.generation,
             missing_tracks: self.missing_tracks.clone(),
             relocated_tracks: self.relocated_tracks.clone(),
         })
@@ -635,6 +653,15 @@ mod path_tests {
         let valid2 = "track t \"t.flac\" { bpm = 124.0 }\ntimeline { play t on deck A at 4b { duration = 8b } }\n";
         let snap2 = svc.commit_script_text(valid2).unwrap();
         assert_eq!(snap2.compiled.placements[0].set_start_beat, 4.0);
+        assert!(snap2.generation > snap.generation);
         assert_eq!(std::fs::read_to_string(&script_path).unwrap(), valid2);
+
+        // Stale generation or mismatched document path is rejected by CAS commit
+        assert!(svc.commit_script_if(&script_path, snap.generation, valid).is_err());
+        assert!(svc.commit_script_if(&dir.join("other.mix"), snap2.generation, valid).is_err());
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), valid2);
+
+        let snap3 = svc.commit_script_if(&script_path, snap2.generation, valid).unwrap();
+        assert!(snap3.generation > snap2.generation);
     }
 }

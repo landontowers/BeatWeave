@@ -15,6 +15,7 @@
   } from '../lib/effectRange';
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
   import { formatDeckClipLabel } from '../lib/trackLabel';
+  import { formatDuration } from '../lib/format';
   import { parseNumberField } from '../lib/numberField';
   import { modKey, modKeyName } from '../lib/platform';
   import type { LibraryEntry, StemKind } from '../ipc/types';
@@ -72,14 +73,6 @@
       return a.title.localeCompare(b.title);
     });
   });
-
-  function formatDuration(sec: number | null): string {
-    if (sec === null || !Number.isFinite(sec) || sec <= 0) return '--:--';
-    const whole = Math.round(sec);
-    const m = Math.floor(whole / 60);
-    const s = whole % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  }
 
   /** The pending "Insert song after…" / "Replace with…" pick, while its song still exists. */
   const libraryAction = $derived.by(() => {
