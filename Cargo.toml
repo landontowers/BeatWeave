@@ -37,6 +37,7 @@ proptest = "1"
 cc = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
+zip = { version = "7.4", default-features = false }
 
 # block 0.1.6 (reached via stem splitting's wgpu → metal) has code a future Rust will reject;
 # this copy fixes it. See vendor/block/PATCHED.md, and remove it once wgpu no longer uses metal.

@@ -761,6 +761,22 @@ impl LibraryIndex {
             self.persist();
         }
     }
+
+    /// Re-checks `stem_cache` for every entry so stems restored from outside the worker
+    /// (for example a setlist transfer bundle) appear ready without restarting.
+    pub fn sync_stem_cache(&mut self, stem_cache: &StemCache) {
+        let mut changed = false;
+        for entry in self.entries.values_mut() {
+            let before = entry.stem_status;
+            populate_stem_cache_state(entry, Some(stem_cache));
+            if entry.stem_status != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist();
+        }
+    }
 }
 
 #[cfg(test)]

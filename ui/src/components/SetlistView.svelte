@@ -4,7 +4,7 @@
   import type { LibraryEntry, SetlistJoint, SetlistSong } from '../ipc/types';
   import { projectStore } from '../stores/project.svelte';
   import { runAround, type LiveZone } from '../lib/setlistMoves';
-  import { MIX_FILTER, SETLIST_FILTER } from '../lib/dialogFilters';
+  import { MIX_FILTER, SETLIST_BUNDLE_FILTER, SETLIST_FILTER } from '../lib/dialogFilters';
   import { barsLabel as bars, bpmLabel as bpm, clock } from '../lib/format';
   import { parseNumberField } from '../lib/numberField';
   import { modKey, revealLabel } from '../lib/platform';
@@ -79,15 +79,48 @@
   let exportName = $state('');
   let exportCue = $state(true);
   const exporting = $derived(setlistStore.exportProgress !== null);
+  let bundleOpen = $state(false);
+  let bundleIncludeStems = $state(false);
 
   function openExport() {
     exportName = setlistStore.setlist?.name ?? '';
     setlistStore.exported = null;
+    bundleOpen = false;
     exportOpen = true;
   }
 
   function startExport() {
     void setlistStore.exportSet(exportName.trim() || (setlistStore.setlist?.name ?? 'setlist'), exportCue);
+  }
+
+  function openBundlePanel() {
+    setlistStore.bundleExported = null;
+    exportOpen = false;
+    bundleOpen = true;
+  }
+
+  async function startBundle() {
+    const base = (setlistStore.setlist?.name ?? 'setlist').replace(/[\\/:"*?<>|]+/g, '_').trim() || 'setlist';
+    const dest = await save({ filters: [SETLIST_BUNDLE_FILTER], defaultPath: `${base}.djmix.zip` });
+    if (typeof dest !== 'string') return;
+    const destPath = /\.zip$/i.test(dest) ? dest : `${dest}.djmix.zip`;
+    await setlistStore.exportBundle(destPath, bundleIncludeStems);
+  }
+
+  async function importBundle() {
+    const bundlePath = await open({
+      multiple: false,
+      filters: [SETLIST_BUNDLE_FILTER],
+      title: 'Open setlist bundle (.djmix.zip)',
+    });
+    if (typeof bundlePath !== 'string') return;
+    const destDir = await open({
+      directory: true,
+      multiple: false,
+      title: 'Choose folder to unpack setlist and audio into',
+    });
+    if (typeof destDir !== 'string') return;
+    await setlistStore.importBundle(bundlePath, destDir);
   }
 
   // ---- Header
@@ -467,6 +500,12 @@
           <button type="button" class="ui-btn primary" onclick={newSetlist} use:tutorial={'setlist.new'}>New setlist</button>
           <button type="button" class="ui-btn" onclick={openSetlist} use:tutorial={'setlist.open'}>Open setlist</button>
           <button type="button" class="ui-btn" onclick={importMix} use:tutorial={'setlist.import'}>Import a v1 mix…</button>
+          <button
+            type="button"
+            class="ui-btn"
+            title="Import a portable .djmix.zip setlist bundle (songs, transitions, clips, and grids)"
+            onclick={importBundle}>Import bundle…</button
+          >
         </div>
         <p class="hint">
           Importing a v1 mix turns each overlap between two songs into a saved transition, ready
@@ -535,6 +574,7 @@
         <button type="button" class="ui-btn" onclick={newSetlist} use:tutorial={'setlist.new'}>New</button>
         <button type="button" class="ui-btn" onclick={openSetlist} use:tutorial={'setlist.open'}>Open</button>
         <button type="button" class="ui-btn" title="Import a v1 .mix as a new setlist" use:tutorial={'setlist.import'} onclick={importMix}>Import…</button>
+        <button type="button" class="ui-btn" title="Import a portable .djmix.zip setlist bundle" onclick={importBundle}>Import bundle…</button>
         <span class="sep" aria-hidden="true"></span>
         <button
           type="button"
@@ -553,6 +593,15 @@
           onclick={() => {
             if (songs.length > 0 && !view.error) openExport();
           }}>Export…</button
+        >
+        <button
+          type="button"
+          class="ui-btn"
+          aria-disabled={Boolean(view.error)}
+          title="Package the setlist, songs, transitions, extra clips, and grid overrides into one .djmix.zip file for another computer"
+          onclick={() => {
+            if (!view.error) openBundlePanel();
+          }}>Bundle…</button
         >
         {#if live}
           <button type="button" class="ui-btn" title="Stop the set" use:tutorial={'setlist.stop'} onclick={() => void setlistStore.stop()}>Stop</button>
@@ -638,6 +687,47 @@
               The set as it plays now, as a 24-bit FLAC in <code>exports/{exportName.trim() || view.name}/</code> beside
               the setlist file. The tracklist times each song from where its transition starts. A long set takes a few
               minutes.
+            </p>
+          {/if}
+        </div>
+      {/if}
+
+      {#if bundleOpen || setlistStore.bundleExported}
+        <div class="strip export" role="region" aria-label="Package portable setlist bundle">
+          {#if setlistStore.bundleExported}
+            {@const done = setlistStore.bundleExported}
+            <div class="strip-head">
+              <strong>Bundle saved to {done.path}</strong>
+              <span>
+                <button type="button" class="ui-btn small" onclick={() => void setlistStore.reveal(done.path)}>
+                  {revealLabel}
+                </button>
+                <button
+                  type="button"
+                  class="link"
+                  onclick={() => {
+                    setlistStore.bundleExported = null;
+                    bundleOpen = false;
+                  }}>Close</button
+                >
+              </span>
+            </div>
+            <p class="muted">
+              Packaged {done.songs} song(s), {done.transitions} transition(s), {done.media} extra clip(s),
+              {done.grids} beat grid(s){done.stems > 0 ? `, ${done.stems} stem set(s)` : ''}.
+            </p>
+          {:else}
+            <div class="export-form">
+              <label class="check">
+                <input type="checkbox" bind:checked={bundleIncludeStems} />
+                Include separated stems (if cached)
+              </label>
+              <button type="button" class="ui-btn primary small" onclick={() => void startBundle()}>Save bundle…</button>
+              <button type="button" class="link" onclick={() => (bundleOpen = false)}>Cancel</button>
+            </div>
+            <p class="muted">
+              Packs the setlist, song FLACs, saved transitions &amp; variants, extra clip audio, and beat-grid
+              overrides into one portable <code>.djmix.zip</code> archive for another machine.
             </p>
           {/if}
         </div>

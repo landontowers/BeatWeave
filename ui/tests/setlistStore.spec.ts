@@ -386,4 +386,40 @@ describe('setlistStore', () => {
     expect(projectStore.undoStack).toEqual([]);
     expect(projectStore.redoStack).toEqual([]);
   });
+
+  test('exportBundle and importBundle update setlist store state and notes cleanly', async () => {
+    resetStores();
+    const importedView = makeSetlist({ name: 'Transferred Set', path: '/dest/Transferred Set/Transferred Set.set' });
+    mockIPC((cmd, args) => {
+      if (cmd === 'setlist_export_bundle') {
+        expect(args).toEqual({ destPath: '/tmp/out.djmix.zip', includeStems: true });
+        return { path: '/tmp/out.djmix.zip', songs: 2, transitions: 1, media: 1, grids: 1, stems: 1 };
+      }
+      if (cmd === 'setlist_import_bundle') {
+        expect(args).toEqual({ bundlePath: '/tmp/out.djmix.zip', destDir: '/dest' });
+        return {
+          view: importedView,
+          setlist_path: importedView.path,
+          songs_extracted: 2,
+          transitions_saved: 1,
+          transitions_reused: 0,
+          media_restored: 1,
+          grids_set: 1,
+          stems_restored: 1,
+          notes: [],
+        };
+      }
+      return null;
+    });
+
+    const exported = await setlistStore.exportBundle('/tmp/out.djmix.zip', true);
+    expect(exported?.songs).toBe(2);
+    expect(setlistStore.bundleExported?.path).toBe('/tmp/out.djmix.zip');
+
+    await setlistStore.importBundle('/tmp/out.djmix.zip', '/dest');
+    expect(setlistStore.bundleExported).toBeNull();
+    expect(setlistStore.setlist?.name).toBe('Transferred Set');
+    expect(setlistStore.notesTitle).toContain('2 song(s)');
+    expect(setlistStore.notes).toEqual(['Everything was transferred identically.']);
+  });
 });

@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AstPatchPayload,
   BeatPosition,
+  BundleExported,
+  BundleImported,
   CopiedSong,
   FxSettingSchema,
   LibrarySnapshot,
@@ -91,6 +93,16 @@ export const backendIpc = {
   /** Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with `cueSheet`. */
   setlistExport(name: string, cueSheet: boolean): Promise<SetlistExported> {
     return invoke('setlist_export', { name, cueSheet });
+  },
+
+  /** Packages the open setlist and all its audio, transitions, clips, grids, and optional stems into `.djmix.zip`. */
+  setlistExportBundle(destPath: string, includeStems = false): Promise<BundleExported> {
+    return invoke('setlist_export_bundle', { destPath, includeStems });
+  },
+
+  /** Unpacks a `.djmix.zip` bundle into `destDir`, restores everything, adds songs to library, and opens the setlist. */
+  setlistImportBundle(bundlePath: string, destDir: string): Promise<BundleImported> {
+    return invoke('setlist_import_bundle', { bundlePath, destDir });
   },
 
   /** Stops the export that is rendering (setlist or mix); it then fails with {@link EXPORT_CANCELLED}. */

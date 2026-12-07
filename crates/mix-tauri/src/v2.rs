@@ -51,6 +51,10 @@ pub trait AppAccess {
     fn publish(&self, _expected: &Playing, _script: &str) -> Result<(), String> {
         Err("there is no engine".into())
     }
+    /// Registers imported song files into the library (under `folder` if given).
+    fn import_songs(&self, _paths: &[PathBuf], _folder: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl AppAccess for AppState {
@@ -81,6 +85,9 @@ impl AppAccess for AppState {
         };
         self.library.emit_project(&snap);
         Ok(())
+    }
+    fn import_songs(&self, paths: &[PathBuf], folder: Option<&str>) -> Result<(), String> {
+        self.library.import_paths(paths, folder).map(|_| ())
     }
 }
 
@@ -124,7 +131,7 @@ impl V2State {
 
     /// One change at a time (see `edits`). A panic in an earlier change leaves nothing half
     /// done here, so a poisoned lock is taken as it is.
-    fn one_change(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn one_change(&self) -> std::sync::MutexGuard<'_, ()> {
         self.edits.relock()
     }
 
@@ -132,11 +139,15 @@ impl V2State {
         self.data_dir.join("last_setlist.txt")
     }
 
-    fn store(&self) -> Result<TransitionStore, String> {
-        TransitionStore::open(self.data_dir.join("transitions")).map_err(|e| e.to_string())
+    pub(crate) fn transitions_dir(&self) -> PathBuf {
+        self.data_dir.join("transitions")
     }
 
-    fn grids(&self) -> Result<GridOverrides, String> {
+    pub(crate) fn store(&self) -> Result<TransitionStore, String> {
+        TransitionStore::open(self.transitions_dir()).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn grids(&self) -> Result<GridOverrides, String> {
         GridOverrides::open(self.data_dir.join("song_grids.txt")).map_err(|e| e.to_string())
     }
 
@@ -314,8 +325,8 @@ pub struct TransitionSaved {
 // ---------------------------------------------------------------------------------------------
 // Loading and compiling
 
-struct Library {
-    songs: LibrarySongs,
+pub(crate) struct Library {
+    pub(crate) songs: LibrarySongs,
     /// Title and artist by fingerprint.
     names: HashMap<String, (String, Option<String>)>,
 }
@@ -338,19 +349,19 @@ fn write_setlist(path: &Path, set: &Setlist) -> Result<(), String> {
 }
 
 /// Everything a view or an edit needs, loaded fresh.
-struct Loaded {
-    set: Setlist,
-    store: TransitionStore,
-    grids: GridOverrides,
+pub(crate) struct Loaded {
+    pub(crate) set: Setlist,
+    pub(crate) store: TransitionStore,
+    pub(crate) grids: GridOverrides,
     lib: Library,
 }
 
 impl Loaded {
-    fn open(v2: &V2State, app: &dyn AppAccess, path: &Path) -> Result<Self, String> {
+    pub(crate) fn open(v2: &V2State, app: &dyn AppAccess, path: &Path) -> Result<Self, String> {
         Ok(Loaded { set: read_setlist(path)?, store: v2.store()?, grids: v2.grids()?, lib: library(app)? })
     }
 
-    fn songs(&self) -> WithGrids<'_> {
+    pub(crate) fn songs(&self) -> WithGrids<'_> {
         WithGrids { songs: &self.lib.songs, grids: &self.grids }
     }
 
@@ -489,11 +500,11 @@ fn blocking<R>(work: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
     tokio::task::block_in_place(|| crate::catch_command(work))
 }
 
-fn current_path(v2: &V2State) -> Result<PathBuf, String> {
+pub(crate) fn current_path(v2: &V2State) -> Result<PathBuf, String> {
     v2.session.relock().path.clone().ok_or_else(|| "no setlist is open".to_string())
 }
 
-fn open_path(v2: &V2State, app: &dyn AppAccess, path: PathBuf) -> Result<SetlistView, String> {
+pub(crate) fn open_path(v2: &V2State, app: &dyn AppAccess, path: PathBuf) -> Result<SetlistView, String> {
     let loaded = Loaded::open(v2, app, &path)?;
     {
         let mut s = v2.session.relock();
@@ -915,6 +926,30 @@ pub(crate) fn setlist_export_impl(
         files.push(txt_file);
     }
     Ok(SetlistExported { dir: dir.to_string_lossy().into_owned(), files, warnings: compiled.warnings })
+}
+
+/// Packages the open setlist and everything it needs (songs, saved transitions & variants,
+/// extra clips, beat-grid overrides, and optionally cached stems) into a portable archive.
+#[tauri::command]
+pub async fn setlist_export_bundle(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    dest_path: String,
+    include_stems: bool,
+) -> Result<crate::bundle::BundleExported, String> {
+    blocking(|| crate::bundle::export_bundle_impl(&v2, &*app, dest_path, include_stems))
+}
+
+/// Unpacks a portable `.djmix.zip` setlist bundle into `dest_dir`, restores transitions, extra
+/// clips, grid overrides, and optional stems, adds songs to the library, and opens the setlist.
+#[tauri::command]
+pub async fn setlist_import_bundle(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    bundle_path: String,
+    dest_dir: String,
+) -> Result<crate::bundle::BundleImported, String> {
+    blocking(|| crate::bundle::import_bundle_impl(&v2, &*app, bundle_path, dest_dir))
 }
 
 /// Shows a file or folder in the system's file manager, reaping the spawned helper so no zombie stays.

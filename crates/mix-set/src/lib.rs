@@ -25,7 +25,9 @@ pub use live::{LOCK_MIN_BEATS, LOCK_MIN_SEC, STARTED_GUARD_BEATS, check_live_edi
 pub use setlist::{JointChoice, SetEntry, Setlist};
 pub use store::{TransitionStore, default_data_dir};
 pub use text::fmt_beats;
-pub use transition::{Clip, Keep, Lane, Side, SongRef, TempoChange, TempoCurve, Transition, new_transition_id};
+pub use transition::{
+    Clip, Keep, Lane, Side, SongRef, TempoChange, TempoCurve, Transition, is_valid_id, new_transition_id,
+};
 pub use workspace::{
     CONTEXT_BEATS, ClipFiles, EditedTransition, ResizeRoom, read_workspace, resize_workspace, transition_workspace,
     transition_workspace_with,

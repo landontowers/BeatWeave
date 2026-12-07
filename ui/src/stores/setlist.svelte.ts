@@ -1,6 +1,6 @@
 import { message } from '@tauri-apps/plugin-dialog';
 import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
-import type { SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
+import type { BundleExported, SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
 import { fmtBars } from '../lib/format';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
@@ -219,6 +219,8 @@ class SetlistStore {
   private opened(view: SetlistView) {
     this.setlist = view;
     this.notes = [];
+    this.exported = null;
+    this.bundleExported = null;
     this.replacingUid = null;
     this.setView('setlist');
   }
@@ -233,6 +235,37 @@ class SetlistStore {
     this.notesTitle = `Imported: ${done.saved} transition(s) saved, ${done.reused} already in the library${grids}.${done.notes.length > 0 ? ' Not carried over:' : ''}`;
     this.notes = done.notes.length > 0 ? done.notes : [];
     if (done.notes.length === 0) this.notes = ['Everything was carried over.'];
+  }
+
+  /** The last transfer bundle written, to show where it went. */
+  bundleExported = $state<BundleExported | null>(null);
+
+  async exportBundle(destPath: string, includeStems: boolean): Promise<BundleExported | undefined> {
+    this.bundleExported = null;
+    const done = await this.run('Bundling setlist and audio files', () =>
+      backendIpc.setlistExportBundle(destPath, includeStems),
+    );
+    if (!done) return undefined;
+    this.bundleExported = done;
+    projectStore.statusMessage = `Bundle saved to ${done.path}`;
+    return done;
+  }
+
+  async importBundle(bundlePath: string, destDir: string) {
+    const done = await this.run(
+      'Importing bundle (extracting audio, restoring transitions, and analysing new songs)',
+      () => backendIpc.setlistImportBundle(bundlePath, destDir),
+    );
+    if (!done) return;
+    this.opened(done.view);
+    const parts = [`${done.songs_extracted} song(s)`];
+    if (done.transitions_saved > 0) parts.push(`${done.transitions_saved} transition(s) saved`);
+    if (done.transitions_reused > 0) parts.push(`${done.transitions_reused} transition(s) reused`);
+    if (done.media_restored > 0) parts.push(`${done.media_restored} extra clip(s)`);
+    if (done.grids_set > 0) parts.push(`${done.grids_set} beat grid(s)`);
+    if (done.stems_restored > 0) parts.push(`${done.stems_restored} stem set(s)`);
+    this.notesTitle = `Bundle imported (${parts.join(', ')}):`;
+    this.notes = done.notes.length > 0 ? done.notes : ['Everything was transferred identically.'];
   }
 
   /** While the set renders to a file: how far along it is (0 to 1). */

@@ -456,3 +456,24 @@ export interface SetlistImported {
   grids_set: number;
   notes: string[];
 }
+
+export interface BundleExported {
+  path: string;
+  songs: number;
+  transitions: number;
+  media: number;
+  grids: number;
+  stems: number;
+}
+
+export interface BundleImported {
+  view: SetlistView;
+  setlist_path: string;
+  songs_extracted: number;
+  transitions_saved: number;
+  transitions_reused: number;
+  media_restored: number;
+  grids_set: number;
+  stems_restored: number;
+  notes: string[];
+}

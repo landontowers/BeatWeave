@@ -18,6 +18,7 @@ use mix_types::{CompiledMix, Relock, StemKind, TrackPlacement};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
+mod bundle;
 mod v2;
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -277,9 +278,13 @@ impl LibraryWorker {
         // the library, the analysers and the setlist commands all wait on the lock.
         let skip = self.index.relock().imported_paths();
         let scan = mix_engine::ImportScan::read(&cache, inputs, &skip);
+        let stem_cache = StemCache::new(self.cache_dir.clone()).ok();
         let (report, snap, pending) = {
             let mut guard = self.index.relock();
             let report = guard.merge_import(scan, folder);
+            if let Some(sc) = &stem_cache {
+                guard.sync_stem_cache(sc);
+            }
             (report, guard.snapshot(), guard.take_pending_writes())
         };
         self.flush_writes(pending);
@@ -1888,6 +1893,8 @@ fn main() {
             v2::transition_cancel,
             v2::reveal_path,
             v2::setlist_export,
+            v2::setlist_export_bundle,
+            v2::setlist_import_bundle,
             v2::setlist_fold_renders,
             v2::transition_resize,
             v2::transition_set_default,
