@@ -11,7 +11,7 @@ use mix_dsl::song_edit::{self, SongPart};
 use mix_dsl::{AstPatch, DslError};
 use mix_engine::{
     EngineService, ImportReport, LibraryIndex, LibrarySnapshot, OrganizeAction, PreviewTransport, ProjectSnapshot,
-    RenderOptions,
+    RenderOptions, TransportHandle,
 };
 use mix_stems::{StemCache, StemEngine, StemSplitProgress};
 use mix_types::{AstOrigin, CompiledMix, Relock, StemKind, TrackPlacement};
@@ -83,7 +83,19 @@ impl LibraryWorker {
             return;
         }
         *last_gen = pending.generation;
-        pending.flush();
+        let err = pending.flush().err();
+        let snap_after = if let Some(ref msg) = err {
+            eprintln!("library persistence error: {msg}");
+            let mut guard = self.index.relock();
+            guard.set_persist_error(err);
+            Some(guard.snapshot())
+        } else {
+            self.index.relock().set_persist_error(None);
+            None
+        };
+        if let Some(snap) = snap_after {
+            self.emit_snapshot(&snap);
+        }
     }
 
     fn attach_engine(&self, engine: Arc<Mutex<EngineService>>) {
@@ -93,8 +105,10 @@ impl LibraryWorker {
     /// Lets the engine pick up stems that just became ready.
     fn refresh_engine_stems(&self) {
         let engine = self.engine.relock().clone();
-        if let Some(engine) = engine {
-            let _ = engine.relock().refresh_stems();
+        if let Some(engine) = engine
+            && let Err(e) = engine.relock().refresh_stems()
+        {
+            eprintln!("warning: refreshing stems failed: {e}");
         }
     }
 
@@ -111,131 +125,145 @@ impl LibraryWorker {
         }
     }
 
-    fn start(self: &Arc<Self>, app_handle: tauri::AppHandle) {
+    fn start(self: &Arc<Self>, app_handle: tauri::AppHandle) -> Result<(), String> {
         *self.app.relock() = Some(app_handle);
         // Each analysis is single-threaded, so several run side by side. Half the cores, at most
         // four: an analysis peaks near 2 GB of memory, and playback needs CPU headroom.
         let analyzers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
         for n in 0..analyzers {
             let worker = Arc::clone(self);
-            let _ = std::thread::Builder::new().name(format!("mix-library-analyzer-{n}")).spawn(move || {
-                let Ok(cache) = mix_analysis::AnalysisCache::new(worker.cache_dir.clone()) else {
-                    return;
-                };
-                loop {
-                    let (path, active_snap) = {
-                        let mut guard = worker.index.relock();
-                        let next = loop {
-                            if let Some(p) = guard.next_pending() {
-                                break p;
-                            }
-                            guard = worker.wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::thread::Builder::new()
+                .name(format!("mix-library-analyzer-{n}"))
+                .spawn(move || {
+                    let Ok(cache) = mix_analysis::AnalysisCache::new(worker.cache_dir.clone()) else {
+                        return;
+                    };
+                    loop {
+                        let (path, active_snap) = {
+                            let mut guard = worker.index.relock();
+                            let next = loop {
+                                if let Some(p) = guard.next_pending() {
+                                    break p;
+                                }
+                                guard = worker.wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+                            };
+                            (next, guard.snapshot())
                         };
-                        (next, guard.snapshot())
-                    };
-                    worker.emit_snapshot(&active_snap);
+                        worker.emit_snapshot(&active_snap);
 
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        cache.load_or_analyze("library".into(), Path::new(&path))
-                    }));
-                    let (done_snap, pending) = {
-                        let mut guard = worker.index.relock();
-                        match result {
-                            Ok(Ok(analyzed)) => guard.mark_ready(&path, &analyzed),
-                            Ok(Err(e)) => guard.mark_failed(&path, e.to_string()),
-                            Err(_) => guard.mark_failed(&path, "Track analysis panicked".into()),
-                        }
-                        (guard.snapshot(), guard.take_pending_writes())
-                    };
-                    worker.flush_writes(pending);
-                    worker.emit_snapshot(&done_snap);
-                }
-            });
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cache.load_or_analyze("library".into(), Path::new(&path))
+                        }));
+                        let (done_snap, pending) = {
+                            let mut guard = worker.index.relock();
+                            match result {
+                                Ok(Ok(analyzed)) => guard.mark_ready(&path, &analyzed),
+                                Ok(Err(e)) => guard.mark_failed(&path, e.to_string()),
+                                Err(_) => guard.mark_failed(&path, "Track analysis panicked".into()),
+                            }
+                            (guard.snapshot(), guard.take_pending_writes())
+                        };
+                        worker.flush_writes(pending);
+                        worker.emit_snapshot(&done_snap);
+                    }
+                })
+                .map_err(|e| format!("failed to spawn library analyzer thread {n}: {e}"))?;
         }
 
         let stem_worker = Arc::clone(self);
-        let _ = std::thread::Builder::new().name("mix-stem-splitter".into()).spawn(move || {
-            let Ok(stem_cache) = StemCache::new(stem_worker.cache_dir.clone()) else {
-                return;
-            };
-            let stem_engine = StemEngine::new(stem_worker.cache_dir.clone());
-            loop {
-                let (path, hash, start_snap) = {
-                    let mut guard = stem_worker.index.relock();
-                    let next = loop {
-                        if let Some(pair) = guard.next_stem_pending() {
-                            break pair;
-                        }
-                        guard = stem_worker.stem_wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
-                    };
-                    (next.0, next.1, guard.snapshot())
+        std::thread::Builder::new()
+            .name("mix-stem-splitter".into())
+            .spawn(move || {
+                let Ok(stem_cache) = StemCache::new(stem_worker.cache_dir.clone()) else {
+                    return;
                 };
-                stem_worker.emit_snapshot(&start_snap);
-
-                let mut last_emit = Instant::now();
-                // A panic in the GPU stack must fail this one job, not stop the splitter.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    stem_cache.split_and_cache(&stem_engine, Path::new(&path), &hash, |prog| {
-                        let (frac, stage, prov) = match prog {
-                            StemSplitProgress::DownloadingModel { downloaded_bytes, total_bytes } => {
-                                let p =
-                                    total_bytes.filter(|&t| t > 0).map(|t| (downloaded_bytes as f32 / t as f32) * 0.2);
-                                let mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
-                                (p, format!("Downloading HTDemucs ({mb:.0} MB)…"), None)
+                let stem_engine = StemEngine::new(stem_worker.cache_dir.clone());
+                loop {
+                    let (path, hash, start_snap) = {
+                        let mut guard = stem_worker.index.relock();
+                        let next = loop {
+                            if let Some(pair) = guard.next_stem_pending() {
+                                break pair;
                             }
-                            StemSplitProgress::LoadingModel { provider } => {
-                                (Some(0.05), format!("Loading {}…", provider.label()), Some(provider))
-                            }
-                            StemSplitProgress::WarmingShaders { provider } => (
-                                Some(0.1),
-                                format!("Compiling {} shaders (first run)…", provider.label()),
-                                Some(provider),
-                            ),
-                            StemSplitProgress::Separating { completed_chunks, total_chunks, provider } => {
-                                let p = 0.1 + 0.8 * (completed_chunks as f32 / total_chunks.max(1) as f32);
-                                (
-                                    Some(p),
-                                    format!("Separating {}/{} ({})", completed_chunks, total_chunks, provider.label()),
-                                    Some(provider),
-                                )
-                            }
-                            StemSplitProgress::EncodingStems => {
-                                (Some(0.95), "Encoding 24-bit stem FLACs…".into(), None)
-                            }
+                            guard =
+                                stem_worker.stem_wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
                         };
-                        let should_emit = frac.is_some_and(|v| v >= 0.94) || last_emit.elapsed().as_millis() >= 200;
-                        {
-                            let mut guard = stem_worker.index.relock();
-                            guard.update_stem_progress(&path, frac, stage, prov);
-                            if should_emit {
-                                last_emit = Instant::now();
-                                let snap = guard.snapshot();
-                                drop(guard);
-                                stem_worker.emit_snapshot(&snap);
-                            }
-                        }
-                    })
-                }));
-                let result = match result {
-                    Ok(r) => r.map_err(|e| e.to_string()),
-                    Err(_) => Err("Stem split panicked".to_string()),
-                };
+                        (next.0, next.1, guard.snapshot())
+                    };
+                    stem_worker.emit_snapshot(&start_snap);
 
-                let (done_snap, pending) = {
-                    let mut guard = stem_worker.index.relock();
-                    match &result {
-                        Ok(cached) => guard.mark_stem_ready(&path, cached),
-                        Err(e) => guard.mark_stem_failed(&path, e.clone()),
+                    let mut last_emit = Instant::now();
+                    // A panic in the GPU stack must fail this one job, not stop the splitter.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stem_cache.split_and_cache(&stem_engine, Path::new(&path), &hash, |prog| {
+                            let (frac, stage, prov) = match prog {
+                                StemSplitProgress::DownloadingModel { downloaded_bytes, total_bytes } => {
+                                    let p = total_bytes
+                                        .filter(|&t| t > 0)
+                                        .map(|t| (downloaded_bytes as f32 / t as f32) * 0.2);
+                                    let mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                    (p, format!("Downloading HTDemucs ({mb:.0} MB)…"), None)
+                                }
+                                StemSplitProgress::LoadingModel { provider } => {
+                                    (Some(0.05), format!("Loading {}…", provider.label()), Some(provider))
+                                }
+                                StemSplitProgress::WarmingShaders { provider } => (
+                                    Some(0.1),
+                                    format!("Compiling {} shaders (first run)…", provider.label()),
+                                    Some(provider),
+                                ),
+                                StemSplitProgress::Separating { completed_chunks, total_chunks, provider } => {
+                                    let p = 0.1 + 0.8 * (completed_chunks as f32 / total_chunks.max(1) as f32);
+                                    (
+                                        Some(p),
+                                        format!(
+                                            "Separating {}/{} ({})",
+                                            completed_chunks,
+                                            total_chunks,
+                                            provider.label()
+                                        ),
+                                        Some(provider),
+                                    )
+                                }
+                                StemSplitProgress::EncodingStems => {
+                                    (Some(0.95), "Encoding 24-bit stem FLACs…".into(), None)
+                                }
+                            };
+                            let should_emit = frac.is_some_and(|v| v >= 0.94) || last_emit.elapsed().as_millis() >= 200;
+                            {
+                                let mut guard = stem_worker.index.relock();
+                                guard.update_stem_progress(&path, frac, stage, prov);
+                                if should_emit {
+                                    last_emit = Instant::now();
+                                    let snap = guard.snapshot();
+                                    drop(guard);
+                                    stem_worker.emit_snapshot(&snap);
+                                }
+                            }
+                        })
+                    }));
+                    let result = match result {
+                        Ok(r) => r.map_err(|e| e.to_string()),
+                        Err(_) => Err("Stem split panicked".to_string()),
+                    };
+
+                    let (done_snap, pending) = {
+                        let mut guard = stem_worker.index.relock();
+                        match &result {
+                            Ok(cached) => guard.mark_stem_ready(&path, cached),
+                            Err(e) => guard.mark_stem_failed(&path, e.clone()),
+                        }
+                        (guard.snapshot(), guard.take_pending_writes())
+                    };
+                    stem_worker.flush_writes(pending);
+                    if result.is_ok() {
+                        stem_worker.refresh_engine_stems();
                     }
-                    (guard.snapshot(), guard.take_pending_writes())
-                };
-                stem_worker.flush_writes(pending);
-                if result.is_ok() {
-                    stem_worker.refresh_engine_stems();
+                    stem_worker.emit_snapshot(&done_snap);
                 }
-                stem_worker.emit_snapshot(&done_snap);
-            }
-        });
+            })
+            .map_err(|e| format!("failed to spawn stem splitter thread: {e}"))?;
+        Ok(())
     }
 
     fn snapshot(&self) -> Result<LibrarySnapshot, String> {
@@ -322,6 +350,8 @@ struct AppState {
     engine: Arc<Mutex<EngineService>>,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
     transport: Arc<Mutex<Option<PreviewTransport>>>,
+    transport_handle: Arc<Mutex<Option<TransportHandle>>>,
+    transport_lifecycle: Arc<Mutex<()>>,
     playback_offset_sec: Arc<Mutex<f64>>,
     library: Arc<LibraryWorker>,
     /// Set by `cancel_export` to stop the export that is rendering.
@@ -391,6 +421,7 @@ struct PlaybackCursorDto {
     beat: f64,
     bpm: f64,
     is_playing: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -474,10 +505,7 @@ async fn open_last_project(state: State<'_, AppState>) -> Result<Option<ProjectS
         };
         mix_engine::warm_analysis(&cache_dir, Some(path), &text);
         let mut eng = engine.relock();
-        match eng.load_script(path) {
-            Ok(snap) => Ok(Some(snap)),
-            Err(_) => Ok(None),
-        }
+        eng.load_script(path).map(Some).map_err(|e| format!("Couldn't reopen {}: {e}", path.display()))
     })
     .await
 }
@@ -1762,6 +1790,8 @@ async fn play_range(
 ) -> Result<(), String> {
     let engine = Arc::clone(&state.engine);
     let transport = Arc::clone(&state.transport);
+    let transport_handle = Arc::clone(&state.transport_handle);
+    let lifecycle = Arc::clone(&state.transport_lifecycle);
     let offset_lock = Arc::clone(&state.playback_offset_sec);
 
     spawn_command(move || {
@@ -1771,15 +1801,25 @@ async fn play_range(
                 .map_err(|e| e.to_string())?
         };
 
-        let mut tp_guard = transport.relock();
-        if let Some(prev) = tp_guard.take() {
-            prev.stop();
+        let _life = lifecycle.relock();
+        let prev = {
+            if let Some(h) = transport_handle.relock().take() {
+                h.stop();
+            }
+            transport.relock().take()
+        };
+        if let Some(prev) = prev {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            drop(prev);
         }
+
         let tp = PreviewTransport::start_live(live_engine, loop_range).map_err(|e| e.to_string())?;
-        *tp_guard = Some(tp);
+        let handle = tp.handle();
         // The transport's cursor counts from the loop start.
         let origin = loop_start_sec.filter(|_| loop_range).map_or(start_sec, |l| l.min(start_sec));
         *offset_lock.relock() = origin;
+        *transport_handle.relock() = Some(handle);
+        *transport.relock() = Some(tp);
         Ok(())
     })
     .await
@@ -1788,9 +1828,9 @@ async fn play_range(
 #[tauri::command]
 fn pause_playback(state: State<'_, AppState>, paused: bool) -> Result<(), String> {
     catch_command(|| {
-        let tp_guard = state.transport.relock();
-        if let Some(tp) = tp_guard.as_ref() {
-            tp.set_paused(paused);
+        let handle = state.transport_handle.relock().clone();
+        if let Some(h) = handle {
+            h.set_paused(paused);
         }
         Ok(())
     })
@@ -1799,13 +1839,25 @@ fn pause_playback(state: State<'_, AppState>, paused: bool) -> Result<(), String
 /// Async so the UI thread never waits on the audio thread winding down.
 #[tauri::command]
 async fn stop_playback(state: State<'_, AppState>) -> Result<(), String> {
-    catch_command(|| {
-        let mut tp_guard = state.transport.relock();
-        if let Some(tp) = tp_guard.take() {
-            tp.stop();
+    let transport = Arc::clone(&state.transport);
+    let transport_handle = Arc::clone(&state.transport_handle);
+    let lifecycle = Arc::clone(&state.transport_lifecycle);
+    let engine = Arc::clone(&state.engine);
+
+    spawn_command(move || {
+        let _life = lifecycle.relock();
+        if let Some(h) = transport_handle.relock().take() {
+            h.stop();
+        }
+        let prev = transport.relock().take();
+        engine.relock().clear_playback_caches();
+        if let Some(prev) = prev {
+            std::thread::sleep(std::time::Duration::from_millis(7));
+            drop(prev);
         }
         Ok(())
     })
+    .await
 }
 
 #[tauri::command]
@@ -1820,15 +1872,17 @@ fn beat_to_seconds(state: State<'_, AppState>, beat: f64) -> Result<BeatPosition
 #[tauri::command]
 fn get_cursor(state: State<'_, AppState>) -> Result<PlaybackCursorDto, String> {
     catch_command(|| {
-        let tp_guard = state.transport.relock();
+        let handle = state.transport_handle.relock().clone();
         let offset = *state.playback_offset_sec.relock();
-        let (sec, sample, is_playing) = if let Some(tp) = tp_guard.as_ref() {
-            let smp = tp.cursor_sample();
-            (offset + (smp as f64 / tp.sample_rate().max(1) as f64), smp, tp.is_playing())
+        let (sec, sample, is_playing, error) = if let Some(h) = handle.as_ref() {
+            let smp = h.cursor_sample();
+            let err = h
+                .take_error()
+                .or_else(|| (h.nan_samples() > 0).then(|| "DSP produced non-finite audio samples".to_string()));
+            (offset + (smp as f64 / h.sample_rate().max(1) as f64), smp, h.is_playing(), err)
         } else {
-            (offset, 0, false)
+            (offset, 0, false, None)
         };
-        drop(tp_guard);
 
         let (beat, bpm) = state
             .live_mix
@@ -1840,7 +1894,7 @@ fn get_cursor(state: State<'_, AppState>) -> Result<PlaybackCursorDto, String> {
             })
             .unwrap_or((0.0, 124.0));
 
-        Ok(PlaybackCursorDto { sample, sec, beat, bpm, is_playing })
+        Ok(PlaybackCursorDto { sample, sec, beat, bpm, is_playing, error })
     })
 }
 
@@ -1989,7 +2043,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            lib_for_setup.start(app.handle().clone());
+            lib_for_setup
+                .start(app.handle().clone())
+                .map_err(|e| Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error>)?;
             if let Some(warning) = startup_warning {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                 app.dialog().message(warning).title("Cache unavailable").kind(MessageDialogKind::Warning).show(|_| {});
@@ -2000,6 +2056,8 @@ fn main() {
             engine: engine_arc,
             live_mix,
             transport: Arc::new(Mutex::new(None)),
+            transport_handle: Arc::new(Mutex::new(None)),
+            transport_lifecycle: Arc::new(Mutex::new(())),
             playback_offset_sec: Arc::new(Mutex::new(0.0)),
             library,
             export_cancel: Arc::default(),

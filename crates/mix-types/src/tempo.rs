@@ -86,6 +86,13 @@ impl TempoMap {
         segments.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
 
         for (idx, seg) in segments.iter().enumerate() {
+            if !seg.start_beat.is_finite()
+                || !seg.start_bpm.is_finite()
+                || !seg.end_bpm.is_finite()
+                || seg.end_beat.is_some_and(|e| !e.is_finite())
+            {
+                return Err(MixError::InvalidTempoMap(format!("segment {idx} contains non-finite value")));
+            }
             if seg.start_bpm <= 0.0 || seg.end_bpm <= 0.0 {
                 return Err(MixError::InvalidTempoMap(format!("segment {idx} has non-positive BPM")));
             }
@@ -98,6 +105,21 @@ impl TempoMap {
                 }
             } else if idx + 1 != segments.len() {
                 return Err(MixError::InvalidTempoMap("only the final tempo segment may be open-ended".into()));
+            }
+        }
+
+        for pair in segments.windows(2) {
+            let end = pair[0].end_beat.expect("non-final segment has end_beat");
+            let next_start = pair[1].start_beat;
+            if end > next_start + 1e-9 {
+                return Err(MixError::InvalidTempoMap(format!(
+                    "tempo segments at beats {end} and {next_start} overlap"
+                )));
+            }
+            if next_start > end + 1e-9 {
+                return Err(MixError::InvalidTempoMap(format!(
+                    "gap between tempo segments at beats {end} and {next_start}"
+                )));
             }
         }
 
@@ -486,5 +508,44 @@ mod tests {
         assert!((tm.bpm_at_beat(12.0) - 128.0).abs() < 1e-9);
         assert!((tm.bpm_at_beat(20.0) - 132.0).abs() < 1e-9);
         assert!((tm.bpm_at_beat(40.0) - 128.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn from_segments_rejects_overlaps_and_gaps() {
+        let overlap = TempoMap::from_segments(vec![
+            TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(32.0),
+                start_bpm: 120.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 16.0,
+                end_beat: None,
+                start_bpm: 124.0,
+                end_bpm: 124.0,
+                curve: TempoCurveKind::Linear,
+            },
+        ]);
+        assert!(overlap.is_err());
+
+        let gap = TempoMap::from_segments(vec![
+            TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(8.0),
+                start_bpm: 120.0,
+                end_bpm: 120.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 16.0,
+                end_beat: None,
+                start_bpm: 124.0,
+                end_bpm: 124.0,
+                curve: TempoCurveKind::Linear,
+            },
+        ]);
+        assert!(gap.is_err());
     }
 }

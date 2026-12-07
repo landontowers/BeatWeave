@@ -3,34 +3,42 @@
 //! Without it the audio producer decodes a whole file the moment a song starts, which takes
 //! longer than the output buffer lasts and drops out. The engine tells the prefetcher which
 //! tracks start soon (nearest first); a worker thread decodes them, and the engine takes the
-//! result when the song starts. If the worker is decoding that very track, the engine waits for
-//! it instead of decoding it a second time.
+//! result when the song starts without ever blocking the real-time producer thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use mix_types::Relock;
+use mix_types::{MixError, Relock};
 
-use mix_analysis::DecodedFlac;
-use mix_stems::StemCache;
+use crate::renderer::{
+    DecodedAudio, DecodedTrackStems, decode_and_resample_track_cancellable, decode_track_stems_cancellable,
+};
 
-use crate::renderer::{DecodedTrackStems, decode_and_resample_track, decode_track_stems};
-
-/// A decoded track and its stems (when separated stems are cached).
+/// A decoded track and its stems (when separated stems are cached and needed).
 pub(crate) struct Prefetched {
-    pub source: Arc<DecodedFlac>,
+    pub source: Arc<DecodedAudio>,
     pub stems: Option<DecodedTrackStems>,
+    pub checked_stems: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct WantedTrack {
+    pub id: String,
+    pub path: PathBuf,
+    pub need_stems: bool,
 }
 
 #[derive(Default)]
 struct State {
     /// Tracks to decode, nearest first.
-    wanted: Vec<(String, PathBuf)>,
+    wanted: Vec<WantedTrack>,
     ready: HashMap<String, Prefetched>,
-    /// Tracks that failed to decode: not retried (the engine reports the error itself).
-    failed: HashSet<String>,
+    /// Tracks that failed to decode: `id -> error message`.
+    failed: HashMap<String, String>,
     busy: Option<String>,
+    active_cancel: Option<Arc<AtomicBool>>,
     stop: bool,
 }
 
@@ -38,35 +46,51 @@ struct Shared {
     state: Mutex<State>,
     /// Wakes the worker when the wanted list changes or on stop.
     work: Condvar,
-    /// Wakes a caller waiting for the track the worker is decoding.
-    done: Condvar,
 }
 
-/// Owns the worker thread; dropping it stops the worker (after any decode in progress).
+/// Owns the worker thread; dropping it stops and cancels any decode in progress.
 pub struct Prefetcher {
     shared: Arc<Shared>,
 }
 
 impl Prefetcher {
-    pub fn start(sample_rate: u32, stem_cache: Option<StemCache>) -> Self {
-        let shared =
-            Arc::new(Shared { state: Mutex::new(State::default()), work: Condvar::new(), done: Condvar::new() });
+    pub fn start(sample_rate: u32, stem_cache: Option<mix_stems::StemCache>) -> Result<Self, MixError> {
+        let shared = Arc::new(Shared { state: Mutex::new(State::default()), work: Condvar::new() });
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("djmix-prefetch".into())
             .spawn(move || run(&worker, sample_rate, stem_cache.as_ref()))
-            .expect("spawn prefetch thread");
-        Prefetcher { shared }
+            .map_err(|e| MixError::DspInit(format!("failed to spawn prefetch thread: {e}")))?;
+        Ok(Prefetcher { shared })
     }
 
     /// Replaces the tracks wanted, nearest first. Decoded tracks no longer wanted are dropped.
-    pub fn want(&self, tracks: Vec<(String, PathBuf)>) {
+    pub(crate) fn want(&self, tracks: Vec<WantedTrack>) {
         let mut s = self.shared.state.relock();
         if s.wanted == tracks {
             return;
         }
-        s.ready.retain(|id, _| tracks.iter().any(|(t, _)| t == id));
+        s.ready.retain(|id, _| tracks.iter().any(|t| t.id == *id));
         s.wanted = tracks;
+        self.shared.work.notify_all();
+    }
+
+    /// Requests `id` at top priority without blocking.
+    pub(crate) fn want_now(&self, id: String, path: PathBuf, need_stems: bool) {
+        let mut s = self.shared.state.relock();
+        if s.ready.contains_key(&id) || s.failed.contains_key(&id) || s.busy.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if let Some(pos) = s.wanted.iter().position(|t| t.id == id) {
+            if pos == 0 {
+                if need_stems {
+                    s.wanted[0].need_stems = true;
+                }
+                return;
+            }
+            s.wanted.remove(pos);
+        }
+        s.wanted.insert(0, WantedTrack { id, path, need_stems });
         self.shared.work.notify_all();
     }
 
@@ -75,39 +99,53 @@ impl Prefetcher {
         self.shared.state.relock().ready.contains_key(id)
     }
 
-    /// Takes track `id` if it is decoded, waiting first if the worker is decoding it now.
-    pub(crate) fn take(&self, id: &str) -> Option<Prefetched> {
+    /// Non-blocking take: returns `Some` only if `id` is already decoded.
+    pub(crate) fn try_take(&self, id: &str) -> Option<Prefetched> {
         let mut s = self.shared.state.relock();
-        while s.busy.as_deref() == Some(id) {
-            s = self.shared.done.wait(s).unwrap_or_else(PoisonError::into_inner);
-        }
         let got = s.ready.remove(id);
         if got.is_some() {
-            s.wanted.retain(|(t, _)| t != id);
+            s.wanted.retain(|t| t.id != id);
         }
         got
+    }
+
+    /// Takes a recorded decode error for `id` (if this track failed to decode).
+    pub(crate) fn take_failed(&self, id: &str) -> Option<String> {
+        let mut s = self.shared.state.relock();
+        let err = s.failed.remove(id);
+        if err.is_some() {
+            s.wanted.retain(|t| t.id != id);
+        }
+        err
     }
 }
 
 impl Drop for Prefetcher {
     fn drop(&mut self) {
-        self.shared.state.relock().stop = true;
+        let mut s = self.shared.state.relock();
+        s.stop = true;
+        if let Some(cancel) = &s.active_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.shared.work.notify_all();
     }
 }
 
-fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&StemCache>) {
+fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&mix_stems::StemCache>) {
     loop {
-        let (id, path) = {
+        let (job, cancel) = {
             let mut s = shared.state.relock();
             loop {
                 if s.stop {
                     return;
                 }
-                let next = s.wanted.iter().find(|(id, _)| !s.ready.contains_key(id) && !s.failed.contains(id)).cloned();
+                let next =
+                    s.wanted.iter().find(|t| !s.ready.contains_key(&t.id) && !s.failed.contains_key(&t.id)).cloned();
                 if let Some(next) = next {
-                    s.busy = Some(next.0.clone());
-                    break next;
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    s.busy = Some(next.id.clone());
+                    s.active_cancel = Some(Arc::clone(&cancel));
+                    break (next, cancel);
                 }
                 s = shared.work.wait(s).unwrap_or_else(PoisonError::into_inner);
             }
@@ -115,26 +153,37 @@ fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&StemCache>) {
 
         // A decoder panic must still clear `busy`, or the engine would wait for this track forever.
         let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            decode_and_resample_track(&path, sample_rate).map(|d| {
+            decode_and_resample_track_cancellable(&job.path, sample_rate, Some(&cancel)).and_then(|d| {
                 let len = d.left.len();
-                let stems =
-                    stem_cache.and_then(|sc| decode_track_stems(&path, Some(len), sample_rate, sc).ok().flatten());
-                Prefetched { source: Arc::new(d), stems }
+                let stems = if job.need_stems {
+                    match stem_cache {
+                        Some(sc) => {
+                            decode_track_stems_cancellable(&job.path, Some(len), sample_rate, sc, Some(&cancel))?
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(Prefetched { source: Arc::new(d), stems, checked_stems: job.need_stems })
             })
         }))
-        .unwrap_or_else(|_| Err(mix_types::MixError::DspProcess(format!("decoding {} panicked", path.display()))));
+        .unwrap_or_else(|_| Err(MixError::DspProcess(format!("decoding {} panicked", job.path.display()))));
 
         let mut s = shared.state.relock();
         s.busy = None;
+        s.active_cancel = None;
+        if s.stop || cancel.load(Ordering::Relaxed) {
+            continue;
+        }
         match decoded {
-            Ok(p) if s.wanted.iter().any(|(t, _)| *t == id) => {
-                s.ready.insert(id, p);
+            Ok(p) if s.wanted.iter().any(|t| t.id == job.id) => {
+                s.ready.insert(job.id, p);
             }
             Ok(_) => {}
-            Err(_) => {
-                s.failed.insert(id);
+            Err(e) => {
+                s.failed.insert(job.id, e.to_string());
             }
         }
-        shared.done.notify_all();
     }
 }

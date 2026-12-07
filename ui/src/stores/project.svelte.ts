@@ -202,8 +202,9 @@ class ProjectStore {
       this.loopRegion = null;
       await this.applySnapshot(snap);
       this.statusMessage = `Loaded ${snap.script_path ?? 'last mix'}${this.trackLocationNote(snap)}`;
-    } catch {
-      // Ignore startup auto-load failures cleanly
+    } catch (e) {
+      this.error = String(e);
+      this.statusMessage = 'Could not reopen last mix';
     }
   }
 
@@ -212,10 +213,16 @@ class ProjectStore {
       if (!this.unlistenLibrary) {
         this.unlistenLibrary = await backendIpc.onLibraryUpdated((snap) => {
           this.library = snap;
+          if (snap.error) {
+            this.error = snap.error;
+          }
           void this.relinkMissingTracks();
         });
       }
       this.library = await backendIpc.getLibrary();
+      if (this.library.error) {
+        this.error = this.library.error;
+      }
     } catch {
       // Running outside Tauri WebView
     }
@@ -1526,6 +1533,10 @@ class ProjectStore {
         this.cursorBeat = c.beat;
         this.currentBpm = c.bpm;
         this.isPlaying = c.is_playing;
+        if (c.error) {
+          this.error = c.error;
+          this.statusMessage = 'Playback error';
+        }
         if (!c.is_playing) {
           this.stopCursorPolling();
         }

@@ -78,6 +78,9 @@ pub struct LibrarySnapshot {
     /// Fingerprint → folder id, for songs in a folder.
     #[serde(default)]
     pub song_folders: std::collections::BTreeMap<String, String>,
+    /// Last library persistence error, if saving `index.json` or `organization.json` failed.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// The song files an import found, with what can be read of them without the library: walked,
@@ -233,13 +236,16 @@ impl PendingLibraryWrite {
         self.files.is_empty()
     }
 
-    pub fn flush(self) {
+    pub fn flush(self) -> Result<(), String> {
         for (path, bytes) in self.files {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating library directory '{}': {e}", parent.display()))?;
             }
-            let _ = write_atomic(&path, &bytes);
+            write_atomic(&path, &bytes)
+                .map_err(|e| format!("failed writing library file '{}': {e}", path.display()))?;
         }
+        Ok(())
     }
 }
 
@@ -252,6 +258,7 @@ pub struct LibraryIndex {
     write_gen: u64,
     dirty_index: bool,
     dirty_org: bool,
+    last_persist_error: Option<String>,
 }
 
 impl LibraryIndex {
@@ -295,7 +302,20 @@ impl LibraryIndex {
             }
         }
         let org = Self::load_org(&index_path, &entries);
-        Self { index_path, entries, org, auto_persist: true, write_gen: 0, dirty_index: false, dirty_org: false }
+        Self {
+            index_path,
+            entries,
+            org,
+            auto_persist: true,
+            write_gen: 0,
+            dirty_index: false,
+            dirty_org: false,
+            last_persist_error: None,
+        }
+    }
+
+    pub fn set_persist_error(&mut self, error: Option<String>) {
+        self.last_persist_error = error;
     }
 
     /// Defers disk writes so callers holding a mutex can serialize under the lock and write after
@@ -355,7 +375,7 @@ impl LibraryIndex {
                     org.song_folders.insert(hash.clone(), folder);
                 }
                 if !entries.is_empty() {
-                    Self::write_org(&path, &org);
+                    let _ = Self::write_org(&path, &org);
                 }
                 org
             }
@@ -364,19 +384,20 @@ impl LibraryIndex {
         org
     }
 
-    fn write_org(path: &Path, org: &LibraryOrganization) {
+    fn write_org(path: &Path, org: &LibraryOrganization) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating library directory '{}': {e}", parent.display()))?;
         }
-        if let Ok(json) = serde_json::to_vec_pretty(org) {
-            let _ = write_atomic(path, &json);
-        }
+        let json =
+            serde_json::to_vec_pretty(org).map_err(|e| format!("failed serializing '{}': {e}", path.display()))?;
+        write_atomic(path, &json).map_err(|e| format!("failed writing '{}': {e}", path.display()))
     }
 
     fn persist_org(&mut self) {
         self.write_gen = self.write_gen.wrapping_add(1);
         if self.auto_persist {
-            Self::write_org(&Self::org_path(&self.index_path), &self.org);
+            self.last_persist_error = Self::write_org(&Self::org_path(&self.index_path), &self.org).err();
         } else {
             self.dirty_org = true;
         }
@@ -392,13 +413,18 @@ impl LibraryIndex {
     fn persist(&mut self) {
         self.write_gen = self.write_gen.wrapping_add(1);
         if self.auto_persist {
-            if let Some(parent) = self.index_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let list: Vec<&LibraryEntry> = self.entries.values().collect();
-            if let Ok(json) = serde_json::to_vec(&list) {
-                let _ = write_atomic(&self.index_path, &json);
-            }
+            let res = (|| -> Result<(), String> {
+                if let Some(parent) = self.index_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed creating library directory '{}': {e}", parent.display()))?;
+                }
+                let list: Vec<&LibraryEntry> = self.entries.values().collect();
+                let json = serde_json::to_vec(&list)
+                    .map_err(|e| format!("failed serializing '{}': {e}", self.index_path.display()))?;
+                write_atomic(&self.index_path, &json)
+                    .map_err(|e| format!("failed writing '{}': {e}", self.index_path.display()))
+            })();
+            self.last_persist_error = res.err();
         } else {
             self.dirty_index = true;
         }
@@ -635,6 +661,7 @@ impl LibraryIndex {
             folders: self.org.folders.clone(),
             crates: self.org.crates.clone(),
             song_folders: self.org.song_folders.clone(),
+            error: self.last_persist_error.clone(),
         }
     }
 

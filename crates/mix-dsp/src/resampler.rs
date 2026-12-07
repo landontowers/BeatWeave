@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mix_types::MixError;
 use rubato::{
     Resampler, SincFixedIn, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -105,17 +107,34 @@ impl StreamResampler {
         })
     }
 
-    /// Converts one block, returning the resampled `(left, right)` frames.
+    /// Maximum number of output frames one [`Self::process`] call can emit.
+    pub fn max_output_frames(&self) -> usize {
+        self.output[0].len()
+    }
+
+    /// Converts one block (handling short trailing chunks without zero-padding),
+    /// returning the resampled `(left, right)` frames.
     pub fn process(&mut self, left: &[f64], right: &[f64]) -> Result<(&[f64], &[f64]), MixError> {
         let n = left.len().min(right.len()).min(self.chunk_size);
-        for (buf, src) in self.input.iter_mut().zip([left, right]) {
-            buf[..n].copy_from_slice(&src[..n]);
-            buf[n..].fill(0.0);
+        if n == 0 {
+            return Ok((&self.output[0][..0], &self.output[1][..0]));
         }
-        let (_, written) = self
-            .inner
-            .process_into_buffer(&self.input, &mut self.output, None)
-            .map_err(|e| MixError::DspProcess(format!("rubato process error: {e}")))?;
+        let written = if n < self.chunk_size {
+            let (_, written) = self
+                .inner
+                .process_partial_into_buffer(Some(&[&left[..n], &right[..n]]), &mut self.output, None)
+                .map_err(|e| MixError::DspProcess(format!("rubato partial process error: {e}")))?;
+            written
+        } else {
+            for (buf, src) in self.input.iter_mut().zip([left, right]) {
+                buf[..n].copy_from_slice(&src[..n]);
+            }
+            let (_, written) = self
+                .inner
+                .process_into_buffer(&self.input, &mut self.output, None)
+                .map_err(|e| MixError::DspProcess(format!("rubato process error: {e}")))?;
+            written
+        };
         Ok((&self.output[0][..written], &self.output[1][..written]))
     }
 }
@@ -127,6 +146,29 @@ pub fn resample_stereo(
     left: &[f64],
     right: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>), MixError> {
+    resample_stereo_inner(src_rate, dst_rate, left, right, None, |v| v, |v| v)
+}
+
+/// Converts a stereo `f32` buffer from `src_rate` to `dst_rate`, aborting early if `cancel` is set.
+pub fn resample_stereo_f32_cancellable(
+    src_rate: u32,
+    dst_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<f32>, Vec<f32>), MixError> {
+    resample_stereo_inner(src_rate, dst_rate, left, right, cancel, f64::from, |v| v as f32)
+}
+
+fn resample_stereo_inner<T: Copy>(
+    src_rate: u32,
+    dst_rate: u32,
+    left: &[T],
+    right: &[T],
+    cancel: Option<&AtomicBool>,
+    to_f64: impl Fn(T) -> f64,
+    from_f64: impl Fn(f64) -> T,
+) -> Result<(Vec<T>, Vec<T>), MixError> {
     if left.len() != right.len() {
         return Err(MixError::DspProcess("left and right channel lengths must match for resampling".into()));
     }
@@ -156,14 +198,17 @@ pub fn resample_stereo(
     let mut pos = 0_usize;
 
     while out_l.len() < expected_out {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(MixError::DspProcess("resampling cancelled".into()));
+        }
         let need = resampler.input_frames_next();
         in_buf[0].clear();
         in_buf[1].clear();
 
         let avail = left.len().saturating_sub(pos);
         let take = avail.min(need);
-        in_buf[0].extend_from_slice(&left[pos..pos + take]);
-        in_buf[1].extend_from_slice(&right[pos..pos + take]);
+        in_buf[0].extend(left[pos..pos + take].iter().copied().map(&to_f64));
+        in_buf[1].extend(right[pos..pos + take].iter().copied().map(&to_f64));
         if take < need {
             in_buf[0].resize(need, 0.0);
             in_buf[1].resize(need, 0.0);
@@ -174,8 +219,8 @@ pub fn resample_stereo(
             .process_into_buffer(&in_buf, &mut out_buf, None)
             .map_err(|e| MixError::DspProcess(format!("rubato src process failed: {e}")))?;
 
-        out_l.extend_from_slice(&out_buf[0][..got]);
-        out_r.extend_from_slice(&out_buf[1][..got]);
+        out_l.extend(out_buf[0][..got].iter().copied().map(&from_f64));
+        out_r.extend(out_buf[1][..got].iter().copied().map(&from_f64));
     }
 
     out_l.truncate(expected_out);

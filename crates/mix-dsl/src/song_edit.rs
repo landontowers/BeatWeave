@@ -78,6 +78,27 @@ pub fn add_effect_keyframe_with_mode(
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
     let edit = if path == "tempo" {
+        for seg in mix.tempo_map.segments() {
+            let Some(end) = seg.end_beat else {
+                continue;
+            };
+            let is_ramp = (seg.start_bpm - seg.end_bpm).abs() > 1e-6;
+            if is_ramp && beat >= seg.start_beat - 0.01 && beat < end + 0.01 {
+                return Err(DslError::Patch(format!(
+                    "cannot add tempo point at beat {}: overlaps tempo ramp ({}..{})",
+                    fmt_beats(beat),
+                    fmt_beats(seg.start_beat),
+                    fmt_beats(end),
+                )));
+            }
+            if !is_ramp && (end - seg.start_beat) <= 0.02 && beat >= seg.start_beat - 0.01 && beat < end + 0.01 {
+                return Err(DslError::Patch(format!(
+                    "cannot add tempo point at beat {}: overlaps existing tempo point at {}",
+                    fmt_beats(beat),
+                    fmt_beats(seg.start_beat),
+                )));
+            }
+        }
         timeline_insert_edit(src, &ast, &[format!("{kw} tempo = {value} at {}", fmt_beats(beat))])
     } else if let Some((placement, play)) = owner_song(mix, &index, deck, beat) {
         let clamped_beat = beat.clamp(placement.set_start_beat, placement.set_start_beat + placement.duration_beats);

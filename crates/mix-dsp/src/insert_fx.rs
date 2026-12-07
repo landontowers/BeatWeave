@@ -257,6 +257,7 @@ pub struct BeatRepeatRoll {
     buf_l: Vec<f64>,
     buf_r: Vec<f64>,
     active: bool,
+    wet: OnePoleSmoother,
     captured_len: usize,
     read_idx: usize,
     slice_beats: f64,
@@ -270,6 +271,7 @@ impl BeatRepeatRoll {
             buf_l: Vec::with_capacity(cap),
             buf_r: Vec::with_capacity(cap),
             active: false,
+            wet: OnePoleSmoother::new(0.0, 2.5, sample_rate),
             captured_len: 0,
             read_idx: 0,
             slice_beats: 0.5,
@@ -289,30 +291,48 @@ impl BeatRepeatRoll {
         }
         self.captured_len = target_len;
         self.active = active;
+        self.wet.set_target(if active { 1.0 } else { 0.0 });
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
-        if !self.active {
+        if !self.active && self.wet.current() < 1e-4 {
             return;
         }
         let max_cap = self.sample_rate as usize * 4;
+        // ~2 ms edge fade prevents ticks when the loop wraps mid-waveform.
+        let fade_len = ((self.sample_rate as usize) * 2 / 1000).max(16);
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
-            // Keep capturing up to max_cap on first pass so slice_beats can both shrink and grow mid-roll
-            if self.buf_l.len() < self.captured_len && self.buf_l.len() < max_cap {
-                self.buf_l.push(*l);
-                self.buf_r.push(*r);
+            let dry_l = *l;
+            let dry_r = *r;
+            let (wet_l, wet_r) = if self.active && self.buf_l.len() < self.captured_len && self.buf_l.len() < max_cap {
+                self.buf_l.push(dry_l);
+                self.buf_r.push(dry_r);
+                (dry_l, dry_r)
             } else if !self.buf_l.is_empty() {
                 let loop_len = self.captured_len.min(self.buf_l.len()).max(1);
                 let idx = self.read_idx % loop_len;
-                *l = self.buf_l[idx];
-                *r = self.buf_r[idx];
+                let fade = fade_len.min(loop_len / 4);
+                let edge_gain = if fade > 0 && idx < fade {
+                    idx as f64 / fade as f64
+                } else if fade > 0 && idx >= loop_len - fade {
+                    (loop_len - idx) as f64 / fade as f64
+                } else {
+                    1.0
+                };
                 self.read_idx = (idx + 1) % loop_len;
-            }
+                (self.buf_l[idx] * edge_gain, self.buf_r[idx] * edge_gain)
+            } else {
+                (dry_l, dry_r)
+            };
+            let w = self.wet.next();
+            *l = dry_l * (1.0 - w) + wet_l * w;
+            *r = dry_r * (1.0 - w) + wet_r * w;
         }
     }
 
     pub fn reset(&mut self) {
         self.active = false;
+        self.wet.snap(0.0);
         self.buf_l.clear();
         self.buf_r.clear();
         self.read_idx = 0;

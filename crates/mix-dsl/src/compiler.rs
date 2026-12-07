@@ -339,14 +339,10 @@ pub fn compile_script(
     // Pass 1: Flatten timeline statements & extract TempoMap ramps
     let base_ctx = EvalContext::new();
 
-    let mut tempo_ramps: Vec<(f64, f64, f64, f64, TempoCurveKind)> = Vec::new();
+    let mut tempo_ramps: Vec<TempoRamp> = Vec::new();
     collect_tempo_ramps(&timeline_stmts, &templates, &base_ctx, initial_bpm, &mut tempo_ramps)?;
 
-    mix.tempo_map = build_tempo_map(initial_bpm, &tempo_ramps).map_err(|e| DslError::Compile {
-        start: 0,
-        end: 0,
-        msg: e.to_string(),
-    })?;
+    mix.tempo_map = build_tempo_map(initial_bpm, &tempo_ramps)?;
 
     // Pass 2: Compile placements, automations, presets, and markers. Every keyframe and marker
     // resolves its beat to a sample against `mix.tempo_map`; the audio follows the sample and
@@ -391,16 +387,16 @@ pub fn compile_script(
                 let tempo_track = auto_map
                     .entry(ParamTarget::MasterTempoBpm)
                     .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, first_bpm));
-                for (b0, b1, v0, v1, _) in &auto_ramps {
+                for r in &auto_ramps {
                     tempo_track.keyframes.push(Keyframe::connected(
-                        TimelineTime::from_beat(*b0, &mix.tempo_map, mix.sample_rate),
-                        *v0,
+                        TimelineTime::from_beat(r.b0, &mix.tempo_map, mix.sample_rate),
+                        r.v0,
                         CurveType::SCurve,
                         None,
                     ));
                     tempo_track.keyframes.push(Keyframe::connected(
-                        TimelineTime::from_beat(*b1, &mix.tempo_map, mix.sample_rate),
-                        *v1,
+                        TimelineTime::from_beat(r.b1, &mix.tempo_map, mix.sample_rate),
+                        r.v1,
                         CurveType::Linear,
                         None,
                     ));
@@ -455,8 +451,15 @@ fn disconnect_across_scopes(keyframes: &mut [Keyframe], blocks: &[(usize, usize)
     }
 }
 
-/// `(start_beat, end_beat, start_bpm, end_bpm, curve)`.
-type TempoRamp = (f64, f64, f64, f64, TempoCurveKind);
+#[derive(Clone, Copy)]
+struct TempoRamp {
+    b0: f64,
+    b1: f64,
+    v0: f64,
+    v1: f64,
+    kind: TempoCurveKind,
+    span: Span,
+}
 
 /// The tempo the songs set in AutoCrossfade mode: Master `initial_bpm` by default, with any
 /// per-song `target_bpm` overrides smoothly auto-ramped from song to song.
@@ -491,7 +494,14 @@ fn auto_crossfade_ramps(mix: &CompiledMix, initial_bpm: f64) -> (f64, Vec<TempoR
         };
 
         if seg_end > seg_start + 1e-4 {
-            ramps.push((seg_start, seg_end, bpm1, bpm2, TempoCurveKind::SCurve));
+            ramps.push(TempoRamp {
+                b0: seg_start,
+                b1: seg_end,
+                v0: bpm1,
+                v1: bpm2,
+                kind: TempoCurveKind::SCurve,
+                span: Span { start: 0, end: 0 },
+            });
             cursor_end = seg_end;
         }
     }
@@ -503,7 +513,7 @@ fn collect_tempo_ramps(
     templates: &HashMap<String, TemplateDecl>,
     ctx: &EvalContext,
     initial_bpm: f64,
-    out: &mut Vec<(f64, f64, f64, f64, TempoCurveKind)>,
+    out: &mut Vec<TempoRamp>,
 ) -> Result<(), DslError> {
     let temp_tm = TempoMap::constant(initial_bpm);
     for stmt in stmts {
@@ -528,12 +538,18 @@ fn collect_tempo_ramps(
                 for leg in &r.legs {
                     let b1 = eval_time_beat(&leg.to_at, ctx, &temp_tm)?;
                     let v1 = eval_number(&leg.to_val, &ctx.vars)?;
+                    if !v0.is_finite() || !v1.is_finite() || v0 <= 0.0 || v1 <= 0.0 {
+                        return Err(compile_error(leg.to_val.span, "tempo BPM must be positive"));
+                    }
+                    if !b0.is_finite() || !b1.is_finite() || b1 <= b0 {
+                        return Err(compile_error(leg.to_at.span, "this tempo ramp ends at or before its start"));
+                    }
                     let kind = match parse_curve_type(leg.curve.as_ref().map(|c| c.node.as_str()))? {
                         CurveType::SCurve => TempoCurveKind::SCurve,
                         CurveType::SCurveWeighted { tension } => TempoCurveKind::SCurveWeighted(tension),
                         _ => TempoCurveKind::Linear,
                     };
-                    out.push((b0, b1, v0, v1, kind));
+                    out.push(TempoRamp { b0, b1, v0, v1, kind, span: stmt.span });
                     b0 = b1;
                     v0 = v1;
                 }
@@ -544,7 +560,20 @@ fn collect_tempo_ramps(
                     None => ctx.anchor_beat,
                 };
                 let v = eval_number(&sp.value, &ctx.vars)?;
-                out.push((b, b + 0.01, v, v, TempoCurveKind::Linear));
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(compile_error(sp.value.span, "tempo BPM must be positive"));
+                }
+                if !b.is_finite() {
+                    return Err(compile_error(stmt.span, "tempo change time must be finite"));
+                }
+                out.push(TempoRamp {
+                    b0: b,
+                    b1: b + 0.01,
+                    v0: v,
+                    v1: v,
+                    kind: TempoCurveKind::Linear,
+                    span: stmt.span,
+                });
             }
             TimelineStmt::ApplyTemplate(app) => {
                 if let Some(tpl) = templates.get(&app.template_name) {
@@ -559,34 +588,50 @@ fn collect_tempo_ramps(
     Ok(())
 }
 
-fn build_tempo_map(
-    initial_bpm: f64,
-    ramps: &[(f64, f64, f64, f64, TempoCurveKind)],
-) -> Result<TempoMap, mix_types::MixError> {
+fn build_tempo_map(initial_bpm: f64, ramps: &[TempoRamp]) -> Result<TempoMap, DslError> {
     if ramps.is_empty() {
         return Ok(TempoMap::constant(initial_bpm));
     }
 
     let mut sorted = ramps.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sorted.sort_by(|a, b| a.b0.total_cmp(&b.b0));
 
     let mut segs = Vec::new();
     let mut cursor_beat = 0.0;
     let mut cursor_bpm = initial_bpm;
 
-    for (b0, b1, v0, v1, kind) in sorted {
-        if b0 > cursor_beat + 1e-9 {
+    for ramp in sorted {
+        if ramp.b0 < -1e-9 {
+            return Err(compile_error(ramp.span, format!("tempo change at beat {:.2} starts before beat 0", ramp.b0)));
+        }
+        if ramp.b0 < cursor_beat - 1e-9 {
+            return Err(compile_error(
+                ramp.span,
+                format!(
+                    "tempo change at beat {:.2} overlaps an earlier tempo change ending at beat {:.2}",
+                    ramp.b0, cursor_beat
+                ),
+            ));
+        }
+        let start = ramp.b0.max(cursor_beat);
+        if start > cursor_beat + 1e-9 {
             segs.push(TempoSegment {
                 start_beat: cursor_beat,
-                end_beat: Some(b0),
+                end_beat: Some(start),
                 start_bpm: cursor_bpm,
                 end_bpm: cursor_bpm,
                 curve: TempoCurveKind::Linear,
             });
         }
-        segs.push(TempoSegment { start_beat: b0, end_beat: Some(b1), start_bpm: v0, end_bpm: v1, curve: kind });
-        cursor_beat = b1;
-        cursor_bpm = v1;
+        segs.push(TempoSegment {
+            start_beat: start,
+            end_beat: Some(ramp.b1),
+            start_bpm: ramp.v0,
+            end_bpm: ramp.v1,
+            curve: ramp.kind,
+        });
+        cursor_beat = ramp.b1;
+        cursor_bpm = ramp.v1;
     }
 
     segs.push(TempoSegment {
@@ -597,7 +642,7 @@ fn build_tempo_map(
         curve: TempoCurveKind::Linear,
     });
 
-    TempoMap::from_segments(segs)
+    TempoMap::from_segments(segs).map_err(|e| DslError::Compile { start: 0, end: 0, msg: e.to_string() })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1753,5 +1798,22 @@ mod tests {
             let ast = parse_script(bad).expect(bad);
             assert!(compile_script(&ast, &HashMap::new()).is_err(), "expected compile error for: {bad}");
         }
+    }
+
+    #[test]
+    fn overlapping_and_backwards_tempo_ramps_are_rejected_and_guarded_in_edits() {
+        let overlapping = "set { initial_bpm = 120 }\ntimeline {\n  ramp tempo from 120 at 0b to 128 at 32b\n  set tempo = 124 at 16b\n}\n";
+        let ast = parse_script(overlapping).unwrap();
+        let err = compile_script(&ast, &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
+
+        let backwards = "set { initial_bpm = 120 }\ntimeline {\n  ramp tempo from 120 at 16b to 124 at 8b\n}\n";
+        let ast_back = parse_script(backwards).unwrap();
+        assert!(compile_script(&ast_back, &HashMap::new()).is_err());
+
+        let ramp_only = "set { initial_bpm = 120 }\ntimeline {\n  ramp tempo from 120 at 0b to 128 at 32b\n}\n";
+        let mix = compile_script(&parse_script(ramp_only).unwrap(), &HashMap::new()).unwrap();
+        assert!(crate::song_edit::add_effect_keyframe(ramp_only, &mix, "A", 16.0, "tempo", "124").is_err());
+        assert!(crate::song_edit::add_effect_keyframe(ramp_only, &mix, "A", 40.0, "tempo", "130").is_ok());
     }
 }

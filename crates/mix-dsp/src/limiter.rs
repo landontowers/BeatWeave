@@ -51,9 +51,9 @@ impl TruePeakLimiter {
             let peak = tp_l.max(tp_r);
 
             if peak > self.envelope {
-                self.envelope = peak + self.attack_coeff * (self.envelope - peak);
+                self.envelope = crate::flush_denormal(peak + self.attack_coeff * (self.envelope - peak));
             } else {
-                self.envelope = peak + self.release_coeff * (self.envelope - peak);
+                self.envelope = crate::flush_denormal(peak + self.release_coeff * (self.envelope - peak));
             }
 
             let gain = if self.envelope > self.ceiling_lin && self.envelope > 1e-12 {

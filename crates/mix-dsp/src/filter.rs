@@ -20,8 +20,8 @@ impl SvFilterChannel {
         let v1 = a1 * self.ic1eq + a2 * v3;
         let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
 
-        self.ic1eq = 2.0 * v1 - self.ic1eq;
-        self.ic2eq = 2.0 * v2 - self.ic2eq;
+        self.ic1eq = crate::flush_denormal(2.0 * v1 - self.ic1eq);
+        self.ic2eq = crate::flush_denormal(2.0 * v2 - self.ic2eq);
 
         match mode {
             FilterMode::Bypass => v0,
@@ -43,6 +43,7 @@ impl SvFilterChannel {
 pub struct DjFilter {
     sample_rate: u32,
     mode: FilterMode,
+    bypassed: bool,
     left: SvFilterChannel,
     right: SvFilterChannel,
     cutoff_hz: OnePoleSmoother,
@@ -57,26 +58,34 @@ impl DjFilter {
         Self {
             sample_rate,
             mode: FilterMode::Bypass,
+            bypassed: true,
             left: SvFilterChannel::default(),
             right: SvFilterChannel::default(),
             cutoff_hz: OnePoleSmoother::new(1_000.0, 10.0, sample_rate),
             resonance_q: OnePoleSmoother::new(0.707, 10.0, sample_rate),
-            mix: OnePoleSmoother::new(1.0, 8.0, sample_rate),
+            mix: OnePoleSmoother::new(0.0, 8.0, sample_rate),
             prev_l: 0.0,
             prev_r: 0.0,
         }
     }
 
     pub fn set_params(&mut self, mode: FilterMode, cutoff_hz: f64, resonance_q: f64, mix: f64) {
-        self.mode = mode;
         let max_freq = (self.sample_rate as f64 * 0.45).min(20_000.0);
         self.cutoff_hz.set_target(cutoff_hz.clamp(20.0, max_freq));
         self.resonance_q.set_target(resonance_q.clamp(0.5, 12.0));
-        self.mix.set_target(mix.clamp(0.0, 1.0));
+        if mode == FilterMode::Bypass {
+            // Keep filtering with the last active topology while `mix` ramps smoothly to 0.
+            self.bypassed = true;
+            self.mix.set_target(0.0);
+        } else {
+            self.mode = mode;
+            self.bypassed = false;
+            self.mix.set_target(mix.clamp(0.0, 1.0));
+        }
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
-        if self.mode == FilterMode::Bypass {
+        if (self.bypassed || self.mode == FilterMode::Bypass) && self.mix.current() < 1e-4 {
             return;
         }
         // 2x oversampled internal sample rate
@@ -111,6 +120,9 @@ impl DjFilter {
     }
 
     pub fn reset(&mut self) {
+        self.mode = FilterMode::Bypass;
+        self.bypassed = true;
+        self.mix.snap(0.0);
         self.left.reset();
         self.right.reset();
         self.prev_l = 0.0;
@@ -287,6 +299,29 @@ mod tests {
         block.right.fill(0.5);
         hpf.process(&mut block);
         assert!((block.left[0] - 0.5).abs() < 1e-9);
+
+        // Switching an active filter to Bypass ramps wet down instead of jumping to dry on sample 0.
+        let mut ramp = DjFilter::new(sr);
+        ramp.set_params(FilterMode::LowPass, 200.0, 0.707, 1.0);
+        let mut settle = StereoBlock::new(4096);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 6000.0 * i as f64 / sr as f64).sin();
+            settle.left[i] = s;
+            settle.right[i] = s;
+        }
+        ramp.process(&mut settle);
+        ramp.set_params(FilterMode::Bypass, 200.0, 0.707, 1.0);
+        let mut dc_in = StereoBlock::new(4096);
+        for i in 0..4096 {
+            let s = (2.0 * std::f64::consts::PI * 6000.0 * (4096 + i) as f64 / sr as f64).sin();
+            dc_in.left[i] = s;
+            dc_in.right[i] = s;
+        }
+        ramp.process(&mut dc_in);
+        let head_peak = dc_in.left[..64].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        let tail_peak = dc_in.left[3000..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(head_peak < 0.25, "bypass should ramp smoothly rather than jump immediately: {head_peak}");
+        assert!(tail_peak > 0.95, "after ramp-out, signal should be dry again: {tail_peak}");
     }
 
     fn peak_sine(sr: u32, freq: f64, mode: FilterMode, cutoff: f64, q: f64) -> f64 {

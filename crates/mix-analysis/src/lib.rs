@@ -10,7 +10,8 @@ pub use analyzer::{
 };
 pub use cache::{AnalysisCache, fingerprint_file, write_atomic};
 pub use flac_io::{
-    DecodedFlac, FlacInfo, FlacMetadata, FlacPicture, StreamingFlacReader, decode_flac_stereo, encode_flac_24bit,
-    encode_flac_24bit_streaming, read_flac_info, read_flac_metadata, read_flac_picture,
+    DecodedFlac, DecodedFlacF32, FlacInfo, FlacMetadata, FlacPicture, StreamingFlacReader, decode_flac_stereo,
+    decode_flac_stereo_f32, decode_flac_stereo_f32_cancellable, encode_flac_24bit, encode_flac_24bit_streaming,
+    read_flac_info, read_flac_metadata, read_flac_picture,
 };
 pub use peaks::{PeakBucket, WaveformPeaks};

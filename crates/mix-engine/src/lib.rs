@@ -22,10 +22,11 @@ pub use metadata::{
     format_tracklist_txt,
 };
 pub use paths::{default_cache_dir, library_index_path};
-pub use player::{PreviewTransport, play_audio_blocking};
+pub use player::{PreviewTransport, TransportHandle, play_audio_blocking};
 pub use renderer::{
-    DecodedTrackStems, MixPlaybackEngine, RENDER_CANCELLED, RenderOptions, RenderedAudio, decode_mix_tracks,
-    render_mix_range, render_mix_range_with_stems, render_mix_to_flac, render_placements_aligned, total_mix_beats,
+    DEFAULT_AUDIO_CACHE_BYTES, DecodedAudio, DecodedTrackStems, MixPlaybackEngine, RENDER_CANCELLED, RenderOptions,
+    RenderedAudio, decode_mix_tracks, mix_needs_stems_for_track, render_mix_range, render_mix_range_with_stems,
+    render_mix_to_flac, render_placements_aligned, total_mix_beats,
 };
 pub use service::{EngineService, MissingTrack, ProjectSnapshot, path_for_script, warm_analysis};
 pub use set_songs::{ImportInto, LibrarySongs, MixImport, import_mix_file};

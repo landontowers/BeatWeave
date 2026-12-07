@@ -35,6 +35,17 @@ impl StereoBlock {
         }
     }
 
+    pub fn accumulate_smoothed(&mut self, other: &Self, smoother: &mut crate::smoother::OnePoleSmoother) {
+        debug_assert_eq!(self.frames(), other.frames());
+        for ((dl, dr), (sl, sr)) in
+            self.left.iter_mut().zip(self.right.iter_mut()).zip(other.left.iter().zip(other.right.iter()))
+        {
+            let gain = smoother.next();
+            *dl += *sl * gain;
+            *dr += *sr * gain;
+        }
+    }
+
     pub fn apply_gain(&mut self, gain: f64) {
         for (l, r) in self.left.iter_mut().zip(self.right.iter_mut()) {
             *l *= gain;

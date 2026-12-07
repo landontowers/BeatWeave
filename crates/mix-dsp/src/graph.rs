@@ -168,11 +168,16 @@ pub struct DeckChannel {
     gain_smoother: OnePoleSmoother,
     fader_smoother: OnePoleSmoother,
     pub sends: HashMap<BusId, f64>,
+    send_smoothers: HashMap<BusId, OnePoleSmoother>,
     pub work_block: StereoBlock,
 }
 
 impl DeckChannel {
     pub fn new(id: DeckId, sample_rate: u32, block_size: usize) -> Self {
+        let mut send_smoothers = HashMap::new();
+        for bus in ["echo", "reverb", "shimmer"] {
+            send_smoothers.insert(bus.to_string(), OnePoleSmoother::new(0.0, 8.0, sample_rate));
+        }
         Self {
             id,
             eq: IsolatorEq3::new(sample_rate),
@@ -196,6 +201,7 @@ impl DeckChannel {
             gain_smoother: OnePoleSmoother::new(1.0, 8.0, sample_rate),
             fader_smoother: OnePoleSmoother::new(1.0, 8.0, sample_rate),
             sends: HashMap::new(),
+            send_smoothers,
             work_block: StereoBlock::new(block_size),
         }
     }
@@ -291,6 +297,16 @@ impl DeckChannel {
         self.tremolo.reset();
         self.riser.reset();
         self.work_block.clear();
+        for s in self.send_smoothers.values_mut() {
+            s.snap(0.0);
+        }
+    }
+
+    pub fn snap_send(&mut self, bus_id: &str, level: f64) {
+        self.sends.insert(bus_id.to_string(), level);
+        if let Some(s) = self.send_smoothers.get_mut(bus_id) {
+            s.snap(level.max(0.0));
+        }
     }
 }
 
@@ -456,20 +472,34 @@ impl AudioGraph {
                 shim.set_tempo_synced(bpm, deck_shim_beats, deck_shim_fb);
             }
 
-            // Accumulate post-fader sends into FX buses
+            // Accumulate post-fader sends into FX buses with per-sample smoothing
             for (bus_id, &send_level) in &deck.sends {
-                if send_level > 1e-6 {
-                    if bus_id == "echo" {
-                        if let Some(echo_bus) = self.deck_echoes.get_mut(deck_id) {
-                            echo_bus.accum_block.accumulate_scaled(&deck.work_block, send_level);
-                        }
-                    } else if bus_id == "shimmer" {
-                        if let Some(shim_bus) = self.deck_shimmers.get_mut(deck_id) {
-                            shim_bus.accum_block.accumulate_scaled(&deck.work_block, send_level);
-                        }
-                    } else if let Some(bus) = self.fx_buses.get_mut(bus_id) {
-                        bus.accum_block.accumulate_scaled(&deck.work_block, send_level);
+                let target = send_level.max(0.0);
+                if let Some(smoother) = deck.send_smoothers.get_mut(bus_id) {
+                    smoother.set_target(target);
+                } else {
+                    let mut s = OnePoleSmoother::new(0.0, 8.0, self.sample_rate);
+                    s.set_target(target);
+                    deck.send_smoothers.insert(bus_id.clone(), s);
+                }
+            }
+            for (bus_id, smoother) in &mut deck.send_smoothers {
+                let target = deck.sends.get(bus_id).copied().unwrap_or(0.0).max(0.0);
+                smoother.set_target(target);
+                if target <= 1e-6 && smoother.current() <= 1e-6 {
+                    smoother.snap(0.0);
+                    continue;
+                }
+                if bus_id == "echo" {
+                    if let Some(echo_bus) = self.deck_echoes.get_mut(deck_id) {
+                        echo_bus.accum_block.accumulate_smoothed(&deck.work_block, smoother);
                     }
+                } else if bus_id == "shimmer" {
+                    if let Some(shim_bus) = self.deck_shimmers.get_mut(deck_id) {
+                        shim_bus.accum_block.accumulate_smoothed(&deck.work_block, smoother);
+                    }
+                } else if let Some(bus) = self.fx_buses.get_mut(bus_id) {
+                    bus.accum_block.accumulate_smoothed(&deck.work_block, smoother);
                 }
             }
 
@@ -545,7 +575,7 @@ mod tests {
         let deck_a = graph.decks.get_mut("A").unwrap();
         deck_a.params.crossfader_assign = CrossfaderAssign::Thru;
         deck_a.params.echo_time_beats = Some(0.25);
-        deck_a.sends.insert("echo".into(), 1.0);
+        deck_a.snap_send("echo", 1.0);
         deck_a.work_block.left[0] = 0.5;
         deck_a.work_block.right[0] = 0.5;
 

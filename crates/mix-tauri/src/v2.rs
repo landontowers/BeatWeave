@@ -60,10 +60,10 @@ impl AppAccess for AppState {
     }
     fn playing(&self) -> Option<Playing> {
         let sec = {
-            let tp = self.transport.relock();
-            let tp = tp.as_ref().filter(|tp| tp.is_playing() || tp.is_paused())?;
+            let handle = self.transport_handle.relock().clone();
+            let h = handle.filter(|h| h.is_playing() || h.is_paused())?;
             let offset = *self.playback_offset_sec.relock();
-            offset + tp.cursor_sample() as f64 / tp.sample_rate().max(1) as f64
+            offset + h.cursor_sample() as f64 / h.sample_rate().max(1) as f64
         };
         let eng = self.engine.relock();
         let script = eng.script_path()?.to_path_buf();

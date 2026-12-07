@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mix_analysis::{AnalysisCache, DecodedFlac, PeakBucket, WaveformPeaks, encode_flac_24bit};
+use mix_analysis::{AnalysisCache, PeakBucket, WaveformPeaks, encode_flac_24bit};
 use mix_dsl::{AstPatch, apply_patch, compile_script, parse_script};
 use mix_stems::StemCache;
 use mix_types::{CompiledMix, MixError, Relock, TrackAsset};
@@ -12,8 +12,8 @@ use crate::locate::TrackLocator;
 use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
 use crate::renderer::{
-    DEFAULT_MAX_CACHED_TRACKS, DecodedTrackStems, MixPlaybackEngine, RenderOptions, ensure_placed_tracks_stems_decoded,
-    ensure_window_tracks_decoded, render_mix_range_with_stems,
+    DEFAULT_AUDIO_CACHE_BYTES, DEFAULT_MAX_CACHED_TRACKS, DecodedAudio, DecodedTrackStems, MixPlaybackEngine,
+    RenderOptions, ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded, render_mix_range_with_stems,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,7 +45,7 @@ pub struct EngineService {
     cache: AnalysisCache,
     stem_cache: StemCache,
     peaks: std::sync::Mutex<HashMap<String, (PathBuf, WaveformPeaks)>>,
-    decoded_tracks: HashMap<String, Arc<DecodedFlac>>,
+    decoded_tracks: HashMap<String, Arc<DecodedAudio>>,
     stems_decoded: HashMap<String, DecodedTrackStems>,
     script_path: Option<PathBuf>,
     script_text: String,
@@ -206,6 +206,33 @@ impl EngineService {
         export_metadata(mix, audio_filename, cue_path, json_path, txt_path)
     }
 
+    /// Releases cached decoded track & stem buffers (e.g. when live playback stops) to keep idle RAM small.
+    pub fn clear_playback_caches(&mut self) {
+        self.decoded_tracks.clear();
+        self.stems_decoded.clear();
+        if let Ok(mut guard) = self.live_stems.write() {
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1.clear();
+        }
+    }
+
+    fn cached_audio_bytes(&self) -> usize {
+        let main: usize = self.decoded_tracks.values().map(|d| d.byte_len()).sum();
+        let stems: usize = self.stems_decoded.values().flat_map(|s| s.iter()).map(|d| d.byte_len()).sum();
+        main + stems
+    }
+
+    fn enforce_cache_budget(&mut self, keep_ids: &[String]) {
+        if self.cached_audio_bytes() <= DEFAULT_AUDIO_CACHE_BYTES {
+            return;
+        }
+        self.decoded_tracks.retain(|id, _| keep_ids.contains(id));
+        self.stems_decoded.retain(|id, _| keep_ids.contains(id));
+        if self.cached_audio_bytes() > DEFAULT_AUDIO_CACHE_BYTES {
+            self.stems_decoded.clear();
+        }
+    }
+
     pub fn create_live_engine(
         &mut self,
         start_sec: f64,
@@ -214,15 +241,32 @@ impl EngineService {
         opts: RenderOptions,
     ) -> Result<MixPlaybackEngine, MixError> {
         let mix = self.compiled()?.clone();
+        let from_sec = (loop_start_sec.unwrap_or(start_sec).min(start_sec) - 2.0).max(0.0);
         let lookahead_end = end_sec.unwrap_or(start_sec + 30.0).min(start_sec + 30.0);
+        let window_ids: Vec<String> = mix
+            .placements
+            .iter()
+            .filter(|p| {
+                let s0 = mix.tempo_map.beat_to_seconds(p.set_start_beat);
+                let s1 = mix.tempo_map.beat_to_seconds(p.set_start_beat + p.duration_beats);
+                s1 >= from_sec && s0 <= lookahead_end
+            })
+            .map(|p| p.track_id.clone())
+            .collect();
+        self.enforce_cache_budget(&window_ids);
+
+        let mut warnings = Vec::new();
         ensure_window_tracks_decoded(
             &mix,
-            (loop_start_sec.unwrap_or(start_sec).min(start_sec) - 2.0).max(0.0),
+            from_sec,
             lookahead_end,
             DEFAULT_MAX_CACHED_TRACKS,
             &mut self.decoded_tracks,
             Some((&self.stem_cache, &mut self.stems_decoded)),
+            true,
+            &mut warnings,
         )?;
+        self.enforce_cache_budget(&window_ids);
         let rev = self.live_mix.read().map(|g| g.0).unwrap_or(0);
         let stems_rev = self.live_stems.read().map(|g| g.0).unwrap_or(0);
         if let Ok(mut sg) = self.live_stems.write() {
@@ -232,7 +276,10 @@ impl EngineService {
             .with_live_mix(rev, Arc::clone(&self.live_mix))
             .with_stems(self.stems_decoded.clone())
             .with_stem_cache(self.stem_cache.clone())
-            .with_prefetch(PREFETCH_LOOKAHEAD_SEC)
+            .try_with_prefetch(PREFETCH_LOOKAHEAD_SEC)?
+            .with_nonblocking_prefetch(true)
+            .with_silent_missing_sources(true)
+            .with_warnings(warnings)
             .with_live_stems(stems_rev, Arc::clone(&self.live_stems));
         if let Some(sec) = loop_start_sec {
             engine = engine.with_loop_start(sec);
@@ -410,7 +457,9 @@ impl EngineService {
             self.stems_decoded.retain(|id, _| compiled.tracks.contains_key(id));
         }
 
-        let _ = self.decode_warm_stems(&compiled);
+        if let Err(e) = self.decode_warm_stems(&compiled) {
+            eprintln!("warning: stem cache decode failed: {e}");
+        }
         self.publish_stems_if_changed(stems_before);
 
         self.script_text = text.to_string();

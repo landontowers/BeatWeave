@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mix_types::MixError;
 
@@ -19,6 +20,21 @@ pub struct DecodedFlac {
     pub info: FlacInfo,
     pub left: Vec<f64>,
     pub right: Vec<f64>,
+}
+
+/// Decoded stereo `f32` audio in `[-1.0, 1.0]` (lossless for 24-bit integer FLAC; half the RAM).
+#[derive(Debug, Clone)]
+pub struct DecodedFlacF32 {
+    pub info: FlacInfo,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+impl DecodedFlacF32 {
+    /// Approximate heap bytes occupied by the two channel buffers.
+    pub fn byte_len(&self) -> usize {
+        (self.left.len() + self.right.len()) * std::mem::size_of::<f32>()
+    }
 }
 
 /// Header and Vorbis comment metadata extracted without decoding audio samples.
@@ -138,6 +154,28 @@ fn parse_picture_block(b: &[u8]) -> Option<(u32, FlacPicture)> {
 }
 
 pub fn decode_flac_stereo(path: &Path) -> Result<DecodedFlac, MixError> {
+    let (info, left, right) = decode_flac_stereo_inner(path, None, |v| v)?;
+    Ok(DecodedFlac { info, left, right })
+}
+
+pub fn decode_flac_stereo_f32(path: &Path) -> Result<DecodedFlacF32, MixError> {
+    decode_flac_stereo_f32_cancellable(path, None)
+}
+
+/// Decodes a FLAC file directly to `f32` stereo buffers, stopping early if `cancel` is set.
+pub fn decode_flac_stereo_f32_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecodedFlacF32, MixError> {
+    let (info, left, right) = decode_flac_stereo_inner(path, cancel, |v| v as f32)?;
+    Ok(DecodedFlacF32 { info, left, right })
+}
+
+fn decode_flac_stereo_inner<T>(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    convert: impl Fn(f64) -> T,
+) -> Result<(FlacInfo, Vec<T>, Vec<T>), MixError> {
     let mut reader = claxon::FlacReader::open(path)
         .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
     let si = reader.streaminfo();
@@ -180,17 +218,20 @@ pub fn decode_flac_stereo(path: &Path) -> Result<DecodedFlac, MixError> {
     let mut blocks = reader.blocks();
     let mut buffer = Vec::new();
     while let Some(block) = blocks.read_next_or_eof(buffer).map_err(decode_err)? {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(MixError::DspProcess("FLAC decode cancelled".into()));
+        }
         let l = block.channel(0);
         let r = if channels >= 2 { block.channel(1) } else { l };
-        left.extend(l.iter().map(|&v| f64::from(v) * scale));
-        right.extend(r.iter().map(|&v| f64::from(v) * scale));
+        left.extend(l.iter().map(|&v| convert(f64::from(v) * scale)));
+        right.extend(r.iter().map(|&v| convert(f64::from(v) * scale)));
         if left.len() as u64 > max_frames {
             return Err(MixError::DspInit(format!("{} decodes to more audio than its header says", path.display())));
         }
         buffer = block.into_buffer();
     }
 
-    Ok(DecodedFlac { info, left, right })
+    Ok((info, left, right))
 }
 
 /// The longest file decoded whole, in seconds.

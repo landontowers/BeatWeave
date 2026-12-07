@@ -178,6 +178,7 @@ export interface PlaybackCursor {
   beat: number;
   bpm: number;
   is_playing: boolean;
+  error?: string | null;
 }
 
 export interface BeatPosition {
@@ -257,6 +258,8 @@ export interface LibrarySnapshot {
   crates: LibraryCrate[];
   /** Fingerprint → folder id, for songs in a folder. */
   song_folders: Record<string, string>;
+  /** Last persistence error when saving library files, if any. */
+  error?: string | null;
 }
 
 export interface LibraryFolder {
