@@ -15,11 +15,34 @@
   import {
     beatToX as pureBeatToX,
     distToCurve as pureDistToCurve,
-    evalMixBpmAtBeat as pureEvalMixBpmAtBeat,
     valToY,
     xToBeat as pureXToBeat,
     yToNorm,
   } from '../lib/timeline/geometry';
+  import { drawHeaderPlayheadPass, drawHeaderStaticPass } from '../lib/timeline/draw/header';
+  import { drawLanesPass } from '../lib/timeline/draw/lanes';
+  import { drawOverlayPass } from '../lib/timeline/draw/overlay';
+  import {
+    CLIP_PAD_Y,
+    HEADER_H,
+    RULER_H,
+    finishRulerDrag,
+    hitCycleRange,
+    placementHitAt,
+    stepLoopRegionDrag,
+    stepRulerDrag,
+    stepTrimDrag,
+    type BoxSelectDrag,
+    type ClearRangeDrag,
+    type DeckHeightDrag,
+    type HoveredSplitSeam,
+    type KeyframeDrag,
+    type LoopRegionDrag,
+    type PendingEffectAnchor,
+    type PlacementDrag,
+    type RulerDrag,
+    type TrimDrag,
+  } from '../lib/timeline/gestures';
   import { modKey } from '../lib/platform';
   import {
     canDrawInitialPoints,
@@ -41,12 +64,11 @@
   import { WebGlWaveformRenderer, type GlClipDraw } from '../lib/glWaveform';
   import { buildSongColorMap, songColorByIndex } from '../lib/songColors';
   import {
-    collectCombinableSplitSeams,
     findCombinableChains,
     findHitSplitSeam,
     findPlacementsStraddlingBeat,
   } from '../lib/clipSplitSeam';
-  import { formatDeckClipLabel, formatTrackDisplayName } from '../lib/trackLabel';
+  import { formatTrackDisplayName } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
   import { selectionStore } from '../stores/selection.svelte';
   import { transportStore } from '../stores/transport.svelte';
@@ -56,11 +78,6 @@
   import type { TutorialId } from '../tutorials/index.ts';
   import { tutorial, tutorialRegions } from '../tutorials/tutorial.ts';
   import type { AstOrigin, AutomationTrack, Keyframe, TrackPlacement } from '../ipc/types';
-
-  const RULER_H = 26;
-  const TEMPO_H = 22;
-  const HEADER_H = RULER_H + TEMPO_H;
-  const CLIP_PAD_Y = 4;
 
   let headerCanvasEl = $state<HTMLCanvasElement | null>(null);
   let glCanvasEl = $state<HTMLCanvasElement | null>(null);
@@ -84,76 +101,14 @@
     | 'row-resize'
   >('default');
 
-  let hoveredSplitSeam = $state<{
-    deckId: string;
-    leftId: number;
-    rightId: number;
-    seamBeat: number;
-  } | null>(null);
+  let hoveredSplitSeam = $state<HoveredSplitSeam | null>(null);
+  let draggingDeckHeight = $state<DeckHeightDrag | null>(null);
+  let draggingRuler = $state<RulerDrag | null>(null);
+  let draggingLoop = $state<LoopRegionDrag | null>(null);
+  let draggingPlacement = $state<PlacementDrag | null>(null);
+  let draggingBox = $state<BoxSelectDrag | null>(null);
 
-  let draggingDeckHeight = $state<{
-    boundaryIdx: number;
-    startY: number;
-    startHeight: number;
-    wasCustom: boolean;
-  } | null>(null);
-
-  /** The top of the ruler where the loop (cycle) range sits: drag it to move the range. */
-  const CYCLE_BAND_H = 10;
-  /** How near an edge of the loop range counts as grabbing it, in pixels. */
-  const CYCLE_EDGE_PX = 5;
-
-  let draggingRuler = $state<
-    | { mode: 'scrub' }
-    // Pressed on the ruler: a click moves the playhead, a drag makes a loop range.
-    | { mode: 'press'; anchorBeat: number; x0: number }
-    | { mode: 'inout'; anchorBeat: number }
-    | { mode: 'cycle-edge'; edge: 'in' | 'out' }
-    | { mode: 'cycle-move'; grabBeat: number; in0: number; out0: number; x0: number; moved: boolean }
-    | null
-  >(null);
-
-  let draggingLoop = $state<{
-    placement: TrackPlacement;
-    anchorBeat: number;
-    startBeat: number;
-    endBeat: number;
-  } | null>(null);
-
-  let draggingPlacement = $state<{
-    placement: TrackPlacement;
-    selectedIds: number[];
-    wasSelected: boolean;
-    toggleOnRelease: boolean;
-    modPressed: boolean;
-    rippleKeyHeld: boolean;
-    targetDeck: string;
-    grabOffsetBeats: number;
-    beat: number;
-    startX: number;
-    startY: number;
-    hasDragged: boolean;
-  } | null>(null);
-
-  // Shift+drag on the lanes: a window; effects lying wholly inside it are cleared on release.
-  /**
-   * Box selection of songs, dragged from empty lane space while no effect is selected. The
-   * anchor is kept in beats so the box stays put if the view pans during the drag.
-   */
-  let draggingBox = $state<{
-    anchorBeat: number;
-    anchorY: number;
-    x: number;
-    y: number;
-    /** Selection before the drag, restored if it is cancelled. */
-    priorIds: number[];
-    /** Ctrl/Cmd+drag adds the boxed songs to the prior selection. */
-    additive: boolean;
-    hasDragged: boolean;
-  } | null>(null);
-
-  /** Right-click menu for the selected song(s), at the pointer's client position. */
-  /** The right-click menu: on a song, or (`paste` set) on empty lane space to paste there. */
+  /** Right-click menu for the selected song(s), or (`paste` set) on empty lane space to paste there. */
   let clipMenu = $state<{
     clientX: number;
     clientY: number;
@@ -164,95 +119,11 @@
   let clipMenuEl = $state<HTMLDivElement | null>(null);
   let clipMenuPos = $state<{ left: number; top: number }>({ left: 0, top: 0 });
 
-  let draggingClear = $state<{
-    anchorBeat: number;
-    beat: number;
-    anchorDeck: number;
-    deck: number;
-  } | null>(null);
-
-  let draggingTrim = $state<{
-    placement: TrackPlacement;
-    side: 'left' | 'right';
-    startBeat: number;
-    cueInBeat: number;
-    durationBeats: number;
-    minFullBeat: number;
-    maxFullBeat: number;
-    startX: number;
-    hasDragged: boolean;
-    combineSeam: { leftId: number; rightId: number } | null;
-  } | null>(null);
-
-  let draggingKf = $state<
-    | {
-        mode: 'keyframe';
-        deckId: string;
-        spec: ManipSpec;
-        track: AutomationTrack;
-        kf: Keyframe;
-        kfIndex: number;
-        minBeat: number;
-        maxBeat: number;
-        beat: number;
-        norm: number;
-        startX: number;
-        startY: number;
-        hasDragged: boolean;
-      }
-    | {
-        mode: 'line';
-        deckId: string;
-        spec: ManipSpec;
-        minBeat: number;
-        maxBeat: number;
-        beat: number;
-        norm: number;
-        startX: number;
-        startY: number;
-        hasDragged: boolean;
-        insertSegment: { left: Keyframe; right: Keyframe };
-      }
-    | {
-        mode: 'curve';
-        deckId: string;
-        spec: ManipSpec;
-        left: Keyframe;
-        right: Keyframe;
-        x0: number;
-        yA: number;
-        x1: number;
-        yB: number;
-        initialTension: number;
-        startDistPx: number;
-        tension: number;
-        cursorX: number;
-        cursorY: number;
-        minBeat: number;
-        maxBeat: number;
-        beat: number;
-        norm: number;
-        startX: number;
-        startY: number;
-        hasDragged: boolean;
-      }
-    | null
-  >(null);
-
+  let draggingClear = $state<ClearRangeDrag | null>(null);
+  let draggingTrim = $state<TrimDrag | null>(null);
+  let draggingKf = $state<KeyframeDrag | null>(null);
   /** Two-click effect placement state: after click 1 places a point, tracks click 2 live. */
-  let pendingAnchor = $state<{
-    deckId: string;
-    spec: ManipSpec;
-    songId: number | null;
-    minBeat: number;
-    maxBeat: number;
-    anchorOrigin: AstOrigin;
-    anchorBeat: number;
-    anchorValue: number;
-    previewBeat: number;
-    previewNorm: number;
-    snapTarget: ConnectCandidate | null;
-  } | null>(null);
+  let pendingAnchor = $state<PendingEffectAnchor | null>(null);
 
   function visibleSpecs(): ManipSpec[] {
     if (projectStore.activeManipulation === 'all') return MANIP_SPECS;
@@ -314,10 +185,6 @@
     return pureDistToCurve(px, py, spec, y0, laneH, k0, k1, uiStore.viewStartBeat, pxPerBeat);
   }
 
-  function evalMixBpmAtBeat(beat: number): number {
-    return pureEvalMixBpmAtBeat(projectStore.snapshot?.compiled, beat, transportStore.currentBpm);
-  }
-
   function drawHeaderStatic() {
     if (!headerCanvasEl) return;
     const width = headerCanvasEl.clientWidth;
@@ -335,122 +202,19 @@
     const ctx = headerCacheEl.getContext('2d');
     if (!ctx) return;
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
-
-    // Ruler background
-    ctx.fillStyle = '#18181b';
-    ctx.fillRect(0, 0, width, RULER_H);
-    // Tempo strip background
-    ctx.fillStyle = '#101014';
-    ctx.fillRect(0, RULER_H, width, TEMPO_H);
-
-    const visBeats = uiStore.visibleBeats;
-    const pxPerBeat = width / visBeats;
-    const viewStart = uiStore.viewStartBeat;
-    const viewEnd = viewStart + visBeats;
-    const maxBeats = uiStore.totalBeats();
-
-    // [In .. Out] loop range on the ruler: amber while looping, grey when not.
-    if (transportStore.hasValidInOut) {
-      const ix0 = Math.max(0, beatToX(transportStore.inBeat!, pxPerBeat));
-      const ix1 = Math.min(width, beatToX(transportStore.outBeat!, pxPerBeat));
-      if (ix1 > ix0) {
-        const on = transportStore.loopRange;
-        ctx.fillStyle = on ? 'rgba(245, 158, 11, 0.18)' : 'rgba(161, 161, 170, 0.12)';
-        ctx.fillRect(ix0, 0, ix1 - ix0, RULER_H);
-        ctx.fillStyle = on ? 'rgba(245, 158, 11, 0.85)' : 'rgba(161, 161, 170, 0.45)';
-        ctx.fillRect(ix0, 0, ix1 - ix0, CYCLE_BAND_H);
-        ctx.fillStyle = on ? '#f59e0b' : '#71717a';
-        ctx.fillRect(ix0, 0, 2, RULER_H);
-        ctx.fillRect(ix1 - 2, 0, 2, RULER_H);
-      }
-    }
-
-    // Ruler ticks & bar labels
-    ctx.font = '10px ui-monospace, monospace';
-    const stepBeats =
-      visBeats <= 4
-        ? 0.25
-        : visBeats <= 16
-          ? 0.5
-          : visBeats <= 32
-            ? 1
-            : visBeats <= 96
-              ? 4
-              : 16;
-    const firstGrid = Math.floor(viewStart / stepBeats) * stepBeats;
-    for (let b = firstGrid; b <= viewEnd; b += stepBeats) {
-      if (b < 0 || b > maxBeats) continue;
-      const x = beatToX(b, pxPerBeat);
-      const isBar = Math.abs(b % 4) < 1e-6;
-      const isBeat = Math.abs(b % 1) < 1e-6;
-      const isPhrase = Math.abs(b % 16) < 1e-6;
-
-      ctx.strokeStyle = isPhrase ? '#52525b' : isBar ? '#3f3f46' : '#27272a';
-      ctx.beginPath();
-      ctx.moveTo(x, isBar ? 4 : isBeat ? 14 : 19);
-      ctx.lineTo(x, RULER_H);
-      ctx.stroke();
-
-      if (isBar && (visBeats <= 80 || isPhrase)) {
-        ctx.fillStyle = '#a1a1aa';
-        ctx.fillText(`bar ${Math.round(b / 4) + 1}`, x + 4, 16);
-      } else if (!isBar && isBeat && visBeats <= 16) {
-        const barNum = Math.floor(b / 4) + 1;
-        const beatNum = Math.round(b % 4) + 1;
-        ctx.fillStyle = '#71717a';
-        ctx.fillText(`${barNum}.${beatNum}`, x + 3, 16);
-      }
-    }
-
-    // Ruler bottom divider
-    ctx.strokeStyle = '#27272a';
-    ctx.beginPath();
-    ctx.moveTo(0, RULER_H);
-    ctx.lineTo(width, RULER_H);
-    ctx.stroke();
-
-    // Master Tempo Curve Strip (RULER_H .. HEADER_H)
-    if (projectStore.snapshot) {
-      const steps = Math.min(160, Math.max(32, Math.floor(width / 8)));
-      let minBpm = Infinity;
-      let maxBpm = -Infinity;
-      const samples: { x: number; bpm: number }[] = [];
-      for (let i = 0; i <= steps; i++) {
-        const x = (i / steps) * width;
-        const beat = xToBeat(x, pxPerBeat);
-        const bpm = evalMixBpmAtBeat(beat);
-        minBpm = Math.min(minBpm, bpm);
-        maxBpm = Math.max(maxBpm, bpm);
-        samples.push({ x, bpm });
-      }
-      const span = Math.max(4, maxBpm - minBpm);
-      const mid = (minBpm + maxBpm) * 0.5;
-      const lo = mid - span * 0.65;
-      const hi = mid + span * 0.65;
-
-      ctx.strokeStyle = '#e4e4e7';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      samples.forEach((pt, idx) => {
-        const norm = (pt.bpm - lo) / Math.max(0.1, hi - lo);
-        const y = RULER_H + TEMPO_H - 3 - norm * (TEMPO_H - 6);
-        if (idx === 0) ctx.moveTo(pt.x, y);
-        else ctx.lineTo(pt.x, y);
-      });
-      ctx.stroke();
-      ctx.lineWidth = 1;
-
-      ctx.fillStyle = '#71717a';
-      const tempoText =
-        Math.abs(maxBpm - minBpm) < 0.05
-          ? `${minBpm.toFixed(1)} BPM`
-          : `${minBpm.toFixed(1)}–${maxBpm.toFixed(1)} BPM`;
-      ctx.fillText(tempoText, 6, RULER_H + 14);
-    }
-
-    ctx.restore();
+    drawHeaderStaticPass(ctx, {
+      width,
+      dpr,
+      viewStartBeat: uiStore.viewStartBeat,
+      visibleBeats: uiStore.visibleBeats,
+      totalBeats: uiStore.totalBeats(),
+      hasValidInOut: transportStore.hasValidInOut,
+      inBeat: transportStore.inBeat,
+      outBeat: transportStore.outBeat,
+      loopRange: transportStore.loopRange,
+      compiled: projectStore.snapshot?.compiled ?? null,
+      fallbackBpm: transportStore.currentBpm,
+    });
   }
 
   function drawHeaderPlayhead() {
@@ -470,36 +234,13 @@
       drawHeaderStatic();
     }
 
-    ctx.save();
-    if (headerCacheEl && headerCacheEl.width === pxW && headerCacheEl.height === pxH) {
-      ctx.drawImage(headerCacheEl, 0, 0);
-    } else {
-      ctx.clearRect(0, 0, pxW, pxH);
-    }
-    ctx.scale(dpr, dpr);
-
-    // Playhead cap & vertical line across Ruler + Tempo strip
-    const pxPerBeat = width / uiStore.visibleBeats;
-    const px = beatToX(transportStore.cursorBeat, pxPerBeat);
-    if (px >= -6 && px <= width + 6) {
-      ctx.fillStyle = '#ef4444';
-      ctx.beginPath();
-      ctx.moveTo(px - 5, 0);
-      ctx.lineTo(px + 5, 0);
-      ctx.lineTo(px, 7);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.strokeStyle = '#ef4444';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, HEADER_H);
-      ctx.stroke();
-      ctx.lineWidth = 1;
-    }
-
-    ctx.restore();
+    drawHeaderPlayheadPass(ctx, headerCacheEl, {
+      width,
+      dpr,
+      viewStartBeat: uiStore.viewStartBeat,
+      visibleBeats: uiStore.visibleBeats,
+      cursorBeat: transportStore.cursorBeat,
+    });
   }
 
   function activeDragMoves(): SyncedMoveResult | null {
@@ -615,562 +356,39 @@
       lanesCanvasEl.style.height = `${height}px`;
     }
 
-    const usingGpu = glRenderer !== null;
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    if (usingGpu) {
-      ctx.clearRect(0, 0, width, height);
-    } else {
-      ctx.fillStyle = '#09090b';
-      ctx.fillRect(0, 0, width, height);
-      decks.forEach((_, idx) => {
-        if (idx % 2 === 1) {
-          ctx.fillStyle = '#0d0d10';
-          ctx.fillRect(0, idx * laneH, width, laneH);
-        }
-      });
-    }
-
-    const maxBeats = uiStore.totalBeats();
-    const visBeats = uiStore.visibleBeats;
-    const pxPerBeat = width / visBeats;
-    const viewStart = uiStore.viewStartBeat;
-    const viewEnd = viewStart + visBeats;
-    const clearSel = clearSelection();
-
-    // Vertical grid lines
-    const stepBeats =
-      visBeats <= 4
-        ? 0.25
-        : visBeats <= 16
-          ? 0.5
-          : visBeats <= 32
-            ? 1
-            : visBeats <= 96
-              ? 4
-              : 16;
-    const firstGrid = Math.floor(viewStart / stepBeats) * stepBeats;
-    for (let b = firstGrid; b <= viewEnd; b += stepBeats) {
-      if (b < 0 || b > maxBeats) continue;
-      const x = beatToX(b, pxPerBeat);
-      const isBar = Math.abs(b % 4) < 1e-6;
-      const isPhrase = Math.abs(b % 16) < 1e-6;
-      ctx.strokeStyle = isPhrase ? '#323238' : isBar ? '#222227' : '#18181c';
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-
-    const snap = projectStore.snapshot;
     const specs = visibleSpecs();
-    const activeSingleSpec =
-      projectStore.activeManipulation === 'all' ? null : specs[0] ?? null;
-
-    if (snap) {
-      const songColors = buildSongColorMap(snap.compiled);
-      ctx.font = '10px ui-monospace, monospace';
-      decks.forEach((deckId, idx) => {
-        const y0 = idx * laneH;
-        const clipTop = y0 + CLIP_PAD_Y;
-        const clipH = laneH - CLIP_PAD_Y * 2;
-        const clipBottom = clipTop + clipH;
-
-        // Bottom lane divider
-        ctx.strokeStyle = '#27272a';
-        ctx.beginPath();
-        ctx.moveTo(0, y0 + laneH);
-        ctx.lineTo(width, y0 + laneH);
-        ctx.stroke();
-
-        // Neutral "no-effect" reference line when a specific parameter is selected
-        if (activeSingleSpec) {
-          const defVal =
-            activeSingleSpec.kind === 'echo.time'
-              ? snap.compiled.default_echo_beats
-              : activeSingleSpec.defaultPhysical;
-          const defNorm = activeSingleSpec.toNorm(defVal);
-          const defY = valToY(y0, laneH, defNorm);
-          ctx.save();
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.11)';
-          ctx.setLineDash([4, 4]);
-          ctx.beginPath();
-          ctx.moveTo(0, defY);
-          ctx.lineTo(width, defY);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        const dragMoves = activeDragMoves();
-        const placements = snap.compiled.placements.filter((p) => {
-          const moved = dragMoves?.byId.get(p.id);
-          return moved ? moved.newDeck === deckId : p.deck === deckId;
-        });
-
-        if (placements.length === 0) {
-          ctx.fillStyle = '#52525b';
-          ctx.fillText(
-            `Deck ${deckId} — Empty • Click "+" on the Deck ${deckId} header to import FLAC`,
-            14,
-            y0 + laneH * 0.5 + 3,
-          );
-        }
-
-        for (const p of placements) {
-          const isTrimmed = draggingTrim && draggingTrim.placement.id === p.id;
-          const moved = dragMoves?.byId.get(p.id);
-          const startBeat = isTrimmed
-            ? draggingTrim!.startBeat
-            : moved
-              ? moved.newStartBeat
-              : p.set_start_beat;
-          const durBeats = isTrimmed ? draggingTrim!.durationBeats : p.duration_beats;
-          const cueInBeats = isTrimmed ? draggingTrim!.cueInBeat : p.track_cue_in_beat;
-          const isSelected = selectionStore.isPlacementSelected(p.id);
-
-          // Trim re-expansion ghost outline showing full uncropped recording bounds
-          if (isTrimmed) {
-            const gx0 = beatToX(draggingTrim!.minFullBeat, pxPerBeat);
-            const gx1 = beatToX(draggingTrim!.maxFullBeat, pxPerBeat);
-            if (gx1 > gx0) {
-              ctx.save();
-              ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
-              ctx.setLineDash([5, 4]);
-              ctx.strokeRect(gx0, clipTop + 1, gx1 - gx0, clipH - 2);
-              ctx.restore();
-            }
-          }
-
-          const x0 = beatToX(startBeat, pxPerBeat);
-          const w = durBeats * pxPerBeat;
-          if (x0 + w < 0 || x0 > width) continue;
-
-          const drawX0 = Math.max(0, x0);
-          const drawX1 = Math.min(width, x0 + w);
-          const sc = songColors.get(p.track_id) ?? songColorByIndex(0);
-          if (!usingGpu) {
-            ctx.fillStyle = isSelected ? sc.selectedFill : sc.fill;
-            ctx.fillRect(drawX0, clipTop, drawX1 - drawX0, clipH);
-          }
-          if (x0 <= width && x0 + w >= 0 && w >= 6) {
-            const stripeW = Math.min(3, Math.max(1, drawX1 - drawX0));
-            if (x0 >= -3) {
-              ctx.fillStyle = sc.hex;
-              ctx.fillRect(Math.max(0, x0), clipTop, stripeW, clipH);
-            }
-          }
-          ctx.strokeStyle = sc.hex;
-          ctx.lineWidth = isSelected ? 2 : 1.25;
-          ctx.strokeRect(x0, clipTop, w, clipH);
-          if (isSelected && w > 6 && clipH > 6) {
-            ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
-            ctx.lineWidth = 1;
-            ctx.strokeRect(x0 + 2, clipTop + 2, w - 4, clipH - 4);
-          }
-          ctx.lineWidth = 1;
-
-          const peaks = projectStore.peaksByTrack[p.track_id] ?? [];
-          const asset = snap.compiled.tracks[p.track_id];
-          if (!usingGpu && peaks.length > 0 && w > 0) {
-            const totalTrackBeats =
-              asset && asset.sample_rate > 0
-                ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
-                : durBeats;
-            const downbeatBeats =
-              asset && asset.sample_rate > 0
-                ? (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60
-                : 0;
-            const startFrac = Math.max(
-              0,
-              Math.min(1, (downbeatBeats + cueInBeats) / Math.max(1, totalTrackBeats)),
-            );
-            const endFrac = Math.max(
-              startFrac,
-              Math.min(1, (downbeatBeats + cueInBeats + durBeats) / Math.max(1, totalTrackBeats)),
-            );
-
-            const midY = clipTop + clipH * 0.5;
-            const amp = (clipH - 6) * 0.5;
-            const barStep = 0.5; // 2x horizontal bar density (sub-pixel / retina-native columns)
-            const startPx = Math.max(0, Math.floor((drawX0 - x0) / barStep) * barStep);
-            const endPx = Math.min(w, Math.ceil((drawX1 - x0) / barStep) * barStep);
-            const nPeaks = peaks.length;
-
-            for (let px = startPx; px < endPx; px += barStep) {
-              const frac0 = startFrac + (px / w) * (endFrac - startFrac);
-              const frac1 = startFrac + ((px + barStep) / w) * (endFrac - startFrac);
-              const b0 = Math.min(nPeaks - 1, Math.max(0, Math.floor(frac0 * nPeaks)));
-              const b1 = Math.min(nPeaks, Math.max(b0 + 1, Math.ceil(frac1 * nPeaks)));
-
-              let lowPeak = 0;
-              let mhPeak = 0;
-              let fallbackPeak = 0;
-              for (let bi = b0; bi < b1; bi++) {
-                const bk = peaks[bi];
-                if (bk.low > lowPeak) lowPeak = bk.low;
-                if (bk.mid_high > mhPeak) mhPeak = bk.mid_high;
-                const env = Math.max(Math.abs(bk.max), Math.abs(bk.min));
-                if (env > fallbackPeak) fallbackPeak = env;
-              }
-
-              if (lowPeak === 0 && mhPeak === 0 && fallbackPeak > 0) {
-                mhPeak = fallbackPeak;
-              }
-
-              const lowH = Math.min(amp, lowPeak * amp);
-              const mhH = Math.min(amp, mhPeak * amp);
-
-              if (lowH >= mhH) {
-                const outerH = Math.max(1, lowH * 2);
-                ctx.fillStyle = 'rgba(249, 115, 22, 0.84)'; // Low end (< 250 Hz): warm bass orange
-                ctx.fillRect(x0 + px, midY - outerH * 0.5, barStep, outerH);
-
-                if (mhH > 0.25) {
-                  const innerH = Math.max(1, Math.min(mhH, lowH * 0.72) * 2);
-                  ctx.fillStyle = 'rgba(125, 211, 252, 0.90)'; // Mids & highs (>= 250 Hz): sky cyan
-                  ctx.fillRect(x0 + px, midY - innerH * 0.5, barStep, innerH);
-                }
-              } else {
-                const outerH = Math.max(1, mhH * 2);
-                ctx.fillStyle = 'rgba(56, 189, 248, 0.82)'; // Mids & highs (>= 250 Hz): sky cyan
-                ctx.fillRect(x0 + px, midY - outerH * 0.5, barStep, outerH);
-
-                if (lowH > 0.25) {
-                  const innerH = Math.max(1, Math.min(lowH, mhH * 0.72) * 2);
-                  ctx.fillStyle = 'rgba(251, 146, 60, 0.90)'; // Low end (< 250 Hz): warm bass orange
-                  ctx.fillRect(x0 + px, midY - innerH * 0.5, barStep, innerH);
-                }
-              }
-            }
-          }
-
-          // Zoom-scaled beatmarker ticks on waveform
-          if (w > 0) {
-            const beatMarkerStep = uiStore.currentBeatMarkerStep();
-            const customBeats = asset?.beatgrid.custom_beats_sec;
-
-            const drawTick = (mx: number, isBar: boolean) => {
-              if (mx < drawX0 || mx > drawX1) return;
-              const tickH = isBar ? 6 : 3;
-              ctx.strokeStyle = isBar ? 'rgba(255, 255, 255, 0.18)' : 'rgba(255, 255, 255, 0.09)';
-              ctx.beginPath();
-              ctx.moveTo(mx, clipTop);
-              ctx.lineTo(mx, clipTop + tickH);
-              ctx.moveTo(mx, clipBottom);
-              ctx.lineTo(mx, clipBottom - tickH);
-              ctx.stroke();
-            };
-
-            if (customBeats && customBeats.length > 0 && asset) {
-              const bpm = asset.beatgrid.bpm > 0 ? asset.beatgrid.bpm : 120;
-              const downbeatSec = asset.beatgrid.first_downbeat_sec;
-              const subdivs = beatMarkerStep < 1 ? Math.round(1 / beatMarkerStep) : 1;
-              for (let i = 0; i < customBeats.length; i++) {
-                const t0 = customBeats[i];
-                const sb0 = ((t0 - downbeatSec) * bpm) / 60;
-                if (subdivs === 1) {
-                  if (sb0 < cueInBeats || sb0 > cueInBeats + durBeats) continue;
-                  const beatIdx = Math.round(sb0);
-                  if (Math.abs(beatIdx) % beatMarkerStep !== 0) continue;
-                  const mx = beatToX(startBeat + (sb0 - cueInBeats), pxPerBeat);
-                  drawTick(mx, Math.abs(beatIdx) % 4 === 0);
-                } else {
-                  const tNext = i + 1 < customBeats.length ? customBeats[i + 1] : t0 + 60 / bpm;
-                  const sbNext = ((tNext - downbeatSec) * bpm) / 60;
-                  for (let k = 0; k < subdivs; k++) {
-                    const sb = sb0 + (k / subdivs) * (sbNext - sb0);
-                    if (sb < cueInBeats || sb > cueInBeats + durBeats) continue;
-                    const mx = beatToX(startBeat + (sb - cueInBeats), pxPerBeat);
-                    drawTick(mx, k === 0 && Math.abs(Math.round(sb0)) % 4 === 0);
-                  }
-                }
-              }
-            } else {
-              const firstBeat = Math.ceil(cueInBeats / beatMarkerStep) * beatMarkerStep;
-              for (let b = firstBeat; b <= cueInBeats + durBeats; b += beatMarkerStep) {
-                const mx = beatToX(startBeat + (b - cueInBeats), pxPerBeat);
-                drawTick(mx, Math.abs(b - Math.round(b / 4) * 4) < 1e-4);
-              }
-            }
-          }
-
-          // Clip title pill badge: <song_name> - <artist_name> - <bpm> - <key>
-          const clipPlayBpm =
-            p.sync_mode === 'FreeRun'
-              ? (asset?.beatgrid.bpm ?? evalMixBpmAtBeat(startBeat))
-              : snap.compiled.tempo_mode === 'Manual'
-                ? (snap.compiled.initial_bpm ?? transportStore.currentBpm)
-                : (p.target_bpm ?? evalMixBpmAtBeat(startBeat));
-          const clipInfo = formatDeckClipLabel({
-            trackId: p.track_id,
-            asset,
-            mixBpm: clipPlayBpm,
-            libraryTracks: libraryStore.snapshot.tracks,
-          });
-          const pillX = Math.max(6, x0 + 6);
-          const maxPillW = x0 + w - pillX + 2;
-          if (pillX < x0 + w - 24 && maxPillW > 18) {
-            const prefixText = clipInfo.keyLabel ? `${clipInfo.prefixText} - ` : clipInfo.prefixText;
-            const prefixW = ctx.measureText(prefixText).width;
-            const keyPadX = 5;
-            const keyGap = 2;
-            const keyW = clipInfo.keyLabel ? ctx.measureText(clipInfo.keyLabel).width + keyPadX * 2 : 0;
-            const totalW = 11 + prefixW + (clipInfo.keyLabel ? keyW + keyGap : 0) + 5;
-            const pillW = Math.min(totalW, maxPillW);
-
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(pillX - 3, clipTop + 4, pillW, 15);
-            ctx.clip();
-
-            ctx.fillStyle = 'rgba(9, 9, 11, 0.84)';
-            ctx.fillRect(pillX - 3, clipTop + 4, pillW, 15);
-            ctx.fillStyle = sc.hex;
-            ctx.fillRect(pillX, clipTop + 8, 7, 7);
-            ctx.fillStyle = '#f4f4f5';
-            ctx.fillText(prefixText, pillX + 11, clipTop + 15);
-
-            if (clipInfo.keyLabel) {
-              const keyX = pillX + 11 + prefixW + keyGap;
-              ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
-              ctx.fillRect(keyX, clipTop + 5, keyW, 13);
-              ctx.strokeStyle = 'rgba(52, 211, 153, 0.48)';
-              ctx.lineWidth = 1;
-              ctx.strokeRect(keyX + 0.5, clipTop + 5.5, keyW - 1, 12);
-              ctx.fillStyle = '#34d399';
-              ctx.fillText(clipInfo.keyLabel, keyX + keyPadX, clipTop + 15);
-            }
-
-            ctx.restore();
-          }
-
-          // Active Loop Region Amber Overlay
-          const activeLoop =
-            draggingLoop && draggingLoop.placement.id === p.id
-              ? draggingLoop
-              : selectionStore.loopRegion && selectionStore.loopRegion.placementId === p.id
-                ? selectionStore.loopRegion
-                : null;
-          if (activeLoop && activeLoop.endBeat > activeLoop.startBeat) {
-            const lx0 = Math.max(0, beatToX(activeLoop.startBeat, pxPerBeat));
-            const lx1 = Math.min(width, beatToX(activeLoop.endBeat, pxPerBeat));
-            if (lx1 > lx0) {
-              ctx.fillStyle = 'rgba(245, 158, 11, 0.25)';
-              ctx.fillRect(lx0, clipTop, lx1 - lx0, clipH);
-              ctx.strokeStyle = '#f59e0b';
-              ctx.lineWidth = 2;
-              ctx.strokeRect(lx0, clipTop, lx1 - lx0, clipH);
-              ctx.lineWidth = 1;
-              const loopLbl = `Loop ${(activeLoop.endBeat - activeLoop.startBeat).toFixed(2)}b ×${selectionStore.loopCount}`;
-              ctx.fillStyle = 'rgba(9, 9, 11, 0.82)';
-              ctx.fillRect(lx0 + 3, clipBottom - 18, ctx.measureText(loopLbl).width + 8, 15);
-              ctx.fillStyle = '#fde68a';
-              ctx.fillText(loopLbl, lx0 + 7, clipBottom - 7);
-            }
-          }
-        }
-
-        // Combinable split seam markers (click to rejoin two split parts)
-        if (!dragMoves && !draggingTrim) {
-          for (const seam of collectCombinableSplitSeams(snap.compiled.placements, deckId)) {
-            const sx = beatToX(seam.seamBeat, pxPerBeat);
-            if (sx < -6 || sx > width + 6) continue;
-            const isHovered =
-              hoveredSplitSeam &&
-              hoveredSplitSeam.deckId === deckId &&
-              hoveredSplitSeam.leftId === seam.left.id &&
-              hoveredSplitSeam.rightId === seam.right.id;
-            ctx.save();
-            ctx.strokeStyle = isHovered ? '#fbbf24' : 'rgba(251, 191, 36, 0.55)';
-            ctx.lineWidth = isHovered ? 2 : 1.25;
-            ctx.setLineDash([4, 3]);
-            ctx.beginPath();
-            ctx.moveTo(sx, clipTop + 3);
-            ctx.lineTo(sx, clipBottom - 3);
-            ctx.stroke();
-            ctx.setLineDash([]);
-            ctx.fillStyle = isHovered ? '#fbbf24' : 'rgba(251, 191, 36, 0.78)';
-            ctx.fillRect(sx - 4, clipTop, 8, 3);
-            ctx.fillRect(sx - 4, clipBottom - 3, 8, 3);
-            ctx.restore();
-          }
-        }
-
-        // Draw visible manipulation curves & keyframes
-        for (const spec of specs) {
-          const track = snap.compiled.automations.find((a) => spec.matches(a.target, deckId));
-          if (!track || track.keyframes.length === 0) continue;
-
-          // Connected curve segments only (disconnected points/gaps leave no line and no effect).
-          const activeCurveDrag =
-            draggingKf?.mode === 'curve' &&
-            draggingKf.deckId === deckId &&
-            draggingKf.spec.kind === spec.kind &&
-            draggingKf.hasDragged
-              ? draggingKf
-              : null;
-          const pts = track.keyframes.map((kf) => {
-            const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
-            const curveOverride =
-              activeCurveDrag && activeCurveDrag.left === kf
-                ? curveTypeForTension(activeCurveDrag.tension)
-                : kf.curve;
-            return {
-              curve: curveOverride,
-              beat: isDragged ? draggingKf!.beat : kf.time.beat,
-              value: isDragged ? spec.fromNorm(draggingKf!.norm) : kf.value,
-            };
-          });
-          const yOf = (value: number) => valToY(y0, laneH, spec.toNorm(value));
-          if (activeCurveDrag) {
-            ctx.save();
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-            ctx.lineWidth = 1;
-            ctx.setLineDash([4, 4]);
-            ctx.beginPath();
-            ctx.moveTo(activeCurveDrag.x0, activeCurveDrag.yA);
-            ctx.lineTo(activeCurveDrag.x1, activeCurveDrag.yB);
-            ctx.stroke();
-            ctx.restore();
-          }
-          ctx.strokeStyle = spec.color;
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          for (let i = 0; i + 1 < pts.length; i++) {
-            if (!isSegmentConnected(track, i)) continue;
-            const a = pts[i];
-            const b = pts[i + 1];
-            const xa = beatToX(a.beat, pxPerBeat);
-            const xb = beatToX(b.beat, pxPerBeat);
-            if (Math.max(xa, xb) < 0 || Math.min(xa, xb) > width) continue;
-            ctx.moveTo(xa, yOf(a.value));
-            if (a.curve === 'Step') {
-              ctx.lineTo(xb, yOf(a.value));
-              ctx.lineTo(xb, yOf(b.value));
-              continue;
-            }
-            const steps = Math.min(256, Math.max(1, Math.ceil(Math.abs(xb - xa) / 3)));
-            for (let k = 1; k <= steps; k++) {
-              const u = k / steps;
-              const v = a.value + (b.value - a.value) * curveShape(a.curve, u);
-              ctx.lineTo(xa + (xb - xa) * u, yOf(v));
-            }
-          }
-          ctx.stroke();
-
-          // Keyframe nodes (unconnected points use a hollow ring; connected nodes are solid)
-          for (let ki = 0; ki < track.keyframes.length; ki++) {
-            const kf = track.keyframes[ki];
-            const isDragged = draggingKf?.mode === 'keyframe' && draggingKf.kf === kf;
-            const b = isDragged ? draggingKf!.beat : kf.time.beat;
-            const norm = isDragged ? draggingKf!.norm : spec.toNorm(kf.value);
-            const kx = beatToX(b, pxPerBeat);
-            if (kx < -14 || kx > width + 14) continue;
-            const ky = valToY(y0, laneH, norm);
-
-            const isSelectedKf =
-              uiStore.selectedKeyframe &&
-              kf.origin &&
-              uiStore.selectedKeyframe.origin.byte_start === kf.origin.byte_start &&
-              uiStore.selectedKeyframe.origin.byte_end === kf.origin.byte_end;
-            const isPendingSnap =
-              pendingAnchor?.snapTarget?.kf === kf ||
-              (pendingAnchor &&
-                kf.origin &&
-                pendingAnchor.anchorOrigin.byte_start === kf.origin.byte_start &&
-                pendingAnchor.anchorOrigin.byte_end === kf.origin.byte_end);
-
-            if (isSelectedKf || isDragged || isPendingSnap) {
-              ctx.strokeStyle = '#ffffff';
-              ctx.lineWidth = isPendingSnap ? 2 : 1.5;
-              ctx.beginPath();
-              ctx.arc(kx, ky, isPendingSnap ? 8.5 : 7.5, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.lineWidth = 1;
-            }
-            if (clearSel?.keyframes.has(kf)) {
-              ctx.strokeStyle = '#fb7185';
-              ctx.lineWidth = 2;
-              ctx.beginPath();
-              ctx.arc(kx, ky, 8, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.lineWidth = 1;
-            }
-
-            const unconnected = isKeyframeUnconnected(track, ki);
-            if (unconnected) {
-              ctx.fillStyle = '#18181b';
-              ctx.beginPath();
-              ctx.arc(kx, ky, 5, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.strokeStyle = spec.pointColor;
-              ctx.lineWidth = 2;
-              ctx.stroke();
-              ctx.lineWidth = 1;
-            } else {
-              ctx.fillStyle = spec.pointColor;
-              ctx.beginPath();
-              ctx.arc(kx, ky, 4.5, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.strokeStyle = '#09090b';
-              ctx.stroke();
-            }
-          }
-
-          if (
-            draggingKf?.mode === 'line' &&
-            draggingKf.deckId === deckId &&
-            draggingKf.spec.kind === spec.kind
-          ) {
-            const lx = beatToX(draggingKf.beat, pxPerBeat);
-            const ly = valToY(y0, laneH, draggingKf.norm);
-            ctx.fillStyle = '#ffffff';
-            ctx.beginPath();
-            ctx.arc(lx, ly, 5.5, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-
-        // Dim muted or non-soloed deck lanes
-        const isMuted = transportStore.mutedDecks.includes(deckId);
-        const isDimmedBySolo =
-          transportStore.soloDeck !== null && transportStore.soloDeck !== deckId;
-        if (isMuted || isDimmedBySolo) {
-          ctx.fillStyle = 'rgba(9, 9, 11, 0.56)';
-          ctx.fillRect(0, y0, width, laneH - 1);
-        }
-      });
-    }
-
-    // Dragged songs carry their own effects: ghost all selected songs' effects in sync.
-    const dragMoves = activeDragMoves();
-    if (draggingPlacement?.hasDragged && projectStore.snapshot && dragMoves) {
-      for (const moved of dragMoves.moves) {
-        const p = projectStore.snapshot.compiled.placements.find((x) => x.id === moved.placementId);
-        if (!p) continue;
-        const shift = moved.newStartBeat - p.set_start_beat;
-        const row = Math.max(0, decks.indexOf(moved.newDeck));
-        for (const spec of specs) {
-          for (const track of projectStore.snapshot.compiled.automations) {
-            if (!spec.matches(track.target, p.deck)) continue;
-            for (const kf of track.keyframes) {
-              if (kf.origin?.song !== p.id) continue;
-              const gx = beatToX(kf.time.beat + shift, pxPerBeat);
-              if (gx < -10 || gx > width + 10) continue;
-              const gy = valToY(row * laneH, laneH, spec.toNorm(kf.value));
-              ctx.strokeStyle = spec.pointColor;
-              ctx.lineWidth = 1.5;
-              ctx.beginPath();
-              ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.lineWidth = 1;
-            }
-          }
-        }
-      }
-    }
-
-    ctx.restore();
+    drawLanesPass(ctx, {
+      width,
+      height,
+      dpr,
+      usingGpu: glRenderer !== null,
+      decks,
+      laneH,
+      viewStartBeat: uiStore.viewStartBeat,
+      visibleBeats: uiStore.visibleBeats,
+      totalBeats: uiStore.totalBeats(),
+      beatMarkerStep: uiStore.currentBeatMarkerStep(),
+      compiled: projectStore.snapshot?.compiled ?? null,
+      peaksByTrack: projectStore.peaksByTrack,
+      libraryTracks: libraryStore.snapshot.tracks,
+      specs,
+      activeSingleSpec: projectStore.activeManipulation === 'all' ? null : (specs[0] ?? null),
+      dragMoves: activeDragMoves(),
+      draggingTrim,
+      draggingLoop,
+      draggingKf,
+      draggingPlacement,
+      pendingAnchor,
+      hoveredSplitSeam,
+      clearSel: clearSelection(),
+      selectedKeyframeOrigin: uiStore.selectedKeyframe?.origin ?? null,
+      isPlacementSelected: (id) => selectionStore.isPlacementSelected(id),
+      loopRegion: selectionStore.loopRegion,
+      loopCount: selectionStore.loopCount,
+      soloDeck: transportStore.soloDeck,
+      mutedDecks: transportStore.mutedDecks,
+      currentBpm: transportStore.currentBpm,
+    });
   }
 
   function drawOverlayCanvas() {
@@ -1193,197 +411,29 @@
       overlayCanvasEl.style.height = `${height}px`;
     }
 
-    ctx.save();
-    ctx.clearRect(0, 0, pxW, pxH);
-    ctx.scale(dpr, dpr);
-
-    // Loop range boundaries down the lanes while looping.
-    if (transportStore.loopRange && transportStore.hasValidInOut) {
-      const ppb = width / uiStore.visibleBeats;
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.55)';
-      for (const b of [transportStore.inBeat!, transportStore.outBeat!]) {
-        const x = beatToX(b, ppb);
-        if (x >= -1 && x <= width + 1) ctx.fillRect(Math.round(x) - 0.5, 0, 1, height);
-      }
-    }
-
-    const pxPerBeat = width / uiStore.visibleBeats;
-    const clearSel = clearSelection();
-
-    // Range-clear window and what it will take
-    const win = clearWindow();
-    if (win) {
-      const wx0 = beatToX(win.lo, pxPerBeat);
-      const wx1 = beatToX(win.hi, pxPerBeat);
-      const wy0 = win.firstDeck * laneH;
-      const wy1 = (win.lastDeck + 1) * laneH;
-      ctx.fillStyle = 'rgba(251, 113, 133, 0.10)';
-      ctx.fillRect(wx0, wy0, wx1 - wx0, wy1 - wy0);
-      ctx.save();
-      ctx.strokeStyle = '#fb7185';
-      ctx.setLineDash([5, 4]);
-      ctx.strokeRect(wx0 + 0.5, wy0 + 0.5, Math.max(0, wx1 - wx0 - 1), wy1 - wy0 - 1);
-      ctx.restore();
-      const n = clearSel?.effects ?? 0;
-      const label = n === 0 ? 'No effects wholly inside' : `Clear ${n} effect${n === 1 ? '' : 's'}`;
-      ctx.font = '10px ui-monospace, monospace';
-      const tw = ctx.measureText(label).width + 10;
-      const lx = Math.max(4, Math.min(width - tw - 4, wx0 + 4));
-      ctx.fillStyle = '#1e1e24';
-      ctx.fillRect(lx, wy0 + 4, tw, 17);
-      ctx.strokeStyle = '#fb7185';
-      ctx.strokeRect(lx, wy0 + 4, tw, 17);
-      ctx.fillStyle = '#f4f4f5';
-      ctx.fillText(label, lx + 5, wy0 + 16);
-    }
-
-    // Box selection of songs
-    if (draggingBox?.hasDragged) {
-      const bx0 = beatToX(draggingBox.anchorBeat, pxPerBeat);
-      const left = Math.min(bx0, draggingBox.x);
-      const top = Math.min(draggingBox.anchorY, draggingBox.y);
-      const w = Math.abs(draggingBox.x - bx0);
-      const h = Math.abs(draggingBox.y - draggingBox.anchorY);
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
-      ctx.fillRect(left, top, w, h);
-      ctx.save();
-      ctx.strokeStyle = '#38bdf8';
-      ctx.setLineDash([4, 3]);
-      ctx.strokeRect(left + 0.5, top + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
-      ctx.restore();
-    }
-
-    // Library song about to be inserted after a song (later songs move back)
-    if (dropInsertTarget) {
-      const t = dropInsertTarget;
-      const idx = Math.max(0, decks.indexOf(t.deck));
-      const ex = beatToX(t.set_start_beat + t.duration_beats, pxPerBeat);
-      const sx = beatToX(t.set_start_beat, pxPerBeat);
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.10)';
-      ctx.fillRect(sx, idx * laneH, ex - sx, laneH);
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillRect(ex - 1.5, 0, 3, height);
-      const label = 'Insert after this song · later songs move back';
-      ctx.font = '10px ui-monospace, monospace';
-      const tw = ctx.measureText(label).width + 10;
-      const lx = Math.max(4, Math.min(width - tw - 4, ex + 6));
-      const ly = idx * laneH + 4;
-      ctx.fillStyle = '#1e1e24';
-      ctx.fillRect(lx, ly, tw, 17);
-      ctx.strokeStyle = '#38bdf8';
-      ctx.strokeRect(lx + 0.5, ly + 0.5, tw - 1, 16);
-      ctx.fillStyle = '#f4f4f5';
-      ctx.fillText(label, lx + 5, ly + 12);
-    }
-
-    // Two-click rubber-band line preview from Click 1 to live snapped pointer spot
-    if (pendingAnchor) {
-      const idx = Math.max(0, decks.indexOf(pendingAnchor.deckId));
-      const y0 = idx * laneH;
-      const ax = beatToX(pendingAnchor.anchorBeat, pxPerBeat);
-      const ay = valToY(y0, laneH, pendingAnchor.spec.toNorm(pendingAnchor.anchorValue));
-      const bx = beatToX(pendingAnchor.previewBeat, pxPerBeat);
-      const by = valToY(y0, laneH, pendingAnchor.previewNorm);
-
-      ctx.save();
-      ctx.strokeStyle = pendingAnchor.spec.color;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
-      ctx.stroke();
-
-      // Anchor highlight ring & snapped 2nd point preview
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(ax, ay, 7.5, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.fillStyle = pendingAnchor.spec.pointColor;
-      ctx.beginPath();
-      ctx.arc(bx, by, 5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      const valText = pendingAnchor.snapTarget
-        ? `Connect ${pendingAnchor.anchorBeat.toFixed(2)}b ↔ ${pendingAnchor.snapTarget.kf.time.beat.toFixed(2)}b`
-        : `${pendingAnchor.spec.formatDisplay(pendingAnchor.spec.fromNorm(pendingAnchor.previewNorm))} @ ${pendingAnchor.previewBeat.toFixed(2)}b`;
-      ctx.font = '10px ui-monospace, monospace';
-      const tw = ctx.measureText(valText).width + 10;
-      const tipX = Math.max(4, Math.min(width - tw - 4, bx - tw * 0.5));
-      const tipY = Math.max(y0 + 4, by - 24);
-      ctx.fillStyle = '#1e1e24';
-      ctx.strokeStyle = pendingAnchor.spec.color;
-      ctx.lineWidth = 1;
-      ctx.fillRect(tipX, tipY, tw, 17);
-      ctx.strokeRect(tipX, tipY, tw, 17);
-      ctx.fillStyle = '#f4f4f5';
-      ctx.fillText(valText, tipX + 5, tipY + 12);
-      ctx.restore();
-    }
-
-    // Floating value @ beat or S-curve tension tooltip during active drag
-    if (draggingKf) {
-      const idx = Math.max(0, decks.indexOf(draggingKf.deckId));
-      const y0 = idx * laneH;
-      const curveDrag = draggingKf.mode === 'curve' && draggingKf.hasDragged ? draggingKf : null;
-      const tx = curveDrag ? curveDrag.cursorX : beatToX(draggingKf.beat, pxPerBeat);
-      const ty = curveDrag ? curveDrag.cursorY : valToY(y0, laneH, draggingKf.norm);
-      const valText = curveDrag
-        ? curveDrag.tension <= 1.05
-          ? 'Linear (center)'
-          : `S-Curve ${curveDrag.tension.toFixed(2)}`
-        : `${draggingKf.spec.formatDisplay(draggingKf.spec.fromNorm(draggingKf.norm))} @ ${draggingKf.beat.toFixed(2)}b`;
-      ctx.font = '10px ui-monospace, monospace';
-      const tw = ctx.measureText(valText).width + 10;
-      const bx = Math.max(4, Math.min(width - tw - 4, tx - tw * 0.5));
-      const by = Math.max(y0 + 4, ty - 24);
-      ctx.fillStyle = '#1e1e24';
-      ctx.strokeStyle = draggingKf.spec.color;
-      ctx.fillRect(bx, by, tw, 17);
-      ctx.strokeRect(bx, by, tw, 17);
-      ctx.fillStyle = '#f4f4f5';
-      ctx.fillText(valText, bx + 5, by + 12);
-    }
-
-    // Floating split-seam combine hint on hover
-    if (hoveredSplitSeam && !draggingKf && !draggingTrim && !draggingPlacement && !pendingAnchor) {
-      const idx = decks.indexOf(hoveredSplitSeam.deckId);
-      if (idx >= 0) {
-        const y0 = idx * laneH;
-        const sx = beatToX(hoveredSplitSeam.seamBeat, pxPerBeat);
-        if (sx >= 0 && sx <= width) {
-          const tipText = 'Click to combine split';
-          ctx.font = '10px ui-monospace, monospace';
-          const tw = ctx.measureText(tipText).width + 10;
-          const bx = Math.max(4, Math.min(width - tw - 4, sx - tw * 0.5));
-          const by = y0 + CLIP_PAD_Y + 6;
-          ctx.fillStyle = '#1e1e24';
-          ctx.strokeStyle = '#fbbf24';
-          ctx.fillRect(bx, by, tw, 17);
-          ctx.strokeRect(bx, by, tw, 17);
-          ctx.fillStyle = '#fde68a';
-          ctx.fillText(tipText, bx + 5, by + 12);
-        }
-      }
-    }
-
-    // Playhead vertical line
-    const px = beatToX(transportStore.cursorBeat, pxPerBeat);
-    if (px >= 0 && px <= width) {
-      ctx.strokeStyle = '#ef4444';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, height);
-      ctx.stroke();
-      ctx.lineWidth = 1;
-    }
-
-    ctx.restore();
+    drawOverlayPass(ctx, {
+      width,
+      height,
+      dpr,
+      decks,
+      laneH,
+      viewStartBeat: uiStore.viewStartBeat,
+      visibleBeats: uiStore.visibleBeats,
+      cursorBeat: transportStore.cursorBeat,
+      loopRange: transportStore.loopRange,
+      hasValidInOut: transportStore.hasValidInOut,
+      inBeat: transportStore.inBeat,
+      outBeat: transportStore.outBeat,
+      clearWindow: clearWindow(),
+      clearSel: clearSelection(),
+      draggingBox,
+      dropInsertTarget,
+      pendingAnchor,
+      draggingKf,
+      draggingTrim,
+      draggingPlacement,
+      hoveredSplitSeam,
+    });
   }
 
   function drawAll() {
@@ -1614,13 +664,15 @@
 
   /** What pressing the ruler at (x, y) would grab of the loop range, if anything. */
   function cycleHit(x: number, y: number, pxPerBeat: number): 'in' | 'out' | 'body' | null {
-    if (!transportStore.hasValidInOut) return null;
-    const ix0 = beatToX(transportStore.inBeat!, pxPerBeat);
-    const ix1 = beatToX(transportStore.outBeat!, pxPerBeat);
-    if (Math.abs(x - ix0) <= CYCLE_EDGE_PX) return 'in';
-    if (Math.abs(x - ix1) <= CYCLE_EDGE_PX) return 'out';
-    if (x > ix0 && x < ix1 && y <= CYCLE_BAND_H) return 'body';
-    return null;
+    return hitCycleRange(
+      x,
+      y,
+      transportStore.hasValidInOut,
+      transportStore.inBeat,
+      transportStore.outBeat,
+      uiStore.viewStartBeat,
+      pxPerBeat,
+    );
   }
 
   /** Tutorial mode: names the part of the ruler or tempo line at (x, y). Changes nothing. */
@@ -1655,7 +707,6 @@
     headerCanvasEl.setPointerCapture(e.pointerId);
 
     if (y > RULER_H) {
-      // Master Tempo Strip visualizes auto/song BPM transitions; allow seeking along the beat.
       draggingRuler = { mode: 'scrub' };
       await transportStore.seekToBeat(beat);
       return;
@@ -1695,29 +746,21 @@
       rulerCursor = hit === 'in' || hit === 'out' ? 'ew-resize' : hit === 'body' ? 'grab' : 'pointer';
       return;
     }
-    const snapped = uiStore.snapBeat(raw, e.altKey);
-    const step = uiStore.currentSnapStep() || 0.25;
-    const drag = draggingRuler;
-    if (drag.mode === 'scrub') {
-      transportStore.setCursorPreview(snapped);
-    } else if (drag.mode === 'press') {
-      if (Math.abs(x - drag.x0) > 4) {
-        draggingRuler = { mode: 'inout', anchorBeat: drag.anchorBeat };
-        transportStore.setInOutRange(Math.min(drag.anchorBeat, snapped), Math.max(drag.anchorBeat, snapped));
-      }
-    } else if (drag.mode === 'inout') {
-      transportStore.setInOutRange(Math.min(drag.anchorBeat, snapped), Math.max(drag.anchorBeat, snapped));
-    } else if (drag.mode === 'cycle-edge') {
-      const other = drag.edge === 'in' ? transportStore.outBeat! : transportStore.inBeat!;
-      if (drag.edge === 'in') transportStore.setInOutRange(Math.min(snapped, other - step), other);
-      else transportStore.setInOutRange(other, Math.max(snapped, other + step));
-    } else {
-      if (Math.abs(x - drag.x0) > 3) drag.moved = true;
-      if (!drag.moved) return;
-      const len = drag.out0 - drag.in0;
-      const shift = uiStore.snapBeat(drag.in0 + (raw - drag.grabBeat), e.altKey);
-      const start = Math.max(0, Math.min(uiStore.totalBeats() - len, shift));
-      transportStore.setInOutRange(start, start + len);
+    const { nextDrag, intent } = stepRulerDrag(draggingRuler, {
+      x,
+      rawBeat: raw,
+      snappedBeat: uiStore.snapBeat(raw, e.altKey),
+      step: uiStore.currentSnapStep() || 0.25,
+      totalBeats: uiStore.totalBeats(),
+      inBeat: transportStore.inBeat,
+      outBeat: transportStore.outBeat,
+      snapShift: (b) => uiStore.snapBeat(b, e.altKey),
+    });
+    draggingRuler = nextDrag;
+    if (intent.kind === 'previewCursor') {
+      transportStore.setCursorPreview(intent.beat);
+    } else if (intent.kind === 'setInOut') {
+      transportStore.setInOutRange(intent.inBeat, intent.outBeat);
     }
   }
 
@@ -1728,20 +771,16 @@
     }
     const drag = draggingRuler;
     draggingRuler = null;
-    if (drag.mode === 'scrub') {
-      await transportStore.seekToBeat(transportStore.cursorBeat);
-    } else if (drag.mode === 'press') {
-      await transportStore.seekToBeat(drag.anchorBeat);
-    } else if (drag.mode === 'cycle-move' && !drag.moved) {
-      transportStore.toggleLoop();
-    } else if (drag.mode === 'inout') {
-      if (!transportStore.hasValidInOut) return;
-      // A new range is made to be looped.
-      if (!transportStore.loopRange) await transportStore.setLoop(true);
-      else await transportStore.refreshLoop();
-    } else {
-      await transportStore.refreshLoop();
-    }
+    const intent = finishRulerDrag(
+      drag,
+      transportStore.cursorBeat,
+      transportStore.hasValidInOut,
+      transportStore.loopRange,
+    );
+    if (intent.kind === 'seek') await transportStore.seekToBeat(intent.beat);
+    else if (intent.kind === 'toggleLoop') transportStore.toggleLoop();
+    else if (intent.kind === 'setLoopTrue') await transportStore.setLoop(true);
+    else if (intent.kind === 'refreshLoop') await transportStore.refreshLoop();
   }
 
   function resolvePendingPreview(
@@ -2353,26 +1392,12 @@
     }
 
     if (draggingLoop) {
-      const p = draggingLoop.placement;
-      const pEnd = p.set_start_beat + p.duration_beats;
-      const cur = Math.max(
-        p.set_start_beat,
-        Math.min(pEnd, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey)),
-      );
-      draggingLoop = {
-        ...draggingLoop,
-        startBeat: Math.min(draggingLoop.anchorBeat, cur),
-        endBeat: Math.max(draggingLoop.anchorBeat, cur),
-      };
+      draggingLoop = stepLoopRegionDrag(draggingLoop, uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey));
       return;
     }
 
     if (draggingTrim) {
-      if (!draggingTrim.hasDragged && Math.abs(x - draggingTrim.startX) < 4) {
-        return;
-      }
-      const p = draggingTrim.placement;
-      const asset = projectStore.snapshot?.compiled.tracks[p.track_id];
+      const asset = projectStore.snapshot?.compiled.tracks[draggingTrim.placement.track_id];
       const totalTrackBeats =
         asset && asset.sample_rate > 0
           ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
@@ -2381,25 +1406,14 @@
         asset && asset.sample_rate > 0
           ? (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60
           : 0;
-      const snappedBeat = uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey);
-      if (draggingTrim.side === 'right') {
-        const maxDur = Math.max(0.0625, totalTrackBeats - downbeatBeats - p.track_cue_in_beat);
-        const nextDur = Math.min(maxDur, Math.max(0.0625, snappedBeat - p.set_start_beat));
-        draggingTrim = { ...draggingTrim, durationBeats: nextDur, hasDragged: true };
-      } else {
-        const endBeat = p.set_start_beat + p.duration_beats;
-        const clampedStart = Math.max(0, Math.min(endBeat - 0.0625, snappedBeat));
-        const delta = clampedStart - p.set_start_beat;
-        const nextCue = Math.max(-downbeatBeats, p.track_cue_in_beat + delta);
-        const actualDelta = nextCue - p.track_cue_in_beat;
-        draggingTrim = {
-          ...draggingTrim,
-          startBeat: p.set_start_beat + actualDelta,
-          cueInBeat: nextCue,
-          durationBeats: p.duration_beats - actualDelta,
-          hasDragged: true,
-        };
-      }
+      const next = stepTrimDrag(
+        draggingTrim,
+        x,
+        uiStore.snapBeat(xToBeat(x, pxPerBeat), e.altKey),
+        totalTrackBeats,
+        downbeatBeats,
+      );
+      if (next) draggingTrim = next;
       return;
     }
 
@@ -2808,17 +1822,14 @@
   /** The song clip at (x, y) in lanes-canvas pixels, if any. */
   function placementAt(x: number, y: number, pxPerBeat: number): TrackPlacement | null {
     if (!projectStore.snapshot) return null;
-    const decks = projectStore.snapshot.compiled.decks;
-    const laneH = uiStore.laneHeight;
-    const idx = Math.floor(y / laneH);
-    if (idx < 0 || idx >= decks.length) return null;
-    if (y < idx * laneH + CLIP_PAD_Y || y > (idx + 1) * laneH - CLIP_PAD_Y) return null;
-    return (
-      projectStore.snapshot.compiled.placements.find((p) => {
-        if (p.deck !== decks[idx]) return false;
-        const x0 = beatToX(p.set_start_beat, pxPerBeat);
-        return x >= x0 && x <= x0 + p.duration_beats * pxPerBeat;
-      }) ?? null
+    return placementHitAt(
+      x,
+      y,
+      projectStore.snapshot.compiled.placements,
+      projectStore.snapshot.compiled.decks,
+      uiStore.laneHeight,
+      uiStore.viewStartBeat,
+      pxPerBeat,
     );
   }
 

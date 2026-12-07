@@ -5,6 +5,15 @@ import { FLAC_FILTER, MIX_FILTER, SETLIST_FILTER } from '../src/lib/dialogFilter
 import { barsLabel, bpmLabel, clock, fmtBars, formatDuration } from '../src/lib/format.ts';
 import { parseNumberField } from '../src/lib/numberField.ts';
 import {
+  finishRulerDrag,
+  hitCycleRange,
+  placementHitAt,
+  rulerGridStep,
+  stepLoopRegionDrag,
+  stepRulerDrag,
+  stepTrimDrag,
+} from '../src/lib/timeline/gestures.ts';
+import {
   beatToX,
   distToCurve,
   evalMixBpmAtBeat,
@@ -1189,4 +1198,74 @@ test('timeline geometry transforms coordinates, measures curve distance, and eva
     ),
     124,
   );
+});
+
+test('timeline gesture state transitions compute ruler intents, trim bounds, and hit tests cleanly', () => {
+  assert.equal(rulerGridStep(2), 0.25);
+  assert.equal(rulerGridStep(24), 1);
+  assert.equal(rulerGridStep(128), 16);
+
+  // Cycle range hit testing & ruler state transitions
+  assert.equal(hitCycleRange(100, 4, true, 10, 20, 0, 10), 'in');
+  assert.equal(hitCycleRange(200, 4, true, 10, 20, 0, 10), 'out');
+  assert.equal(hitCycleRange(150, 4, true, 10, 20, 0, 10), 'body');
+  assert.equal(hitCycleRange(150, 20, true, 10, 20, 0, 10), null);
+
+  const pressStart = { mode: 'press' as const, anchorBeat: 8, x0: 80 };
+  const pressMoved = stepRulerDrag(pressStart, {
+    x: 120,
+    rawBeat: 12,
+    snappedBeat: 12,
+    step: 1,
+    totalBeats: 128,
+    inBeat: null,
+    outBeat: null,
+    snapShift: (b) => b,
+  });
+  assert.deepEqual(pressMoved.nextDrag, { mode: 'inout', anchorBeat: 8 });
+  assert.deepEqual(pressMoved.intent, { kind: 'setInOut', inBeat: 8, outBeat: 12 });
+  assert.deepEqual(finishRulerDrag(pressStart, 8, false, false), { kind: 'seek', beat: 8 });
+  assert.deepEqual(finishRulerDrag(pressMoved.nextDrag, 12, true, false), { kind: 'setLoopTrue' });
+
+  const placement = {
+    id: 1,
+    track_id: 'song',
+    deck: 'A',
+    set_start_beat: 16,
+    track_cue_in_beat: 4,
+    duration_beats: 32,
+    target_bpm: null,
+    pitch_mode: 'KeyLock' as const,
+    sync_mode: 'Beatmatched' as const,
+    gain_trim_db: 0,
+    origin: null,
+  };
+  assert.equal(placementHitAt(200, 50, [placement], ['A', 'B'], 100, 0, 10)?.id, 1);
+  assert.equal(placementHitAt(200, 2, [placement], ['A', 'B'], 100, 0, 10), null);
+
+  const trimmedRight = stepTrimDrag(
+    {
+      placement,
+      side: 'right',
+      startBeat: 16,
+      cueInBeat: 4,
+      durationBeats: 32,
+      minFullBeat: 12,
+      maxFullBeat: 60,
+      startX: 480,
+      hasDragged: false,
+      combineSeam: null,
+    },
+    520,
+    52,
+    64,
+    0,
+  );
+  assert.equal(trimmedRight?.durationBeats, 36);
+
+  const looped = stepLoopRegionDrag(
+    { placement, anchorBeat: 24, startBeat: 24, endBeat: 24 },
+    10,
+  );
+  assert.deepEqual({ startBeat: looped.startBeat, endBeat: looped.endBeat }, { startBeat: 16, endBeat: 24 });
 });
