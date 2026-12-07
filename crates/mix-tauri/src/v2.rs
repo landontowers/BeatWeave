@@ -1041,12 +1041,48 @@ pub(crate) fn setlist_preview_impl(v2: &V2State, app: &dyn AppAccess) -> Result<
     Ok(out.to_string_lossy().into_owned())
 }
 
+struct ArtGate {
+    state: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl ArtGate {
+    const fn new() -> Self {
+        Self { state: std::sync::Mutex::new(2), cv: std::sync::Condvar::new() }
+    }
+
+    fn acquire(&self) -> ArtPermit<'_> {
+        let mut avail = self.state.relock();
+        while *avail == 0 {
+            avail = match self.cv.wait(avail) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+        }
+        *avail -= 1;
+        ArtPermit(self)
+    }
+}
+
+struct ArtPermit<'a>(&'a ArtGate);
+
+impl Drop for ArtPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.state.relock();
+        *avail += 1;
+        self.0.cv.notify_one();
+    }
+}
+
+static ART_GATE: ArtGate = ArtGate::new();
+
 /// A song's album art as a small JPEG `data:` URL, or `None` when it has none. `hash` is the
 /// song's fingerprint and `path` its file. Made once, then read from the analysis cache.
 #[tauri::command]
 pub async fn song_art(app: State<'_, AppState>, hash: String, path: String) -> Result<Option<String>, String> {
     let cache = app.cache_dir();
     crate::spawn_command(move || {
+        let _permit = ART_GATE.acquire();
         mix_engine::song_thumbnail_url(&cache, &hash, Path::new(&path)).map_err(|e| e.to_string())
     })
     .await
@@ -1056,8 +1092,11 @@ pub async fn song_art(app: State<'_, AppState>, hash: String, path: String) -> R
 #[tauri::command]
 pub async fn song_cover(app: State<'_, AppState>, hash: String, path: String) -> Result<Option<String>, String> {
     let cache = app.cache_dir();
-    crate::spawn_command(move || mix_engine::song_cover_url(&cache, &hash, Path::new(&path)).map_err(|e| e.to_string()))
-        .await
+    crate::spawn_command(move || {
+        let _permit = ART_GATE.acquire();
+        mix_engine::song_cover_url(&cache, &hash, Path::new(&path)).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Opens transition `joint` (0 = first song into the second) in a working mix and returns its

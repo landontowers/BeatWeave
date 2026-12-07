@@ -48,12 +48,15 @@ impl StemCache {
         Ok(Self { stems_root })
     }
 
-    pub fn entry_dir(&self, content_hash: &str) -> PathBuf {
-        self.stems_root.join(content_hash)
+    pub fn entry_dir(&self, content_hash: &str) -> Result<PathBuf> {
+        if content_hash.len() != 64 || !content_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StemsError::InvalidAudio(format!("invalid stem content hash `{content_hash}`")));
+        }
+        Ok(self.stems_root.join(content_hash))
     }
 
     pub fn get_cached(&self, content_hash: &str) -> Option<CachedStems> {
-        let dir = self.entry_dir(content_hash);
+        let dir = self.entry_dir(content_hash).ok()?;
         let meta_path = dir.join("stems.json");
         let raw = std::fs::read_to_string(&meta_path).ok()?;
         let metadata: CachedStemMetadata = serde_json::from_str(&raw).ok()?;
@@ -101,7 +104,7 @@ impl StemCache {
 
         on_progress(StemSplitProgress::EncodingStems);
 
-        let dir = self.entry_dir(content_hash);
+        let dir = self.entry_dir(content_hash)?;
         let tmp_dir = self.stems_root.join(format!("{content_hash}.tmp"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir)?;
@@ -143,15 +146,19 @@ mod tests {
     fn stem_cache_rejects_incomplete_or_mismatched_entries() {
         let dir = tempfile::Builder::new().prefix("djmix-stem-cache-").tempdir().unwrap();
         let cache = StemCache::new(dir.path()).unwrap();
+        let valid_hash = "0".repeat(64);
+        assert!(cache.entry_dir("abc123").is_err());
+        assert!(cache.entry_dir("../escape").is_err());
         assert!(cache.get_cached("abc123").is_none());
+        assert!(cache.get_cached(&valid_hash).is_none());
 
-        let entry = cache.entry_dir("abc123");
+        let entry = cache.entry_dir(&valid_hash).unwrap();
         std::fs::create_dir_all(&entry).unwrap();
         std::fs::write(
             entry.join("stems.json"),
             r#"{"content_hash":"other","model":"htdemucs","provider":"Vulkan","sample_rate":44100,"frames":100,"elapsed_ms":10}"#,
         )
         .unwrap();
-        assert!(cache.get_cached("abc123").is_none());
+        assert!(cache.get_cached(&valid_hash).is_none());
     }
 }

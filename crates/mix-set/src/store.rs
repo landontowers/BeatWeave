@@ -226,7 +226,7 @@ impl TransitionStore {
         if self.dir.as_os_str().is_empty() {
             return Ok(());
         }
-        if !t.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        if !crate::transition::is_valid_id(&t.id) {
             return Err(SetError::Invalid(format!("transition id `{}` is not usable as a file name", t.id)));
         }
         std::fs::create_dir_all(&self.dir)?;

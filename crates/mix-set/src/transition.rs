@@ -150,6 +150,11 @@ pub struct Transition {
     pub clips: Vec<Clip>,
 }
 
+/// Whether `id` is safe for use as a `.trans` filename (`[A-Za-z0-9_-]+`).
+pub(crate) fn is_valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// A new, practically unique transition id (`tr_` and 12 hex digits).
 pub fn new_transition_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -293,9 +298,13 @@ impl Transition {
                 ));
             }
         };
+        let id = text::want_string(src, &props, "id")?
+            .ok_or_else(|| SetError::at(src, at, "`transition` needs `id`".into()))?;
+        if !is_valid_id(&id) {
+            return Err(SetError::at(src, at, format!("invalid transition id `{id}`")));
+        }
         Ok(Transition {
-            id: text::want_string(src, &props, "id")?
-                .ok_or_else(|| SetError::at(src, at, "`transition` needs `id`".into()))?,
+            id,
             name,
             revision: text::want_number(src, &props, "revision")?.unwrap_or(1.0).max(1.0) as u32,
             is_default: text::want_bool(src, &props, "default")?.unwrap_or(false),
@@ -543,6 +552,9 @@ pub(crate) mod tests {
         let mut t = sample("tr_1", "a", "b");
         t.to_effects.push("set fader = 50% at 20b".into());
         assert_eq!(t.problems().len(), 1, "an effect past the end of the transition");
+
+        let evil = sample("tr_bad", "a", "b").to_text().replace("\"tr_bad\"", "\"../evil\"");
+        assert!(matches!(Transition::parse(&evil), Err(SetError::Syntax { .. })));
     }
 
     #[test]
