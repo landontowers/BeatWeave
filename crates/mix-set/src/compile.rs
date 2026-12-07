@@ -525,7 +525,7 @@ fn write_script(
             JointKind::Auto => t.name.clone(),
             JointKind::Fallback => format!("{} (in place of a saved transition that does not fit)", t.name),
         };
-        out.push_str(&format!("\n  # {label}\n  at {} {{\n", fmt_beats(joint.at_beat)));
+        out.push_str(&format!("\n  # {}\n  at {} {{\n", mix_dsl::lexer::one_line(&label), fmt_beats(joint.at_beat)));
         let mut emit = |stmt: String| out.push_str(&format!("    {stmt}\n"));
 
         let (bpm_from, bpm_to) = (body_bpm(j), body_bpm(j + 1));
@@ -618,6 +618,24 @@ pub(crate) mod tests {
     fn compiles_in_v1(script: &str) -> mix_types::CompiledMix {
         let ast = parse_script(script).unwrap_or_else(|e| panic!("{e}\n{script}"));
         compile_script(&ast, &HashMap::new()).unwrap_or_else(|e| panic!("{e}\n{script}"))
+    }
+
+    #[test]
+    fn names_cannot_break_out_of_comments_into_the_script() {
+        let songs = library(256.0);
+        let evil = "x\ntemplate boom() { apply boom() }\ntimeline { apply boom() }\n#";
+        let mut t = sample("tr_ab", "a", "b");
+        t.name = evil.to_string();
+        let store = TransitionStore::in_memory(vec![t]);
+        let mut set = setlist("ab");
+        set.name = evil.to_string();
+        let compiled = compile_setlist(&set, &store, &songs).unwrap();
+        assert!(!compiled.script.lines().any(|l| l.trim_start().starts_with("template")), "{}", compiled.script);
+        compiles_in_v1(&compiled.script);
+        // And the setlist file keeps the name, on one line.
+        let text = set.to_text();
+        assert_eq!(Setlist::parse(&text).unwrap().name, evil);
+        assert!(!text.lines().any(|l| l.starts_with("template")), "{text}");
     }
 
     #[test]

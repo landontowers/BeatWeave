@@ -158,46 +158,57 @@ pub fn decode_flac_stereo(path: &Path) -> Result<DecodedFlac, MixError> {
 
     let scale = 1.0 / (1_u64 << (si.bits_per_sample.saturating_sub(1))) as f64;
     let channels = si.channels as usize;
-    let est_frames = si.samples.unwrap_or(0) as usize;
-    let mut left = Vec::with_capacity(est_frames);
-    let mut right = Vec::with_capacity(est_frames);
-
-    if channels == 1 {
-        for sample in reader.samples() {
-            let s = sample.map_err(|e| MixError::DspProcess(format!("FLAC decode error: {e}")))?;
-            let v = s as f64 * scale;
-            left.push(v);
-            right.push(v);
-        }
-    } else if channels >= 2 {
-        let mut samples_iter = reader.samples();
-        loop {
-            let Some(first) = samples_iter.next() else {
-                break;
-            };
-            let l = first.map_err(|e| MixError::DspProcess(format!("FLAC decode error: {e}")))?;
-            let r = samples_iter
-                .next()
-                .ok_or_else(|| MixError::DspProcess("truncated stereo frame in FLAC".into()))?
-                .map_err(|e| MixError::DspProcess(format!("FLAC decode error: {e}")))?;
-
-            // Skip extra channels if surround
-            for _ in 2..channels {
-                let _ = samples_iter
-                    .next()
-                    .transpose()
-                    .map_err(|e| MixError::DspProcess(format!("FLAC decode error: {e}")))?;
-            }
-
-            left.push(l as f64 * scale);
-            right.push(r as f64 * scale);
-        }
-    } else {
+    if channels == 0 {
         return Err(MixError::DspInit("FLAC has 0 channels".into()));
+    }
+    // Files come from anywhere: a tiny file can claim hours of audio (silence compresses to
+    // almost nothing), so neither the header nor the decode is trusted past these limits.
+    let max_frames = u64::from(si.sample_rate.max(1)) * MAX_DECODE_SECONDS;
+    let declared = si.samples.unwrap_or(0);
+    if declared > max_frames {
+        return Err(MixError::DspInit(format!(
+            "{} is longer than {} hours, which is not supported",
+            path.display(),
+            MAX_DECODE_SECONDS / 3600
+        )));
+    }
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).max(1);
+    let raw_bytes = declared * channels as u64 * u64::from(si.bits_per_sample.div_ceil(8));
+    if raw_bytes > LARGE_RAW_BYTES && raw_bytes / file_len > MAX_EXPANSION {
+        return Err(MixError::DspInit(format!(
+            "{} claims far more audio than its size can hold, so it is not read",
+            path.display()
+        )));
+    }
+    let mut left = Vec::with_capacity(declared as usize);
+    let mut right = Vec::with_capacity(declared as usize);
+
+    // Whole blocks at a time (claxon's per-sample iterator is several times slower).
+    let decode_err = |e: claxon::Error| MixError::DspProcess(format!("FLAC decode error: {e}"));
+    let mut blocks = reader.blocks();
+    let mut buffer = Vec::new();
+    while let Some(block) = blocks.read_next_or_eof(buffer).map_err(decode_err)? {
+        let l = block.channel(0);
+        let r = if channels >= 2 { block.channel(1) } else { l };
+        left.extend(l.iter().map(|&v| f64::from(v) * scale));
+        right.extend(r.iter().map(|&v| f64::from(v) * scale));
+        if left.len() as u64 > max_frames {
+            return Err(MixError::DspInit(format!("{} decodes to more audio than its header says", path.display())));
+        }
+        buffer = block.into_buffer();
     }
 
     Ok(DecodedFlac { info, left, right })
 }
+
+/// The longest file decoded whole, in seconds.
+const MAX_DECODE_SECONDS: u64 = 4 * 3600;
+/// How many times its own size a large file's audio may be, decoded. Real FLAC is about 2:1,
+/// and even quiet music stays far below this; a file over it is mostly declared silence. Small
+/// files are exempt (a short silent clip is harmless, and compresses just as far).
+const MAX_EXPANSION: u64 = 100;
+/// Decoded sizes above this are large enough for [`MAX_EXPANSION`] to apply.
+const LARGE_RAW_BYTES: u64 = 256 << 20;
 
 /// Encodes stereo `f64` samples (`[-1.0, 1.0]`) to a 24-bit lossless FLAC file.
 pub fn encode_flac_24bit(
@@ -252,6 +263,24 @@ impl FlacEncoder {
     }
 }
 
+/// Creates a new, uniquely named, empty `.part` file beside `path` for an encoder to write, with
+/// `create_new` (O_EXCL), so a link planted at a predictable name is never written through.
+fn reserve_part_file(path: &Path) -> Result<std::path::PathBuf, MixError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}-{n}.part", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(_) => return Ok(tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Encodes audio made block by block as 24-bit FLAC with libFLAC (the reference encoder, at
 /// its default level 5). `next` appends the next block's samples to the two channels and returns
 /// `false` when there are no more. `total_samples`, when known, adds a seek table (a point every
@@ -270,7 +299,7 @@ pub fn encode_flac_24bit_streaming(
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("flac.part");
+    let tmp = reserve_part_file(path)?;
     let tmp_c = {
         use std::os::unix::ffi::OsStrExt;
         std::ffi::CString::new(tmp.as_os_str().as_bytes()).map_err(|e| fail("path", e.to_string()))?
@@ -524,7 +553,8 @@ mod tests {
         assert_eq!((back.info.bits_per_sample, back.left.len()), (24, n));
         let worst = back.left.iter().zip(&left).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         assert!(worst < 1.0 / 8_000_000.0, "off by {worst}");
-        assert!(!dir.join("streamed.flac.part").exists());
+        let parts = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part"));
+        assert_eq!(parts.count(), 0, "no .part file is left behind");
 
         // An error from the source stops the encode and leaves no file.
         let failed = encode_flac_24bit_streaming(&dir.join("failed.flac"), 44_100, None, |_, _| {

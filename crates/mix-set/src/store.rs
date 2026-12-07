@@ -234,9 +234,7 @@ impl TransitionStore {
         }
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path_of(&t.id);
-        let tmp = path.with_extension("trans.tmp");
-        std::fs::write(&tmp, t.to_text())?;
-        std::fs::rename(&tmp, &path)?;
+        mix_types::write_replace(&path, t.to_text())?;
         Ok(())
     }
 }

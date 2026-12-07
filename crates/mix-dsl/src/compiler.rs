@@ -7,6 +7,9 @@ use mix_types::{
     TempoMode, TempoSegment, TimelineTime, TrackAsset, TrackPlacement, TracklistMarker,
 };
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::ast::*;
 use crate::error::DslError;
 use crate::lexer::Span;
@@ -18,7 +21,19 @@ struct EvalContext {
     template_call_id: Option<NodeId>,
     /// Set while compiling a song's own effects (inside its `play` block).
     song: Option<SongScope>,
+    /// The templates being applied, outermost first: one may not apply itself.
+    templates: Vec<String>,
+    /// Statements left to compile, shared by the whole compile: templates applying templates
+    /// can multiply a small file into billions of statements, so the total is capped.
+    budget: Rc<Cell<u64>>,
 }
+
+/// How deeply templates may apply templates.
+const MAX_TEMPLATE_DEPTH: usize = 16;
+/// How many statements one compile may expand to, templates included (each pass counts).
+const MAX_EXPANDED_STATEMENTS: u64 = 2_000_000;
+/// How deeply a value may refer to other values (template parameters naming each other).
+const MAX_EVAL_DEPTH: u32 = 256;
 
 #[derive(Debug, Clone)]
 struct SongScope {
@@ -29,6 +44,29 @@ struct SongScope {
 }
 
 impl EvalContext {
+    fn new() -> Self {
+        EvalContext {
+            vars: HashMap::new(),
+            anchor_beat: 0.0,
+            template_call_id: None,
+            song: None,
+            templates: Vec::new(),
+            budget: Rc::new(Cell::new(MAX_EXPANDED_STATEMENTS)),
+        }
+    }
+
+    /// Counts one statement against the compile's budget.
+    fn spend(&self, span: Span) -> Result<(), DslError> {
+        let left = self.budget.get();
+        if left == 0 {
+            return Err(compile_error(
+                span,
+                "the script expands to too many statements (templates applying templates?)",
+            ));
+        }
+        self.budget.set(left - 1);
+        Ok(())
+    }
     fn origin(&self, stmt: &Spanned<TimelineStmt>, node_id: NodeId, start: usize, end: usize) -> AstOrigin {
         AstOrigin {
             node_id,
@@ -40,6 +78,19 @@ impl EvalContext {
         }
     }
 }
+
+/// `expr`'s value, refused unless it is finite and within `lo..=hi`.
+fn eval_within(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>, lo: f64, hi: f64, what: &str) -> Result<f64, DslError> {
+    let v = eval_number(expr, vars)?;
+    if v.is_finite() && (lo..=hi).contains(&v) {
+        Ok(v)
+    } else {
+        Err(compile_error(expr.span, format!("{what} must be from {lo} to {hi}, not {v}")))
+    }
+}
+
+/// Longest a placement may start or last, in beats (a day at 300 BPM is 432 000).
+const MAX_BEATS: f64 = 1_000_000.0;
 
 fn compile_error(span: Span, msg: impl Into<String>) -> DslError {
     DslError::Compile {
@@ -70,16 +121,18 @@ pub fn compile_script(
                 for a in assigns {
                     match a.key.as_str() {
                         "sample_rate" => {
-                            mix.sample_rate = eval_number(&a.value, &HashMap::new())? as u32;
+                            mix.sample_rate =
+                                eval_within(&a.value, &HashMap::new(), 8_000.0, 384_000.0, "sample_rate")?.round() as u32;
                         }
                         "target_lufs" => {
-                            mix.target_lufs = eval_number(&a.value, &HashMap::new())?;
+                            mix.target_lufs = eval_within(&a.value, &HashMap::new(), -70.0, 0.0, "target_lufs")?;
                         }
                         "true_peak_ceiling" => {
-                            mix.true_peak_ceiling_db = eval_number(&a.value, &HashMap::new())?;
+                            mix.true_peak_ceiling_db =
+                                eval_within(&a.value, &HashMap::new(), -24.0, 0.0, "true_peak_ceiling")?;
                         }
                         "initial_bpm" => {
-                            initial_bpm = eval_number(&a.value, &HashMap::new())?;
+                            initial_bpm = eval_within(&a.value, &HashMap::new(), 20.0, 400.0, "initial_bpm")?;
                         }
                         "tempo_mode" => {
                             if let Expr::Ident(m) = &a.value.node {
@@ -264,7 +317,7 @@ pub fn compile_script(
         for prop in &t.props {
             match prop.key.as_str() {
                 "bpm" => {
-                    let bpm = eval_number(&prop.value, &HashMap::new())?;
+                    let bpm = eval_within(&prop.value, &HashMap::new(), 20.0, 400.0, "a track's bpm")?;
                     if (bpm - asset.beatgrid.bpm).abs() > 1e-4 {
                         asset.beatgrid.custom_beats_sec = None;
                     }
@@ -305,12 +358,7 @@ pub fn compile_script(
     mix.initial_bpm = initial_bpm;
 
     // Pass 1: Flatten timeline statements & extract TempoMap ramps
-    let base_ctx = EvalContext {
-        vars: HashMap::new(),
-        anchor_beat: 0.0,
-        template_call_id: None,
-        song: None,
-    };
+    let base_ctx = EvalContext::new();
 
     let mut tempo_ramps: Vec<(f64, f64, f64, f64, TempoCurveKind)> = Vec::new();
     collect_tempo_ramps(
@@ -494,6 +542,7 @@ fn collect_tempo_ramps(
 ) -> Result<(), DslError> {
     let temp_tm = TempoMap::constant(initial_bpm);
     for stmt in stmts {
+        ctx.spend(stmt.span)?;
         match &stmt.node {
             TimelineStmt::At(at_blk) => {
                 let b = eval_time_beat(&at_blk.at, ctx, &temp_tm)?;
@@ -502,6 +551,8 @@ fn collect_tempo_ramps(
                     anchor_beat: b,
                     template_call_id: ctx.template_call_id,
                     song: ctx.song.clone(),
+                    templates: ctx.templates.clone(),
+                    budget: ctx.budget.clone(),
                 };
                 let refs: Vec<&Spanned<TimelineStmt>> = at_blk.body.iter().collect();
                 collect_tempo_ramps(&refs, templates, &sub_ctx, initial_bpm, out)?;
@@ -532,7 +583,7 @@ fn collect_tempo_ramps(
             }
             TimelineStmt::ApplyTemplate(app) => {
                 if let Some(tpl) = templates.get(&app.template_name) {
-                    let sub_ctx = bind_template_args(tpl, app, ctx, stmt.id)?;
+                    let sub_ctx = bind_template_args(tpl, app, ctx, stmt.id, stmt.span)?;
                     let refs: Vec<&Spanned<TimelineStmt>> = tpl.body.iter().collect();
                     collect_tempo_ramps(&refs, templates, &sub_ctx, initial_bpm, out)?;
                 }
@@ -601,6 +652,7 @@ fn compile_stmt(
     mix: &mut CompiledMix,
     auto_map: &mut HashMap<ParamTarget, AutomationTrack>,
 ) -> Result<(), DslError> {
+    ctx.spend(stmt.span)?;
     match &stmt.node {
         TimelineStmt::At(at_blk) => {
             let b = eval_time_beat(&at_blk.at, ctx, &mix.tempo_map)?;
@@ -609,6 +661,8 @@ fn compile_stmt(
                 anchor_beat: b,
                 template_call_id: ctx.template_call_id,
                 song: ctx.song.clone(),
+                templates: ctx.templates.clone(),
+                budget: ctx.budget.clone(),
             };
             for s in &at_blk.body {
                 compile_stmt(
@@ -650,9 +704,15 @@ fn compile_stmt(
                 match prop.key.as_str() {
                     "cue_in" => {
                         cue_in_beat = eval_expr_as_beats(&prop.value, &ctx.vars)?;
+                        if !(cue_in_beat.is_finite() && cue_in_beat.abs() <= MAX_BEATS) {
+                            return Err(compile_error(prop.value.span, "cue_in is out of range"));
+                        }
                     }
                     "duration" => {
                         duration_beats = eval_expr_as_beats(&prop.value, &ctx.vars)?;
+                        if !(duration_beats.is_finite() && duration_beats.abs() <= MAX_BEATS) {
+                            return Err(compile_error(prop.value.span, "duration is out of range"));
+                        }
                     }
                     "target_bpm" => {
                         let bpm = eval_number(&prop.value, &ctx.vars)?.clamp(40.0, 240.0);
@@ -705,6 +765,8 @@ fn compile_stmt(
                     deck: play.deck.clone(),
                     zero_beat,
                 }),
+                templates: ctx.templates.clone(),
+                budget: ctx.budget.clone(),
             };
             for s in &play.effects {
                 compile_stmt(
@@ -911,7 +973,7 @@ fn compile_stmt(
                     end: stmt.span.end,
                     msg: format!("unknown template '{}'", app.template_name),
                 })?;
-            let sub_ctx = bind_template_args(tpl, app, ctx, stmt.id)?;
+            let sub_ctx = bind_template_args(tpl, app, ctx, stmt.id, stmt.span)?;
             for s in &tpl.body {
                 compile_stmt(
                     s,
@@ -993,21 +1055,46 @@ fn bind_template_args(
     app: &ApplyTemplateStmt,
     parent_ctx: &EvalContext,
     call_id: NodeId,
+    span: Span,
 ) -> Result<EvalContext, DslError> {
+    if parent_ctx.templates.iter().any(|t| *t == app.template_name) {
+        return Err(compile_error(span, &format!("template '{}' applies itself", app.template_name)));
+    }
+    if parent_ctx.templates.len() >= MAX_TEMPLATE_DEPTH {
+        return Err(compile_error(
+            span,
+            &format!("templates apply templates more than {MAX_TEMPLATE_DEPTH} deep"),
+        ));
+    }
+    // Arguments mean what they mean where the template is applied: resolved in the caller's
+    // scope before the template's own names exist (so `apply t(bars = bars)` passes the caller's
+    // `bars`, and can't refer to itself).
+    let mut args = Vec::with_capacity(app.args.len());
+    for arg in &app.args {
+        let value = match &arg.value.node {
+            Expr::Number(..) | Expr::StringLit(_) => arg.value.node.clone(),
+            // A name: the caller's value for it, or the name itself (a deck, a curve, a mode).
+            Expr::Ident(name) => parent_ctx.vars.get(name).cloned().unwrap_or_else(|| arg.value.node.clone()),
+            _ => Expr::Number(eval_number(&arg.value, &parent_ctx.vars)?, Unit::None),
+        };
+        args.push((arg.name.clone(), value));
+    }
     let mut vars = parent_ctx.vars.clone();
     for p in &tpl.params {
         if let Some(def) = &p.default {
             vars.insert(p.name.clone(), def.node.clone());
         }
     }
-    for arg in &app.args {
-        vars.insert(arg.name.clone(), arg.value.node.clone());
-    }
+    vars.extend(args);
+    let mut templates = parent_ctx.templates.clone();
+    templates.push(app.template_name.clone());
     Ok(EvalContext {
         vars,
         anchor_beat: parent_ctx.anchor_beat,
         template_call_id: Some(call_id),
         song: parent_ctx.song.clone(),
+        templates,
+        budget: parent_ctx.budget.clone(),
     })
 }
 
@@ -1250,14 +1337,18 @@ fn eval_seconds(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f6
 }
 
 pub(crate) fn eval_number(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
-    eval_raw_expr(&expr.node, expr.span, vars)
+    eval_raw_expr(&expr.node, expr.span, vars, 0)
 }
 
 fn eval_raw_expr(
     expr: &Expr,
     span: Span,
     vars: &HashMap<String, Expr>,
+    depth: u32,
 ) -> Result<f64, DslError> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err(compile_error(span, "a value refers to itself (or nests too deeply)"));
+    }
     match expr {
         Expr::Number(n, unit) => Ok(match unit {
             Unit::Percent => n * 0.01,
@@ -1266,7 +1357,7 @@ fn eval_raw_expr(
         }),
         Expr::Ident(name) => {
             if let Some(bound) = vars.get(name) {
-                eval_raw_expr(bound, span, vars)
+                eval_raw_expr(bound, span, vars, depth + 1)
             } else {
                 Err(DslError::Compile {
                     start: span.start,
@@ -1275,10 +1366,10 @@ fn eval_raw_expr(
                 })
             }
         }
-        Expr::Neg(inner) => Ok(-eval_raw_expr(&inner.node, inner.span, vars)?),
+        Expr::Neg(inner) => Ok(-eval_raw_expr(&inner.node, inner.span, vars, depth + 1)?),
         Expr::Binary(l, op, r) => {
-            let lv = eval_raw_expr(&l.node, l.span, vars)?;
-            let rv = eval_raw_expr(&r.node, r.span, vars)?;
+            let lv = eval_raw_expr(&l.node, l.span, vars, depth + 1)?;
+            let rv = eval_raw_expr(&r.node, r.span, vars, depth + 1)?;
             Ok(match op {
                 BinOp::Add => lv + rv,
                 BinOp::Sub => lv - rv,
@@ -1406,6 +1497,77 @@ fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Parses and compiles with no tracks.
+    fn compile_src(src: &str) -> Result<CompiledMix, DslError> {
+        compile_script(&crate::parse_script(src)?, &HashMap::new())
+    }
+
+    #[test]
+    fn recursive_and_self_referring_templates_are_errors_not_crashes() {
+        for src in [
+            "template t() { apply t() }\ntimeline { apply t() }",
+            "template a() { apply b() }\ntemplate b() { apply a() }\ntimeline { apply a() }",
+            "template t(x = 1) { set deck[A].fader = x at 0b }\ntimeline { apply t(x = x) }",
+            "template t(a = b, b = a) { set deck[A].fader = a at 0b }\ntimeline { apply t() }",
+        ] {
+            assert!(matches!(compile_src(src), Err(DslError::Compile { .. })), "{src}");
+        }
+    }
+
+    #[test]
+    fn arguments_are_read_where_the_template_is_applied() {
+        // CORE-9: `bars` in the argument is outer's (8), not inner's default (4).
+        let src = "template inner(len, bars = 4) { ramp deck[A].fader from 0% at +0b to 100% at +len*1b }\n\
+                   template outer(bars) { apply inner(len = bars * 2) }\n\
+                   timeline { apply outer(bars = 8) }";
+        let mix = compile_src(src).unwrap();
+        let fader = mix.automations.iter().find(|a| matches!(a.target, ParamTarget::DeckFader { .. })).unwrap();
+        let last = fader.keyframes.last().unwrap();
+        assert!((last.time.beat - 16.0).abs() < 1e-9, "ends at {}", last.time.beat);
+    }
+
+    #[test]
+    fn exponential_expansion_stops_at_the_budget() {
+        let mut src = String::from("template t0() { set deck[A].fader = 50% at 0b }\n");
+        // Ten levels of eight: 8^10 statements from under a kilobyte.
+        for n in 1..=10 {
+            src.push_str(&format!("template t{n}() {{ {} }}\n", format!("apply t{}() ", n - 1).repeat(8)));
+        }
+        src.push_str("timeline { apply t10() }");
+        let started = std::time::Instant::now();
+        let err = compile_src(&src).unwrap_err();
+        assert!(err.to_string().contains("too many statements"), "{err}");
+        assert!(started.elapsed().as_secs() < 30);
+    }
+
+    #[test]
+    fn numbers_out_of_range_are_errors() {
+        for src in [
+            "set { sample_rate = 0 }",
+            "set { sample_rate = -44100 }",
+            "set { initial_bpm = 0 }",
+            "set { initial_bpm = 100000 }",
+            "track a \"a.flac\" { bpm = 0 }",
+            "set { target_lufs = 5 }",
+        ] {
+            assert!(matches!(compile_src(src), Err(DslError::Compile { .. })), "{src}");
+        }
+        let huge = format!("set {{ initial_bpm = 1{} }}", "0".repeat(400));
+        assert!(crate::parse_script(&huge).is_err(), "a number too big for f64 is not infinity");
+    }
+
+    #[test]
+    fn deep_nesting_is_a_parse_error() {
+        for src in [
+            format!("set {{ initial_bpm = {}120{} }}", "(".repeat(100_000), ")".repeat(100_000)),
+            format!("set {{ initial_bpm = {}120 }}", "-".repeat(100_000)),
+            format!("timeline {{ {} }}", "at 0b { ".repeat(100_000)),
+        ] {
+            assert!(matches!(crate::parse_script(&src), Err(DslError::Parse { .. })));
+        }
+    }
+
     use super::*;
     use crate::parser::parse_script;
 

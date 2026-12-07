@@ -224,7 +224,7 @@ pub fn fmt_beats(beats: f64) -> String {
 }
 
 pub(crate) fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    mix_dsl::lexer::quote_str(s)
 }
 
 // ---------------------------------------------------------------------------------------------

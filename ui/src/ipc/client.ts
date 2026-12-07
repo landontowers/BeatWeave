@@ -20,6 +20,9 @@ import type {
   SetlistExported,
 } from './types';
 
+/** The error an export ends with when {@link backendIpc.cancelExport} stops it. */
+export const EXPORT_CANCELLED = 'the export was cancelled';
+
 export const backendIpc = {
   // v2: setlists and saved transitions
 
@@ -86,6 +89,16 @@ export const backendIpc = {
   /** Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with `cueSheet`. */
   setlistExport(name: string, cueSheet: boolean): Promise<SetlistExported> {
     return invoke('setlist_export', { name, cueSheet });
+  },
+
+  /** Stops the export that is rendering (setlist or mix); it then fails with {@link EXPORT_CANCELLED}. */
+  cancelExport(): Promise<void> {
+    return invoke('cancel_export');
+  },
+
+  /** The mix export's progress (`renderBundle`), 0 to 1. */
+  onRenderProgress(cb: (fraction: number) => void): Promise<UnlistenFn> {
+    return listen<number>('render-progress', (e) => cb(e.payload));
   },
 
   /** The export's progress, 0 to 1. */

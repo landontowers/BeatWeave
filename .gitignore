@@ -4,3 +4,5 @@
 /ui/node_modules/
 /ui/dist/
 /songs/
+
+.DS_Store

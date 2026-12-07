@@ -8,6 +8,7 @@ pub fn parse_script(src: &str) -> Result<MixScript, DslError> {
         tokens,
         pos: 0,
         next_id: 1,
+        depth: 0,
     };
     p.parse_mix_script()
 }
@@ -19,9 +20,31 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     next_id: NodeId,
+    /// How deeply expressions and blocks nest here: capped, so a crafted file fails to parse
+    /// instead of overflowing the stack (which aborts the app).
+    depth: u32,
 }
 
+/// Nesting deeper than this (parentheses, signs, `at` blocks) is refused.
+const MAX_NESTING: u32 = 64;
+
 impl Parser {
+    /// Runs `f` one level deeper, refusing to go past [`MAX_NESTING`].
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, DslError>) -> Result<T, DslError> {
+        if self.depth >= MAX_NESTING {
+            let span = self.peek().span;
+            return Err(DslError::Parse {
+                start: span.start,
+                end: span.end,
+                msg: format!("nested more than {MAX_NESTING} levels deep"),
+            });
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
     fn alloc_id(&mut self) -> NodeId {
         let id = self.next_id;
         self.next_id += 1;
@@ -250,6 +273,10 @@ impl Parser {
     }
 
     fn parse_timeline_stmt(&mut self) -> Result<Spanned<TimelineStmt>, DslError> {
+        self.nested(Self::parse_timeline_stmt_here)
+    }
+
+    fn parse_timeline_stmt_here(&mut self) -> Result<Spanned<TimelineStmt>, DslError> {
         let (kw, start_span) = self.expect_ident()?;
         match kw.as_str() {
             "play" => {
@@ -614,6 +641,10 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Spanned<Expr>, DslError> {
+        self.nested(Self::parse_unary_here)
+    }
+
+    fn parse_unary_here(&mut self) -> Result<Spanned<Expr>, DslError> {
         if matches!(self.peek().kind, TokenKind::Plus) {
             self.bump();
             return self.parse_unary();

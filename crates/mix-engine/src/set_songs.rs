@@ -30,10 +30,11 @@ fn info_from_analysis(analyzed: &AnalyzedTrack) -> Option<SongInfo> {
 }
 
 impl LibrarySongs {
-    /// Reads the library index under `cache_dir` (without changing it). Entries that are not
-    /// analysed, or whose file is gone, are left out.
-    pub fn load(cache_dir: &Path) -> Self {
-        let entries = std::fs::read(cache_dir.join("library").join("index.json"))
+    /// Reads the library index at `index` (without changing it), and finds songs in the analysis
+    /// cache under `cache_dir` too. Entries that are not analysed, or whose file is gone, are
+    /// left out. See [`crate::library_index_path`].
+    pub fn load(index: &Path, cache_dir: &Path) -> Self {
+        let entries = std::fs::read(index)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<LibraryEntry>>(&bytes).ok())
             .unwrap_or_default();

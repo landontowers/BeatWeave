@@ -1,7 +1,8 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mix_types::{MixError, TrackId};
 
@@ -12,20 +13,7 @@ use crate::analyzer::{ANALYSIS_VERSION, AnalyzedTrack, analyze_flac_track};
 /// or killed mid-write) sees the old contents or the new, never part of a file, and two writers
 /// racing on the same path cannot interleave.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(
-        ".{name}.{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    mix_types::write_replace(path, bytes)
 }
 
 /// Content-addressed JSON cache for `AnalyzedTrack` results using BLAKE3.
@@ -42,35 +30,53 @@ impl AnalysisCache {
     /// Returns the cached analysis if already present and current, without running analysis.
     pub fn try_load_cached(&self, id: TrackId, path: &Path) -> Result<Option<AnalyzedTrack>, MixError> {
         let key = fingerprint_file(path)?;
-        let cache_file = self.dir.join(format!("{key}.json"));
-        if !cache_file.exists() {
-            return Ok(None);
-        }
-        if let Ok(bytes) = std::fs::read(&cache_file) {
-            if let Ok(mut cached) = serde_json::from_slice::<AnalyzedTrack>(&bytes) {
-                if cached.analysis_version == ANALYSIS_VERSION {
-                    cached.asset.id = id;
-                    cached.asset.path = path.to_path_buf();
-                    crate::analyzer::populate_display_metadata(&mut cached.asset, path);
-                    return Ok(Some(cached));
-                }
-            }
-        }
-        Ok(None)
+        Ok(self.cached(&key).map(|cached| Self::for_file(&cached, id, path)))
     }
 
     pub fn load_or_analyze(&self, id: TrackId, path: &Path) -> Result<AnalyzedTrack, MixError> {
         let key = fingerprint_file(path)?;
-        let cache_file = self.dir.join(format!("{key}.json"));
-        if let Some(cached) = self.try_load_cached(id.clone(), path)? {
-            return Ok(cached);
+        if let Some(cached) = self.cached(&key) {
+            return Ok(Self::for_file(&cached, id, path));
         }
 
         let analyzed = analyze_flac_track(id, path)?;
+        let file = self.dir.join(format!("{key}.json"));
         if let Ok(json) = serde_json::to_vec(&analyzed) {
-            let _ = write_atomic(&cache_file, &json);
+            if write_atomic(&file, &json).is_ok() {
+                if let Some(stamp) = stamp(&file) {
+                    memory().put(self.dir.clone(), key, stamp, Arc::new(analyzed.clone()));
+                }
+            }
         }
         Ok(analyzed)
+    }
+
+    /// The current analysis with fingerprint `key`: from memory, or else read from its file (a
+    /// few MB of JSON, which takes milliseconds to parse) and kept in memory for next time.
+    fn cached(&self, key: &str) -> Option<Arc<AnalyzedTrack>> {
+        let file = self.dir.join(format!("{key}.json"));
+        // The file's size and time: a hit only counts while the file is the one it was read from.
+        let stamp = stamp(&file)?;
+        if let Some(hit) = memory().get(&self.dir, key, stamp) {
+            return Some(hit);
+        }
+        let bytes = std::fs::read(&file).ok()?;
+        let cached = serde_json::from_slice::<AnalyzedTrack>(&bytes).ok()?;
+        if cached.analysis_version != ANALYSIS_VERSION {
+            return None;
+        }
+        let cached = Arc::new(cached);
+        memory().put(self.dir.clone(), key.to_string(), stamp, Arc::clone(&cached));
+        Some(cached)
+    }
+
+    /// A cached analysis as the analysis of the file at `path`, called `id`.
+    fn for_file(cached: &AnalyzedTrack, id: TrackId, path: &Path) -> AnalyzedTrack {
+        let mut track = cached.clone();
+        track.asset.id = id;
+        track.asset.path = path.to_path_buf();
+        crate::analyzer::populate_display_metadata(&mut track.asset, path);
+        track
     }
 
     /// Removes all cached `.json` track analysis entries from disk, returning the count removed.
@@ -87,7 +93,70 @@ impl AnalysisCache {
                 removed += 1;
             }
         }
+        memory().forget_dir(&self.dir);
         Ok(removed)
+    }
+}
+
+/// Analyses read recently, shared by every `AnalysisCache` in the process (commands make their
+/// own), so an edit's compile does not re-read and re-parse each song's JSON. Keeps the most
+/// recently used [`MemoryCache::CAPACITY`].
+#[derive(Default)]
+struct MemoryCache {
+    entries: Mutex<HashMap<(PathBuf, String), (u64, Stamp, Arc<AnalyzedTrack>)>>,
+    clock: std::sync::atomic::AtomicU64,
+}
+
+/// A file's length and modification time.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(file: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(file).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn memory() -> &'static MemoryCache {
+    static MEMORY: OnceLock<MemoryCache> = OnceLock::new();
+    MEMORY.get_or_init(MemoryCache::default)
+}
+
+impl MemoryCache {
+    /// A song's analysis is about a megabyte in memory, mostly peaks; a set has a few dozen.
+    const CAPACITY: usize = 96;
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(PathBuf, String), (u64, Stamp, Arc<AnalyzedTrack>)>> {
+        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, dir: &Path, key: &str, stamp: Stamp) -> Option<Arc<AnalyzedTrack>> {
+        let now = self.tick();
+        let mut entries = self.lock();
+        let entry = entries.get_mut(&(dir.to_path_buf(), key.to_string()))?;
+        if entry.1 != stamp {
+            return None;
+        }
+        entry.0 = now;
+        Some(Arc::clone(&entry.2))
+    }
+
+    fn put(&self, dir: PathBuf, key: String, stamp: Stamp, track: Arc<AnalyzedTrack>) {
+        let now = self.tick();
+        let mut entries = self.lock();
+        entries.insert((dir, key), (now, stamp, track));
+        while entries.len() > Self::CAPACITY {
+            let Some(oldest) = entries.iter().min_by_key(|(_, (used, _, _))| *used).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
+    }
+
+    fn forget_dir(&self, dir: &Path) {
+        self.lock().retain(|(d, _), _| d != dir);
     }
 }
 

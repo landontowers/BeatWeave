@@ -36,6 +36,40 @@ pub struct Token {
     pub span: Span,
 }
 
+/// `s` written as a string literal the lexer reads back unchanged: `\\`, `"`, newline, carriage
+/// return and tab are escaped, and any other control character becomes a space. Nothing in it can
+/// end the line, so it is safe in a `#` comment too.
+pub fn quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    out.push_str(&escape_str(s));
+    out.push('"');
+    out
+}
+
+/// The inside of [`quote_str`]'s literal, without the quotes.
+pub fn escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `s` on one line: line breaks and other control characters become spaces. For text written
+/// into a `#` comment, a CUE sheet or a tracklist line.
+pub fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
     let bytes = src.as_bytes();
     let mut i = 0;
@@ -124,7 +158,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         let ch = src[i + 1..].chars().next().unwrap();
-                        val.push(ch);
+                        val.push(match ch {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            other => other,
+                        });
                         i += 1 + ch.len_utf8();
                     } else if bytes[i] == b'"' {
                         i += 1;
@@ -169,7 +208,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
                         span: Span { start, end: i },
                     });
                 } else {
-                    let num: f64 = raw.parse().map_err(|_| DslError::Lex {
+                    let num: f64 = raw.parse().ok().filter(|n: &f64| n.is_finite()).ok_or_else(|| DslError::Lex {
                         pos: start,
                         msg: format!("invalid number '{raw}'"),
                     })?;
@@ -234,6 +273,18 @@ mod tests {
         assert!(matches!(toks[0].kind, TokenKind::Ident(ref s) if s == "ramp"));
         assert!(toks.iter().any(|t| matches!(t.kind, TokenKind::TimecodeSec(s) if (s - 190.5).abs() < 1e-9)));
         assert!(toks.iter().any(|t| t.kind == TokenKind::Percent));
+    }
+
+    #[test]
+    fn quoted_strings_read_back_unchanged_and_stay_on_one_line() {
+        for s in ["plain", "a \"quote\" and a \\ back", "two\nlines\r\tand tab", "bell\u{7}"] {
+            let quoted = quote_str(s);
+            assert!(!quoted.contains('\n') && !quoted.contains('\r'), "{quoted}");
+            let toks = tokenize(&quoted).unwrap();
+            let expected = s.replace('\u{7}', " ");
+            assert!(matches!(toks[0].kind, TokenKind::StringLit(ref v) if *v == expected), "{quoted}");
+        }
+        assert_eq!(one_line("a\nb\rc"), "a b c");
     }
 
     #[test]

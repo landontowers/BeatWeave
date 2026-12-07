@@ -567,8 +567,15 @@
     use:tutorial={'timeline.export-start'}
     onclick={handleStartExport}
   >
-    {projectStore.isExporting ? 'Rendering 24-bit FLAC…' : 'Start Export'}
+    {projectStore.isExporting
+      ? `Rendering 24-bit FLAC… ${Math.floor((projectStore.exportProgress ?? 0) * 100)}%`
+      : 'Start Export'}
   </button>
+  {#if projectStore.isExporting}
+    <button type="button" class="ui-btn full-w" onclick={() => void projectStore.cancelExport()}>
+      Cancel export
+    </button>
+  {/if}
 </div>
 
 <style>

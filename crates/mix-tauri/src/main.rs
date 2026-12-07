@@ -14,7 +14,7 @@ use mix_engine::{
     RenderOptions,
 };
 use mix_stems::{StemCache, StemEngine, StemSplitProgress};
-use mix_types::{AstOrigin, CompiledMix, StemKind, TrackPlacement};
+use mix_types::{AstOrigin, CompiledMix, Relock, StemKind, TrackPlacement};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
@@ -30,10 +30,9 @@ struct LibraryWorker {
 }
 
 impl LibraryWorker {
-    fn new(cache_dir: PathBuf) -> Result<Arc<Self>, String> {
+    fn new(cache_dir: PathBuf, index_path: PathBuf) -> Result<Arc<Self>, String> {
         let cache = mix_analysis::AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
         let stem_cache = StemCache::new(cache_dir.clone()).ok();
-        let index_path = cache_dir.join("library").join("index.json");
         let index = LibraryIndex::load_or_new_with_stems(index_path, &cache, stem_cache.as_ref());
         Ok(Arc::new(Self {
             cache_dir,
@@ -46,32 +45,32 @@ impl LibraryWorker {
     }
 
     fn attach_engine(&self, engine: Arc<Mutex<EngineService>>) {
-        if let Ok(mut g) = self.engine.lock() {
-            *g = Some(engine);
+        *self.engine.relock() = Some(engine);
+    }
+
+    /// Lets the engine pick up stems that just became ready.
+    fn refresh_engine_stems(&self) {
+        let engine = self.engine.relock().clone();
+        if let Some(engine) = engine {
+            let _ = engine.relock().refresh_stems();
         }
     }
 
     fn emit_snapshot(&self, snap: &LibrarySnapshot) {
-        if let Ok(guard) = self.app.lock() {
-            if let Some(app) = guard.as_ref() {
-                let _ = app.emit("library-updated", snap);
-            }
+        if let Some(app) = self.app.relock().as_ref() {
+            let _ = app.emit("library-updated", snap);
         }
     }
 
     /// Tells the UI the engine's project changed without it asking (a playing setlist edited).
     fn emit_project(&self, snap: &ProjectSnapshot) {
-        if let Ok(guard) = self.app.lock() {
-            if let Some(app) = guard.as_ref() {
-                let _ = app.emit("project-updated", snap);
-            }
+        if let Some(app) = self.app.relock().as_ref() {
+            let _ = app.emit("project-updated", snap);
         }
     }
 
     fn start(self: &Arc<Self>, app_handle: tauri::AppHandle) {
-        if let Ok(mut guard) = self.app.lock() {
-            *guard = Some(app_handle);
-        }
+        *self.app.relock() = Some(app_handle);
         // Each analysis is single-threaded, so several run side by side. Half the cores, at most
         // four: an analysis peaks near 2 GB of memory, and playback needs CPU headroom.
         let analyzers = std::thread::available_parallelism()
@@ -87,17 +86,12 @@ impl LibraryWorker {
                     };
                     loop {
                         let (path, active_snap) = {
-                            let Ok(mut guard) = worker.index.lock() else {
-                                return;
-                            };
+                            let mut guard = worker.index.relock();
                             let next = loop {
                                 if let Some(p) = guard.next_pending() {
                                     break p;
                                 }
-                                guard = match worker.wake.wait(guard) {
-                                    Ok(g) => g,
-                                    Err(_) => return,
-                                };
+                                guard = worker.wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
                             };
                             (next, guard.snapshot())
                         };
@@ -107,9 +101,7 @@ impl LibraryWorker {
                             cache.load_or_analyze("library".into(), Path::new(&path))
                         }));
                         let done_snap = {
-                            let Ok(mut guard) = worker.index.lock() else {
-                                return;
-                            };
+                            let mut guard = worker.index.relock();
                             match result {
                                 Ok(Ok(analyzed)) => guard.mark_ready(&path, &analyzed),
                                 Ok(Err(e)) => guard.mark_failed(&path, e.to_string()),
@@ -132,24 +124,21 @@ impl LibraryWorker {
                 let stem_engine = StemEngine::new(stem_worker.cache_dir.clone());
                 loop {
                     let (path, hash, start_snap) = {
-                        let Ok(mut guard) = stem_worker.index.lock() else {
-                            return;
-                        };
+                        let mut guard = stem_worker.index.relock();
                         let next = loop {
                             if let Some(pair) = guard.next_stem_pending() {
                                 break pair;
                             }
-                            guard = match stem_worker.stem_wake.wait(guard) {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
+                            guard = stem_worker.stem_wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
                         };
                         (next.0, next.1, guard.snapshot())
                     };
                     stem_worker.emit_snapshot(&start_snap);
 
                     let mut last_emit = Instant::now();
-                    let result = stem_cache.split_and_cache(
+                    // A panic in the GPU stack must fail this one job, not stop the splitter.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stem_cache.split_and_cache(
                         &stem_engine,
                         Path::new(&path),
                         &hash,
@@ -196,7 +185,8 @@ impl LibraryWorker {
                         };
                         let should_emit = frac.is_some_and(|v| v >= 0.94)
                             || last_emit.elapsed().as_millis() >= 200;
-                        if let Ok(mut guard) = stem_worker.index.lock() {
+                        {
+                            let mut guard = stem_worker.index.relock();
                             guard.update_stem_progress(&path, frac, stage, prov);
                             if should_emit {
                                 last_emit = Instant::now();
@@ -205,26 +195,23 @@ impl LibraryWorker {
                                 stem_worker.emit_snapshot(&snap);
                             }
                         }
-                    });
+                    })
+                    }));
+                    let result = match result {
+                        Ok(r) => r.map_err(|e| e.to_string()),
+                        Err(_) => Err("Stem split panicked".to_string()),
+                    };
 
                     let done_snap = {
-                        let Ok(mut guard) = stem_worker.index.lock() else {
-                            return;
-                        };
+                        let mut guard = stem_worker.index.relock();
                         match &result {
                             Ok(cached) => guard.mark_stem_ready(&path, cached),
-                            Err(e) => guard.mark_stem_failed(&path, e.to_string()),
+                            Err(e) => guard.mark_stem_failed(&path, e.clone()),
                         }
                         guard.snapshot()
                     };
                     if result.is_ok() {
-                        if let Ok(eng_opt) = stem_worker.engine.lock() {
-                            if let Some(eng_arc) = eng_opt.as_ref() {
-                                if let Ok(mut eng) = eng_arc.lock() {
-                                    let _ = eng.refresh_stems();
-                                }
-                            }
-                        }
+                        stem_worker.refresh_engine_stems();
                     }
                     stem_worker.emit_snapshot(&done_snap);
                 }
@@ -232,16 +219,20 @@ impl LibraryWorker {
     }
 
     fn snapshot(&self) -> Result<LibrarySnapshot, String> {
-        let guard = self.index.lock().map_err(|e| e.to_string())?;
+        let guard = self.index.relock();
         Ok(guard.snapshot())
     }
 
     fn import_paths(&self, inputs: &[PathBuf], folder: Option<&str>) -> Result<LibraryImported, String> {
         let cache =
             mix_analysis::AnalysisCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
+        // Walk, fingerprint and read the files without the lock: a big folder takes a while, and
+        // the library, the analysers and the setlist commands all wait on the lock.
+        let skip = self.index.relock().imported_paths();
+        let scan = mix_engine::ImportScan::read(&cache, inputs, &skip);
         let (report, snap) = {
-            let mut guard = self.index.lock().map_err(|e| e.to_string())?;
-            let report = guard.import_into(&cache, inputs, folder);
+            let mut guard = self.index.relock();
+            let report = guard.merge_import(scan, folder);
             (report, guard.snapshot())
         };
         if report.queued > 0 {
@@ -253,7 +244,7 @@ impl LibraryWorker {
 
     fn organize(&self, action: OrganizeAction) -> Result<LibraryOrganized, String> {
         let (id, snap) = {
-            let mut guard = self.index.lock().map_err(|e| e.to_string())?;
+            let mut guard = self.index.relock();
             let id = guard.organize(action)?;
             (id, guard.snapshot())
         };
@@ -263,7 +254,7 @@ impl LibraryWorker {
 
     fn remove_track(&self, path: &str) -> Result<LibrarySnapshot, String> {
         let snap = {
-            let mut guard = self.index.lock().map_err(|e| e.to_string())?;
+            let mut guard = self.index.relock();
             guard.remove_track(path);
             guard.snapshot()
         };
@@ -274,9 +265,7 @@ impl LibraryWorker {
     fn refresh_after_cache_clear(&self) {
         if let Ok(cache) = mix_analysis::AnalysisCache::new(self.cache_dir.clone()) {
             let (queued, snap) = {
-                let Ok(mut guard) = self.index.lock() else {
-                    return;
-                };
+                let mut guard = self.index.relock();
                 let queued = guard.refresh_cache_status(&cache);
                 (queued, guard.snapshot())
             };
@@ -292,18 +281,12 @@ impl LibraryWorker {
             mix_analysis::AnalysisCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
         let stem_cache = StemCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
         let (entry, snap) = {
-            let mut guard = self.index.lock().map_err(|e| e.to_string())?;
+            let mut guard = self.index.relock();
             let entry = guard.request_stem_split(Path::new(path), &cache, &stem_cache)?;
             (entry, guard.snapshot())
         };
         if entry.stem_status == mix_engine::StemStatus::Ready {
-            if let Ok(eng_opt) = self.engine.lock() {
-                if let Some(eng_arc) = eng_opt.as_ref() {
-                    if let Ok(mut eng) = eng_arc.lock() {
-                        let _ = eng.refresh_stems();
-                    }
-                }
-            }
+            self.refresh_engine_stems();
         } else {
             self.stem_wake.notify_all();
         }
@@ -318,6 +301,8 @@ struct AppState {
     transport: Arc<Mutex<Option<PreviewTransport>>>,
     playback_offset_sec: Arc<Mutex<f64>>,
     library: Arc<LibraryWorker>,
+    /// Set by `cancel_export` to stop the export that is rendering.
+    export_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -461,7 +446,7 @@ fn save_last_project(path: &Path) {
 
 #[tauri::command]
 fn open_project(state: State<'_, AppState>, path: String) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.load_script(Path::new(&path)).map_err(|e| e.to_string())?;
     save_last_project(Path::new(&path));
     Ok(snap)
@@ -480,8 +465,8 @@ fn new_project(state: State<'_, AppState>, path: String) -> Result<ProjectSnapsh
 timeline {
 }
 "#;
-    std::fs::write(&path, starter).map_err(|e| e.to_string())?;
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    mix_types::write_replace(&path, starter).map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.load_script(Path::new(&path)).map_err(|e| e.to_string())?;
     save_last_project(Path::new(&path));
     Ok(snap)
@@ -500,7 +485,7 @@ fn open_last_project(state: State<'_, AppState>) -> Result<Option<ProjectSnapsho
     if !path.exists() {
         return Ok(None);
     }
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     match eng.load_script(path) {
         Ok(snap) => Ok(Some(snap)),
         Err(_) => Ok(None),
@@ -510,7 +495,7 @@ fn open_last_project(state: State<'_, AppState>) -> Result<Option<ProjectSnapsho
 #[tauri::command]
 fn set_echo_time(state: State<'_, AppState>, beats: f64) -> Result<ProjectSnapshot, String> {
     let beats = beats.clamp(0.0625, 4.0);
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let text = snap.script_text;
 
@@ -587,7 +572,7 @@ fn set_fx_default(
         .ok_or_else(|| format!("unknown effect setting '{key}'"))?;
     let v = value.clamp(lo, hi);
 
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let text = snap.script_text;
     let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
@@ -662,7 +647,7 @@ fn patch_deck_count_in_text(text: &str, min_count: usize, exact: bool) -> Result
 
 #[tauri::command]
 fn set_deck_count(state: State<'_, AppState>, count: usize) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let updated = patch_deck_count_in_text(&snap.script_text, count, true)?;
     eng.commit_script_text(&updated).map_err(|e| e.to_string())
@@ -709,7 +694,7 @@ fn build_add_song_script(
     let cue_in_str = mix_dsl::song_edit::fmt_signed_beats(-downbeat_beats);
     let start_str = mix_dsl::song_edit::fmt_beats(place_beat);
 
-    let escaped_path = script_path_text.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_path = mix_dsl::lexer::escape_str(&script_path_text);
     // The fingerprint lets the library find the file on a machine where it lives elsewhere.
     let hash_line = content_hash
         .map(|h| format!("  hash = \"{h}\"\n"))
@@ -783,7 +768,7 @@ async fn add_song_to_deck(
         let analyzed = cache
             .load_or_analyze("tmp".into(), Path::new(&flac_path))
             .map_err(|e| e.to_string())?;
-        let mut eng = engine.lock().map_err(|e| e.to_string())?;
+        let mut eng = engine.relock();
         let snap = eng.snapshot().map_err(|e| e.to_string())?;
 
         let raw_stem = Path::new(&flac_path)
@@ -836,7 +821,7 @@ fn prepare_new_song<'a>(
         .load_or_analyze("tmp".into(), Path::new(flac_path))
         .map_err(|e| e.to_string())?;
     let hash = fingerprint_file(Path::new(flac_path)).ok();
-    let eng = engine.lock().map_err(|e| e.to_string())?;
+    let eng = engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let raw_stem = Path::new(flac_path).file_stem().and_then(|s| s.to_str()).unwrap_or("song");
     let track_id = unique_track_id(&snap.compiled.tracks, raw_stem);
@@ -982,7 +967,7 @@ fn split_placement_stems(
     placement_id: u64,
 ) -> Result<LibrarySnapshot, String> {
     let track_path = {
-        let eng = state.engine.lock().map_err(|e| e.to_string())?;
+        let eng = state.engine.relock();
         let mix = eng.compiled().map_err(|e| e.to_string())?;
         let p = mix
             .placements
@@ -1005,7 +990,7 @@ async fn extract_stems_to_decks(
 ) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut eng = engine.lock().map_err(|e| e.to_string())?;
+        let mut eng = engine.relock();
         let snap = eng.snapshot().map_err(|e| e.to_string())?;
         let p = snap
             .compiled
@@ -1057,7 +1042,7 @@ async fn extract_stems_to_decks(
                     .into_owned(),
                 None => stem_path.to_string_lossy().into_owned(),
             };
-            let escaped = script_path_text.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped = mix_dsl::lexer::escape_str(&script_path_text);
             track_decls.push_str(&format!(
                 "track {id} \"{escaped}\" {{\n  bpm = {:.2}\n  downbeat = {:.3}s\n}}\n\n",
                 asset.beatgrid.bpm, asset.beatgrid.first_downbeat_sec
@@ -1099,7 +1084,7 @@ fn edit_script(
     state: &State<'_, AppState>,
     edit: impl FnOnce(&str, &CompiledMix) -> Result<String, DslError>,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let updated = edit(&snap.script_text, &snap.compiled).map_err(|e| e.to_string())?;
     eng.commit_script_text(&updated).map_err(|e| e.to_string())
@@ -1185,7 +1170,7 @@ fn set_track_bpm(
 #[tauri::command]
 fn reset_track_bpm(state: State<'_, AppState>, track_id: String) -> Result<ProjectSnapshot, String> {
     let detected = {
-        let eng = state.engine.lock().map_err(|e| e.to_string())?;
+        let eng = state.engine.relock();
         eng.detected_track_bpm(&track_id).map_err(|e| e.to_string())?
     };
     edit_script(&state, |src, mix| {
@@ -1198,7 +1183,7 @@ fn update_set_tempo(
     mode_str: Option<&str>,
     bpm_val: Option<f64>,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let text = snap.script_text;
     let ast = mix_dsl::parse_script(&text).map_err(|e| e.to_string())?;
@@ -1260,7 +1245,7 @@ fn update_set_tempo(
     }
 
     if let Some(p) = &snap.script_path {
-        std::fs::write(p, &updated).map_err(|e| e.to_string())?;
+        mix_types::write_replace(p, &updated).map_err(|e| e.to_string())?;
     }
     eng.update_script_text(&updated).map_err(|e| e.to_string())
 }
@@ -1380,7 +1365,7 @@ fn copy_songs(
     state: State<'_, AppState>,
     placement_ids: Vec<u64>,
 ) -> Result<Vec<song_edit::CopiedSong>, String> {
-    let eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let mut copied = song_edit::copy_songs(&snap.script_text, &snap.compiled, &placement_ids)
         .map_err(|e| e.to_string())?;
@@ -1405,7 +1390,7 @@ fn paste_songs(
     at_beat: f64,
     deck: Option<String>,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.snapshot().map_err(|e| e.to_string())?;
     let script_dir = snap.script_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
     let script_path = |file: &str| match &script_dir {
@@ -1544,8 +1529,7 @@ async fn bounce_placements(
     tauri::async_runtime::spawn_blocking(move || {
         // Rendering takes a while: work from a snapshot so playback and the UI are not held up.
         let snap = engine
-            .lock()
-            .map_err(|e| e.to_string())?
+            .relock()
             .snapshot()
             .map_err(|e| e.to_string())?;
         let mix = &snap.compiled;
@@ -1612,8 +1596,8 @@ async fn bounce_placements(
             .and_then(Path::parent)
             .map(Path::to_path_buf)
             .unwrap_or_else(default_cache_dir);
-        let out_dir = script_dir.join("combined");
-        std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+        let out_dir = mix_types::fsx::create_dir_within(&script_dir, &["combined"])
+            .map_err(|e| format!("cannot create the combined folder: {e}"))?;
         let mut names: Vec<&str> = Vec::new();
         for p in &chosen {
             if !names.contains(&p.track_id.as_str()) {
@@ -1679,7 +1663,7 @@ async fn bounce_placements(
         )
         .map_err(|e| discard(e.to_string()))?;
 
-        let mut eng = engine.lock().map_err(|e| discard(e.to_string()))?;
+        let mut eng = engine.relock();
         let current = eng.snapshot().map_err(|e| discard(e.to_string()))?;
         if current.script_text != snap.script_text {
             return Err(discard(
@@ -1797,7 +1781,7 @@ fn add_effect_keyframe(
 #[tauri::command]
 fn clear_analysis_cache(state: State<'_, AppState>) -> Result<usize, String> {
     let cleared = {
-        let eng = state.engine.lock().map_err(|e| e.to_string())?;
+        let eng = state.engine.relock();
         eng.clear_analysis_cache().map_err(|e| e.to_string())?
     };
     state.library.refresh_after_cache_clear();
@@ -1855,11 +1839,11 @@ fn update_script_text(
     text: String,
     save: bool,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     let snap = eng.update_script_text(&text).map_err(|e| e.to_string())?;
     if save {
         if let Some(p) = &snap.script_path {
-            std::fs::write(p, &text).map_err(|e| e.to_string())?;
+            mix_types::write_replace(p, &text).map_err(|e| e.to_string())?;
         }
     }
     Ok(snap)
@@ -1870,7 +1854,7 @@ fn apply_ast_patch(
     state: State<'_, AppState>,
     patch: AstPatchDto,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let mut eng = state.engine.relock();
     eng.apply_ast_patch(patch.into()).map_err(|e| e.to_string())
 }
 
@@ -1882,7 +1866,7 @@ fn get_waveform_peaks(
     end_sample: u64,
     buckets: usize,
 ) -> Result<Vec<PeakBucket>, String> {
-    let eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let eng = state.engine.relock();
     eng.get_waveform_peaks(&track_id, start_sample, end_sample, buckets)
         .map_err(|e| e.to_string())
 }
@@ -1902,12 +1886,12 @@ async fn play_range(
 
     tauri::async_runtime::spawn_blocking(move || {
         let live_engine = {
-            let mut eng = engine.lock().map_err(|e| e.to_string())?;
+            let mut eng = engine.relock();
             eng.create_live_engine(start_sec, end_sec, loop_start_sec.filter(|_| loop_range), options.into())
                 .map_err(|e| e.to_string())?
         };
 
-        let mut tp_guard = transport.lock().map_err(|e| e.to_string())?;
+        let mut tp_guard = transport.relock();
         if let Some(prev) = tp_guard.take() {
             prev.stop();
         }
@@ -1915,7 +1899,7 @@ async fn play_range(
         *tp_guard = Some(tp);
         // The transport's cursor counts from the loop start.
         let origin = loop_start_sec.filter(|_| loop_range).map_or(start_sec, |l| l.min(start_sec));
-        *offset_lock.lock().map_err(|e| e.to_string())? = origin;
+        *offset_lock.relock() = origin;
         Ok(())
     })
     .await
@@ -1924,7 +1908,7 @@ async fn play_range(
 
 #[tauri::command]
 fn pause_playback(state: State<'_, AppState>, paused: bool) -> Result<(), String> {
-    let tp_guard = state.transport.lock().map_err(|e| e.to_string())?;
+    let tp_guard = state.transport.relock();
     if let Some(tp) = tp_guard.as_ref() {
         tp.set_paused(paused);
     }
@@ -1934,7 +1918,7 @@ fn pause_playback(state: State<'_, AppState>, paused: bool) -> Result<(), String
 /// Async so the UI thread never waits on the audio thread winding down.
 #[tauri::command]
 async fn stop_playback(state: State<'_, AppState>) -> Result<(), String> {
-    let mut tp_guard = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut tp_guard = state.transport.relock();
     if let Some(tp) = tp_guard.take() {
         tp.stop();
     }
@@ -1943,7 +1927,7 @@ async fn stop_playback(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn beat_to_seconds(state: State<'_, AppState>, beat: f64) -> Result<BeatPositionDto, String> {
-    let eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let eng = state.engine.relock();
     let mix = eng.compiled().map_err(|e| e.to_string())?;
     Ok(BeatPositionDto {
         sec: mix.tempo_map.beat_to_seconds(beat),
@@ -1953,8 +1937,8 @@ fn beat_to_seconds(state: State<'_, AppState>, beat: f64) -> Result<BeatPosition
 
 #[tauri::command]
 fn get_cursor(state: State<'_, AppState>) -> Result<PlaybackCursorDto, String> {
-    let tp_guard = state.transport.lock().map_err(|e| e.to_string())?;
-    let offset = *state.playback_offset_sec.lock().map_err(|e| e.to_string())?;
+    let tp_guard = state.transport.relock();
+    let offset = *state.playback_offset_sec.relock();
     let (sec, sample, is_playing) = if let Some(tp) = tp_guard.as_ref() {
         let smp = tp.cursor_sample();
         (
@@ -2022,8 +2006,13 @@ fn resolve_export_dir(app: &tauri::AppHandle, script_path: Option<&Path>, safe_n
     Ok(user_base)
 }
 
+/// Renders the mix (or `[from_sec, to_sec)` of it) to a FLAC, plus a CUE sheet with `export_cue`.
+///
+/// Works from a copy of the mix taken under the engine lock, then renders on a blocking thread:
+/// the window, playback and edits carry on meanwhile. Sends `render-progress` (0 to 1);
+/// `cancel_export` stops it.
 #[tauri::command]
-fn render_bundle(
+async fn render_bundle(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     name: String,
@@ -2032,75 +2021,114 @@ fn render_bundle(
     options: RenderOptionsDto,
     export_cue: bool,
 ) -> Result<String, String> {
-    let eng = state.engine.lock().map_err(|e| e.to_string())?;
+    let (mix, stem_cache, script_path) = {
+        let eng = state.engine.relock();
+        let mix = eng.compiled().map_err(|e| e.to_string())?.clone();
+        (mix, eng.stem_cache().clone(), eng.snapshot().ok().and_then(|s| s.script_path))
+    };
     let safe_name = sanitize_export_name(&name);
-    let script_path = eng.snapshot().ok().and_then(|s| s.script_path);
     let dir = resolve_export_dir(&app, script_path.as_deref(), &safe_name)?;
-
-    let flac_path = dir.join(format!("{safe_name}.flac"));
     let opts: RenderOptions = options.into();
-    match (from_sec, to_sec) {
-        (Some(s), Some(e)) => eng
-            .render_range(s, e, &flac_path, &opts)
-            .map_err(|err| err.to_string())?,
-        _ => eng
-            .render_full(&flac_path, &opts, None)
-            .map_err(|err| err.to_string())?,
-    }
-
-    let snap = eng.compiled().map_err(|e| e.to_string())?;
-    let _ = snap;
-    if export_cue {
-        let cue_path = dir.join(format!("{safe_name}.cue"));
+    let cancel = Arc::clone(&state.export_cancel);
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    tauri::async_runtime::spawn_blocking(move || {
         let flac_name = format!("{safe_name}.flac");
-        eng.export_metadata(&flac_name, Some(&cue_path), None, None)
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(dir.display().to_string())
+        let (start, end) = match (from_sec, to_sec) {
+            (Some(s), Some(e)) => (s, Some(e)),
+            _ => (0.0, None),
+        };
+        let mut last = -1.0;
+        let mut progress = |f: f64| {
+            if f - last >= 0.002 || f >= 1.0 {
+                last = f;
+                let _ = app.emit("render-progress", f);
+            }
+        };
+        mix_engine::render_mix_to_flac(
+            &mix,
+            start,
+            end,
+            &opts,
+            Some(&stem_cache),
+            &dir.join(&flac_name),
+            Some(&mut progress),
+            Some(&cancel),
+        )
+        .map_err(|e| e.to_string())?;
+        if export_cue {
+            // The CUE sheet and the tracklists the export dialog offers.
+            let cue_path = dir.join(format!("{safe_name}.cue"));
+            let json_path = dir.join(format!("{safe_name} tracklist.json"));
+            let txt_path = dir.join(format!("{safe_name} tracklist.txt"));
+            mix_engine::metadata::export_metadata(&mix, &flac_name, Some(&cue_path), Some(&json_path), Some(&txt_path))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(dir.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-fn default_cache_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let legacy = home.join(".cache").join("djmixscripter");
-            if legacy.exists() {
-                return legacy;
-            }
-            return home
-                .join("Library")
-                .join("Caches")
-                .join("com.djmixscripter.studio");
+/// Stops the export that is rendering, if any; it fails with "the export was cancelled".
+#[tauri::command]
+fn cancel_export(state: State<'_, AppState>) {
+    state.export_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+use mix_engine::default_cache_dir;
+
+/// Opens the engine and library in the usual folders. If they cannot be opened (a full disk, a
+/// folder without permission), falls back to a temporary folder so the app still starts, and
+/// returns a warning to show once the window is up.
+fn open_engine_and_library() -> (EngineService, Arc<LibraryWorker>, Option<String>) {
+    let cache_dir = default_cache_dir();
+    let index_path = mix_engine::library_index_path(&mix_set::default_data_dir(), &cache_dir);
+    let opened = EngineService::new(cache_dir.clone())
+        .map_err(|e| e.to_string())
+        .and_then(|engine| Ok((engine, LibraryWorker::new(cache_dir.clone(), index_path)?)));
+    match opened {
+        Ok((engine, library)) => (engine, library, None),
+        Err(e) => {
+            let temp = std::env::temp_dir().join("djmixscripter-fallback");
+            let warning = format!(
+                "DjMixScripter could not open its cache in {}: {e}\n\nIt is using a temporary \
+                 folder instead, so analyses, stems and the library made in this session will \
+                 not be kept.",
+                cache_dir.display()
+            );
+            eprintln!("{warning}");
+            let engine = EngineService::new(temp.clone()).unwrap_or_else(|e| {
+                eprintln!("cannot start: the temporary cache in {} failed too: {e}", temp.display());
+                std::process::exit(1)
+            });
+            let library = LibraryWorker::new(temp.clone(), temp.join("library").join("index.json"))
+                .unwrap_or_else(|e| {
+                    eprintln!("cannot start: the temporary library in {} failed too: {e}", temp.display());
+                    std::process::exit(1)
+                });
+            (engine, library, Some(warning))
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-        {
-            return xdg.join("djmixscripter");
-        }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            return home.join(".cache").join("djmixscripter");
-        }
-    }
-    std::env::temp_dir().join("djmixscripter")
 }
 
 fn main() {
-    let cache_dir = default_cache_dir();
-    let engine = EngineService::new(cache_dir.clone()).expect("init EngineService");
+    let (engine, library, startup_warning) = open_engine_and_library();
     let live_mix = engine.live_mix_handle();
     let engine_arc = Arc::new(Mutex::new(engine));
-    let library = LibraryWorker::new(cache_dir).expect("init LibraryWorker");
     library.attach_engine(Arc::clone(&engine_arc));
     let lib_for_setup = Arc::clone(&library);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             lib_for_setup.start(app.handle().clone());
+            if let Some(warning) = startup_warning {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                app.dialog()
+                    .message(warning)
+                    .title("Cache unavailable")
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
             Ok(())
         })
         .manage(AppState {
@@ -2109,9 +2137,11 @@ fn main() {
             transport: Arc::new(Mutex::new(None)),
             playback_offset_sec: Arc::new(Mutex::new(0.0)),
             library,
+            export_cancel: Arc::default(),
         })
         .manage(v2::V2State::new())
         .invoke_handler(tauri::generate_handler![
+            cancel_export,
             v2::setlist_new,
             v2::song_art,
             v2::song_cover,

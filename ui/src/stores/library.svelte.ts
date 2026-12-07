@@ -1,8 +1,9 @@
 // The library's folders and crates in the UI: what is selected, what is open, and the changes.
 
+import { open } from '@tauri-apps/plugin-dialog';
 import { backendIpc } from '../ipc/client';
 import type { LibraryEntry, OrganizeAction } from '../ipc/types';
-import { childFolders, freeName, selectionExists, tracksInSelection, type LibrarySelection } from '../lib/libraryOrg';
+import { childFolders, folderPath, freeName, selectionExists, tracksInSelection, type LibrarySelection } from '../lib/libraryOrg';
 import { projectStore } from './project.svelte';
 
 /** What is dragged when a song is dragged: its path (both library lists use this). */
@@ -45,6 +46,30 @@ class LibraryStore {
   get importFolder(): string | null {
     const s = this.selection;
     return s.kind === 'folder' ? s.id : null;
+  }
+
+  /** Where imports go, in words. */
+  get importTarget(): string {
+    const id = this.importFolder;
+    return id ? `“${folderPath(projectStore.library.folders, id)}”` : 'the Library';
+  }
+
+  /** Asks for FLAC files and imports them into `importFolder`. */
+  async importFiles() {
+    const selected = await open({
+      multiple: true,
+      // Both cases: GTK's file filter is case-sensitive on Linux.
+      filters: [{ name: 'FLAC Audio', extensions: ['flac', 'FLAC'] }],
+    });
+    if (!selected) return;
+    await projectStore.importLibraryPaths(Array.isArray(selected) ? selected : [selected], this.importFolder);
+  }
+
+  /** Asks for folders and imports every FLAC in them (subfolders too) into `importFolder`. */
+  async importFolders() {
+    const selected = await open({ directory: true, multiple: true });
+    if (!selected) return;
+    await projectStore.importLibraryPaths(Array.isArray(selected) ? selected : [selected], this.importFolder);
   }
 
   /** The crate being shown, if one is. */

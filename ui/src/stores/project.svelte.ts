@@ -1,4 +1,4 @@
-import { backendIpc } from '../ipc/client';
+import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
 import { findCombinableChains, findPlacementsStraddlingBeat } from '../lib/clipSplitSeam';
 import { stemIsolationSteps } from '../lib/stemIsolation';
 import type {
@@ -48,13 +48,17 @@ export type ManipulationKind =
   | 'riser.mix';
 
 class ProjectStore {
-  snapshot = $state<ProjectSnapshot | null>(null);
-  peaksByTrack = $state<Record<string, PeakBucket[]>>({});
+  // Raw (not deeply reactive): each is replaced whole, never changed in place, and a deep
+  // proxy over a mix's waveforms costs ~100 MB and seconds per song.
+  snapshot = $state.raw<ProjectSnapshot | null>(null);
+  peaksByTrack = $state.raw<Record<string, PeakBucket[]>>({});
   error = $state<string | null>(null);
-  statusMessage = $state<string>('Create or open a .mix file to begin');
+  statusMessage = $state<string>('');
   isPlaying = $state(false);
   isPaused = $state(false);
   isExporting = $state(false);
+  /** The mix export's progress, 0 to 1, while one renders. */
+  exportProgress = $state<number | null>(null);
   cursorSec = $state(0);
   cursorBeat = $state(0);
   currentBpm = $state(128.0);
@@ -73,7 +77,7 @@ class ProjectStore {
   outBeat = $state<number | null>(null);
   undoStack = $state<string[]>([]);
   redoStack = $state<string[]>([]);
-  library = $state<LibrarySnapshot>({
+  library = $state.raw<LibrarySnapshot>({
     tracks: [],
     total: 0,
     pending: 0,
@@ -89,6 +93,7 @@ class ProjectStore {
 
   private cursorTimer: number | null = null;
   private peakSourceKeys: Record<string, string> = {};
+  private peakGeneration = 0;
   private unlistenLibrary: (() => void) | null = null;
 
   get selectedPlacementId(): number | null {
@@ -339,9 +344,9 @@ class ProjectStore {
     if (!p) return;
     this.error = null;
     const prev = snap.script_text;
+    let curSnap = snap;
     try {
       const ids = this.stemStatementIds(placementId, stem);
-      let curSnap = snap;
       if (ids.length > 0) {
         curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
       }
@@ -365,7 +370,18 @@ class ProjectStore {
       await this.applySnapshot(curSnap);
     } catch (e) {
       this.error = String(e);
+      await this.adoptPartial(prev, snap, curSnap);
     }
+  }
+
+  /**
+   * After a multi-step edit failed partway: the steps that worked are in the engine, so show
+   * them, as one undo step, rather than a script the engine no longer has.
+   */
+  private async adoptPartial(prev: string, start: ProjectSnapshot, reached: ProjectSnapshot) {
+    if (reached === start || reached.script_text === prev) return;
+    this.pushUndo(prev);
+    await this.applySnapshot(reached);
   }
 
   async toggleClipStemSolo(placementId: number, stem: StemKind) {
@@ -380,13 +396,12 @@ class ProjectStore {
 
     this.error = null;
     const prev = snap.script_text;
+    let curSnap = snap;
     try {
-      let curSnap = snap;
-      for (const s of allStems) {
-        const ids = this.stemStatementIds(placementId, s);
-        if (ids.length > 0) {
-          curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
-        }
+      // All four stems' statements in one patch: ids are renumbered after every edit.
+      const ids = allStems.flatMap((s) => this.stemStatementIds(placementId, s));
+      if (ids.length > 0) {
+        curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
       }
       if (!isAlreadySoloed) {
         for (const s of allStems) {
@@ -411,6 +426,7 @@ class ProjectStore {
       await this.applySnapshot(curSnap);
     } catch (e) {
       this.error = String(e);
+      await this.adoptPartial(prev, snap, curSnap);
     }
   }
 
@@ -746,8 +762,9 @@ class ProjectStore {
 
     this.error = null;
     const prev = this.snapshot.script_text;
+    const start = this.snapshot;
+    let snap = start;
     try {
-      let snap = this.snapshot;
       for (const target of pendingKeys) {
         const match = snap.compiled.placements.find(
           (p) =>
@@ -768,6 +785,7 @@ class ProjectStore {
           : `Split song at ${splitBeat.toFixed(2)}b`;
     } catch (e) {
       this.error = String(e);
+      await this.adoptPartial(prev, start, snap);
     }
   }
 
@@ -811,8 +829,9 @@ class ProjectStore {
 
     this.error = null;
     const prev = this.snapshot.script_text;
+    const start = this.snapshot;
+    let snap = start;
     try {
-      let snap = this.snapshot;
       let mergedCount = 0;
       for (const spec of chainSpecs) {
         for (const rightStart of spec.rightStarts) {
@@ -850,6 +869,7 @@ class ProjectStore {
         mergedCount > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
     } catch (e) {
       this.error = String(e);
+      await this.adoptPartial(prev, start, snap);
     }
   }
 
@@ -1076,18 +1096,24 @@ class ProjectStore {
   private async isolateStems(before: CompiledMix, snap: ProjectSnapshot): Promise<ProjectSnapshot> {
     const steps = stemIsolationSteps(before, snap.compiled);
     if (steps.length === 0) return snap;
-    // Delete first, in one patch: statement ids are renumbered after each edit.
-    const ids = steps.flatMap((s) => s.deleteIds);
-    if (ids.length > 0) snap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
     let muted = 0;
-    for (const step of steps) {
-      if (!step.mute) continue;
-      for (const stem of step.mute.stems) {
-        for (const beat of [step.mute.from, step.mute.to]) {
-          snap = await backendIpc.addEffectKeyframe(step.deck, beat, `stem.${stem}`, '0%', true);
+    try {
+      // Delete first, in one patch: statement ids are renumbered after each edit.
+      const ids = steps.flatMap((s) => s.deleteIds);
+      if (ids.length > 0) snap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
+      for (const step of steps) {
+        if (!step.mute) continue;
+        for (const stem of step.mute.stems) {
+          for (const beat of [step.mute.from, step.mute.to]) {
+            snap = await backendIpc.addEffectKeyframe(step.deck, beat, `stem.${stem}`, '0%', true);
+          }
+          muted++;
         }
-        muted++;
       }
+    } catch (e) {
+      // The user's edit went in; keep it, and the mutes that did, and say what didn't.
+      this.isolationNote = `The edit is in, but the other stems could not be muted: ${e}`;
+      return snap;
     }
     this.isolationNote =
       muted > 0
@@ -1313,7 +1339,11 @@ class ProjectStore {
     const cleanName = name.trim() || 'mix_export';
     this.error = null;
     this.isExporting = true;
+    this.exportProgress = 0;
     this.statusMessage = `Rendering 24-bit FLAC for "${cleanName}"...`;
+    const unlisten = await backendIpc.onRenderProgress((f) => {
+      if (this.isExporting) this.exportProgress = f;
+    });
     try {
       let from: number | null = null;
       let to: number | null = null;
@@ -1332,10 +1362,25 @@ class ProjectStore {
       );
       this.statusMessage = `Exported bundle to ${dir}`;
     } catch (e) {
-      this.error = String(e);
-      this.statusMessage = 'Export failed';
+      if (String(e).includes(EXPORT_CANCELLED)) {
+        this.statusMessage = 'Export cancelled';
+      } else {
+        this.error = String(e);
+        this.statusMessage = 'Export failed';
+      }
     } finally {
+      unlisten();
       this.isExporting = false;
+      this.exportProgress = null;
+    }
+  }
+
+  /** Stops the export that is rendering (the mix's or the setlist's). */
+  async cancelExport() {
+    try {
+      await backendIpc.cancelExport();
+    } catch (e) {
+      this.error = String(e);
     }
   }
 
@@ -1425,6 +1470,8 @@ class ProjectStore {
     const nextPeaks: Record<string, PeakBucket[]> = {};
     const nextKeys: Record<string, string> = {};
     const fetches: Promise<void>[] = [];
+    // A newer snapshot may arrive while these fetch: only the newest one's peaks are kept.
+    const generation = ++this.peakGeneration;
 
     for (const [id, asset] of Object.entries(snap.compiled.tracks)) {
       const sourceKey = `${asset.path}:${asset.duration_samples}`;
@@ -1455,6 +1502,7 @@ class ProjectStore {
     if (fetches.length > 0) {
       await Promise.all(fetches);
     }
+    if (generation !== this.peakGeneration) return;
     this.peakSourceKeys = nextKeys;
     this.peaksByTrack = nextPeaks;
     try {

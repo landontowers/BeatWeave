@@ -1,4 +1,5 @@
-import { backendIpc } from '../ipc/client';
+import { message } from '@tauri-apps/plugin-dialog';
+import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
 import type { SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
@@ -156,16 +157,34 @@ class SetlistStore {
     return liveZones(set.songs, set.joints, projectStore.cursorBeat, projectStore.currentBpm);
   }
 
+  /** The changes waiting their turn, and how many there are. */
+  private queue: Promise<unknown> = Promise.resolve();
+  private waiting = 0;
+
+  /**
+   * Runs `task` once every change asked for before it has finished. Changes reach the backend
+   * one at a time, in the order they were made, so none works from a setlist another is about
+   * to replace, and an older answer never lands on top of a newer one.
+   */
   private async run<T>(label: string, task: () => Promise<T>): Promise<T | undefined> {
+    this.waiting++;
     this.busy = label;
-    this.error = null;
+    const turn = async (): Promise<T | undefined> => {
+      this.busy = label;
+      this.error = null;
+      try {
+        return await task();
+      } catch (e) {
+        this.error = String(e);
+        return undefined;
+      }
+    };
+    const result = this.queue.then(turn, turn);
+    this.queue = result.catch(() => undefined);
     try {
-      return await task();
-    } catch (e) {
-      this.error = String(e);
-      return undefined;
+      return await result;
     } finally {
-      this.busy = null;
+      if (--this.waiting === 0) this.busy = null;
     }
   }
 
@@ -230,7 +249,8 @@ class SetlistStore {
       this.exported = await backendIpc.setlistExport(name, cueSheet);
       projectStore.statusMessage = `Exported to ${this.exported.dir}`;
     } catch (e) {
-      this.error = `Export failed: ${String(e)}`;
+      if (String(e).includes(EXPORT_CANCELLED)) projectStore.statusMessage = 'Export cancelled';
+      else this.error = `Export failed: ${String(e)}`;
     } finally {
       unlisten();
       this.exportProgress = null;
@@ -371,6 +391,43 @@ class SetlistStore {
     return j !== null && j + 1 < (this.setlist?.joints.length ?? 0);
   }
 
+  /** The working mix as the open transition was when opened, to tell whether it has changed. */
+  private openedScript: string | null = null;
+
+  /** Whether the open transition has changes that are not saved. */
+  get transitionDirty(): boolean {
+    const editing = this.setlist?.editing;
+    if (!editing || this.openedScript === null) return false;
+    const now = this.editingInTimeline
+      ? projectStore.snapshot?.script_text
+      : this.editorHistory?.workspace === editing.workspace
+        ? this.editorHistory.script
+        : undefined;
+    return now !== undefined && now !== this.openedScript;
+  }
+
+  /**
+   * Before another transition replaces the open one: asks what to do with its unsaved changes.
+   * Returns whether to go on (saved or dropped), or not (cancelled, or the save failed).
+   */
+  private async settleOpenTransition(): Promise<boolean> {
+    if (!this.transitionDirty) return true;
+    const name = this.setlist?.editing?.name || 'The open transition';
+    const answer = await message(`${name} has changes that are not saved.`, {
+      title: 'Save the transition?',
+      kind: 'warning',
+      buttons: { yes: 'Save', no: 'Don’t Save', cancel: 'Cancel' },
+    });
+    if (answer === 'Save' || answer === 'Yes') return Boolean(await this.save(null));
+    if (answer === 'Don’t Save' || answer === 'No') {
+      await this.stopTransition();
+      await this.run('Closing transition', () => backendIpc.transitionCancel());
+      this.openedScript = null;
+      return true;
+    }
+    return false;
+  }
+
   /** Opens transition `joint` in the timeline editor, with its reach set as the loop range. */
   async editTransition(joint: number) {
     // The transition already open goes back to the editor as it was left, unsaved changes and all.
@@ -378,11 +435,13 @@ class SetlistStore {
       await this.show('transition');
       return;
     }
+    if (!(await this.settleOpenTransition())) return;
     const path = await this.run('Opening transition', () => backendIpc.transitionEdit(joint));
     if (!path) return;
     await this.refresh();
     if (projectStore.isPlaying || projectStore.isPaused) await projectStore.stop();
     await projectStore.openProject(path);
+    this.openedScript = projectStore.snapshot?.script_path === path ? projectStore.snapshot.script_text : null;
     this.editorHistory = null;
     this.loopOverlap();
     this.notes = [];
@@ -487,6 +546,7 @@ class SetlistStore {
     const wasPlayingIt = this.editingInTimeline;
     const saved = await this.run('Saving transition', () => backendIpc.transitionSave(variantName));
     if (!saved) return undefined;
+    this.openedScript = null;
     await this.stopTransition(wasPlayingIt);
     this.setlist = saved.view;
     this.notes = saved.notes;
@@ -519,6 +579,15 @@ class SetlistStore {
   }
 
   async discardTransition() {
+    if (this.transitionDirty) {
+      const answer = await message('Its changes since it was opened are lost.', {
+        title: 'Close the transition without saving?',
+        kind: 'warning',
+        buttons: { ok: 'Close Without Saving', cancel: 'Keep Editing' },
+      });
+      if (answer !== 'Close Without Saving' && answer !== 'Ok') return;
+    }
+    this.openedScript = null;
     await this.stopTransition();
     await this.run('Closing transition', () => backendIpc.transitionCancel());
     await this.refresh();

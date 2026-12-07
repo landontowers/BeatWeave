@@ -16,6 +16,7 @@ exclude = ["vendor/block"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
@@ -36,3 +37,25 @@ clap = { version = "4.6", features = ["derive"] }
 # this copy fixes it. See vendor/block/PATCHED.md, and remove it once wgpu no longer uses metal.
 [patch.crates-io]
 block = { path = "vendor/block" }
+
+# Dev and test builds: optimise the audio maths, so tests that analyse or render audio take
+# seconds instead of minutes. Our other crates, tauri and wgpu stay at opt-level 0 for fast,
+# debuggable builds. (Measured: workspace tests 328 s -> 48 s; see docs/review/07-tests.md TEST-1.)
+[profile.dev.package]
+rubato = { opt-level = 3 }
+realfft = { opt-level = 3 }
+rustfft = { opt-level = 3 }
+stratum-dsp = { opt-level = 3 }
+claxon = { opt-level = 3 }
+ebur128 = { opt-level = 3 }
+libflac-sys = { opt-level = 3 }
+blake3 = { opt-level = 3 }
+num-complex = { opt-level = 3 }
+transpose = { opt-level = 3 }
+strength_reduce = { opt-level = 3 }
+primal-check = { opt-level = 3 }
+dasp_sample = { opt-level = 3 }
+dasp_frame = { opt-level = 3 }
+mix-dsp = { opt-level = 3 }
+mix-analysis = { opt-level = 3 }
+mix-engine = { opt-level = 3 }

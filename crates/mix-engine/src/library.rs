@@ -80,6 +80,48 @@ pub struct LibrarySnapshot {
     pub song_folders: std::collections::BTreeMap<String, String>,
 }
 
+/// The song files an import found, with what can be read of them without the library: walked,
+/// fingerprinted, tagged and looked up in the analysis cache. That is the slow part of an import
+/// (seconds to minutes for a big folder), so it runs before taking the library's lock.
+#[derive(Default)]
+pub struct ImportScan {
+    files: Vec<ScannedFile>,
+}
+
+struct ScannedFile {
+    path: PathBuf,
+    /// The directory imported, when the file was found inside one.
+    root: Option<PathBuf>,
+    hash: Option<String>,
+    title: String,
+    artist: Option<String>,
+    duration_sec: Option<f64>,
+    cached: Option<AnalyzedTrack>,
+}
+
+impl ImportScan {
+    /// Reads the `.flac` files in `inputs` (files, or directories searched recursively), except
+    /// those in `skip`.
+    pub fn read(cache: &AnalysisCache, inputs: &[PathBuf], skip: &HashSet<String>) -> Self {
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for input in inputs {
+            let root = input.is_dir().then(|| normalize_path(input));
+            for path in collect_flac_files(std::slice::from_ref(input)) {
+                let key = path.to_string_lossy().into_owned();
+                if skip.contains(&key) || !seen.insert(key) {
+                    continue;
+                }
+                let hash = fingerprint_file(&path).ok();
+                let (title, artist, duration_sec) = read_display_metadata(&path);
+                let cached = cache.try_load_cached(title.clone(), &path).ok().flatten();
+                files.push(ScannedFile { path, root: root.clone(), hash, title, artist, duration_sec, cached });
+            }
+        }
+        ImportScan { files }
+    }
+}
+
 /// What an import did.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ImportReport {
@@ -329,6 +371,22 @@ impl LibraryIndex {
     /// is skipped, unless that path no longer exists, in which case the song moves to the new
     /// one. Songs already in the library keep their folder.
     pub fn import_into(&mut self, cache: &AnalysisCache, inputs: &[PathBuf], folder: Option<&str>) -> ImportReport {
+        let scan = ImportScan::read(cache, inputs, &self.imported_paths());
+        self.merge_import(scan, folder)
+    }
+
+    /// The paths an import can skip: songs already in the library that did not fail.
+    pub fn imported_paths(&self) -> HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.status != LibraryTrackStatus::Failed)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Adds the songs an [`ImportScan`] found; see [`Self::import_into`]. Only reads memory and
+    /// writes the index, so it is quick enough to run under the library's lock.
+    pub fn merge_import(&mut self, scan: ImportScan, folder: Option<&str>) -> ImportReport {
         let mut report = ImportReport::default();
         let base_ts = now_ms();
         let folder = folder.filter(|f| self.org.folder(f).is_some()).map(str::to_string);
@@ -337,100 +395,92 @@ impl LibraryIndex {
             .values()
             .filter_map(|e| Some((e.content_hash.clone()?, e.path.clone())))
             .collect();
-        let mut idx = 0u64;
 
-        for input in inputs {
-            let root = input.is_dir().then(|| normalize_path(input));
-            for path in collect_flac_files(std::slice::from_ref(input)) {
-                idx += 1;
-                let key = path.to_string_lossy().into_owned();
-                if self.entries.get(&key).is_some_and(|e| e.status != LibraryTrackStatus::Failed) {
+        for (idx, found) in scan.files.into_iter().enumerate() {
+            let ScannedFile { path, root, hash, title, artist, duration_sec, cached } = found;
+            let key = path.to_string_lossy().into_owned();
+            // Imported meanwhile (another import, while this one scanned).
+            if self.entries.get(&key).is_some_and(|e| e.status != LibraryTrackStatus::Failed) {
+                continue;
+            }
+
+            // The same song at another path: keep one.
+            if let Some(other) = hash.as_ref().and_then(|h| by_hash.get(h)).filter(|o| **o != key).cloned() {
+                if Path::new(&other).exists() {
+                    report.duplicates.push(format!("{key} is already in the library as {other}"));
                     continue;
                 }
-                let hash = fingerprint_file(&path).ok();
-
-                // The same song at another path: keep one.
-                if let Some(other) = hash.as_ref().and_then(|h| by_hash.get(h)).filter(|o| **o != key).cloned() {
-                    if Path::new(&other).exists() {
-                        report.duplicates.push(format!("{key} is already in the library as {other}"));
-                        continue;
+                if let Some(mut moved) = self.entries.remove(&other) {
+                    moved.path = key.clone();
+                    if moved.status == LibraryTrackStatus::Failed {
+                        moved.status = LibraryTrackStatus::Pending;
+                        moved.error = None;
+                        match &cached {
+                            Some(cached) => entry_from_analysis(&mut moved, cached),
+                            None => report.queued += 1,
+                        }
                     }
-                    if let Some(mut moved) = self.entries.remove(&other) {
-                        moved.path = key.clone();
-                        if moved.status == LibraryTrackStatus::Failed {
-                            moved.status = LibraryTrackStatus::Pending;
-                            moved.error = None;
-                            if let Ok(Some(cached)) = cache.try_load_cached(moved.title.clone(), &path) {
-                                entry_from_analysis(&mut moved, &cached);
-                            } else {
-                                report.queued += 1;
-                            }
-                        }
-                        self.entries.insert(key.clone(), moved);
-                        if let Some(h) = &hash {
-                            by_hash.insert(h.clone(), key.clone());
-                        }
-                        report.relocated += 1;
-                        continue;
+                    self.entries.insert(key.clone(), moved);
+                    if let Some(h) = &hash {
+                        by_hash.insert(h.clone(), key.clone());
                     }
+                    report.relocated += 1;
+                    continue;
                 }
+            }
 
-                let (title, artist, duration_sec) = read_display_metadata(&path);
-                let mut entry = LibraryEntry {
-                    path: key.clone(),
-                    title: title.clone(),
-                    artist,
-                    duration_sec,
-                    bpm: None,
-                    first_downbeat_sec: None,
-                    key: None,
-                    integrated_lufs: None,
-                    status: LibraryTrackStatus::Pending,
-                    error: None,
-                    added_at_ms: base_ts.saturating_add(idx),
-                    content_hash: hash.clone(),
-                    stem_status: StemStatus::NotSplit,
-                    stem_progress: None,
-                    stem_stage: None,
-                    stem_provider: None,
-                    stem_error: None,
-                    stem_files: None,
-                };
-                if let Ok(Some(cached)) = cache.try_load_cached(title, &path) {
-                    entry_from_analysis(&mut entry, &cached);
-                } else {
-                    report.queued += 1;
-                }
-                let was_known = self.entries.insert(key.clone(), entry).is_some();
-                if !was_known {
-                    report.added += 1;
-                }
+            let mut entry = LibraryEntry {
+                path: key.clone(),
+                title,
+                artist,
+                duration_sec,
+                bpm: None,
+                first_downbeat_sec: None,
+                key: None,
+                integrated_lufs: None,
+                status: LibraryTrackStatus::Pending,
+                error: None,
+                added_at_ms: base_ts.saturating_add(idx as u64 + 1),
+                content_hash: hash.clone(),
+                stem_status: StemStatus::NotSplit,
+                stem_progress: None,
+                stem_stage: None,
+                stem_provider: None,
+                stem_error: None,
+                stem_files: None,
+            };
+            match &cached {
+                Some(cached) => entry_from_analysis(&mut entry, cached),
+                None => report.queued += 1,
+            }
+            let was_known = self.entries.insert(key.clone(), entry).is_some();
+            if !was_known {
+                report.added += 1;
+            }
 
-                // Its folder: the target, or the folder mirroring its directory.
-                if let Some(h) = &hash {
-                    by_hash.insert(h.clone(), key.clone());
-                    if !self.org.song_folders.contains_key(h) {
-                        let mut target = folder.clone();
-                        if let Some(root) = &root {
-                            let mut dirs: Vec<String> = Vec::new();
-                            if let Some(name) = root.file_name() {
-                                dirs.push(name.to_string_lossy().into_owned());
-                            }
-                            if let Some(rel) = path.parent().and_then(|p| p.strip_prefix(root).ok()) {
-                                dirs.extend(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
-                            }
-                            for d in dirs {
-                                target = Some(self.org.ensure_folder(&d, target.as_deref()));
-                            }
+            // Its folder: the target, or the folder mirroring its directory.
+            if let Some(h) = &hash {
+                by_hash.insert(h.clone(), key.clone());
+                if !self.org.song_folders.contains_key(h) {
+                    let mut target = folder.clone();
+                    if let Some(root) = &root {
+                        let mut dirs: Vec<String> = Vec::new();
+                        if let Some(name) = root.file_name() {
+                            dirs.push(name.to_string_lossy().into_owned());
                         }
-                        if let Some(t) = target {
-                            self.org.song_folders.insert(h.clone(), t);
+                        if let Some(rel) = path.parent().and_then(|p| p.strip_prefix(root).ok()) {
+                            dirs.extend(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
                         }
+                        for d in dirs {
+                            target = Some(self.org.ensure_folder(&d, target.as_deref()));
+                        }
+                    }
+                    if let Some(t) = target {
+                        self.org.song_folders.insert(h.clone(), t);
                     }
                 }
             }
         }
-
         self.persist();
         self.persist_org();
         report

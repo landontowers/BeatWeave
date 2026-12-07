@@ -46,12 +46,13 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             libxdo-dev \
-            patchelf
+            patchelf \
+            cmake
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
@@ -68,10 +69,11 @@ jobs:
           npm --prefix ui ci
           npm --prefix ui run check
           npm --prefix ui test
+          npm --prefix ui run build
 
-      - name: Run Rust workspace tests (Linux)
-        if: matrix.os_name == 'linux'
-        run: cargo test --workspace
+      # mix-tauri embeds ui/dist at compile time, so the UI is built above first.
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
 
       - name: Build Tauri bundle
         working-directory: crates/mix-tauri

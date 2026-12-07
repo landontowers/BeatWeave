@@ -525,7 +525,10 @@
           {#if exporting}
             <div class="strip-head">
               <strong>Exporting “{exportName.trim() || view.name}”…</strong>
-              <span class="tabular">{Math.floor((setlistStore.exportProgress ?? 0) * 100)}%</span>
+              <span>
+                <span class="tabular">{Math.floor((setlistStore.exportProgress ?? 0) * 100)}%</span>
+                <button type="button" class="link" onclick={() => void projectStore.cancelExport()}>Cancel</button>
+              </span>
             </div>
             <div class="progress" aria-hidden="true">
               <div class="progress-fill" style:width={`${(setlistStore.exportProgress ?? 0) * 100}%`}></div>
@@ -831,7 +834,7 @@
                 <button
                   type="button"
                   class="ui-btn small"
-                  disabled={live}
+                  disabled={live || setlistStore.busy !== null}
                   title={live ? 'Stop the set to edit a transition' : 'Edit this transition in the timeline'} use:tutorial={'setlist.joint-edit'}
                   onclick={() => void setlistStore.editTransition(i)}
                 >
@@ -929,6 +932,33 @@
         }}>{treeOpen ? 'Hide folders' : 'Folders & crates'}</button
       >
     </div>
+    <div class="lib-import">
+      <button
+        type="button"
+        class="ui-btn primary"
+        use:tutorial={'console.import-files'}
+        title={`Import one or more FLAC files into ${libraryStore.importTarget}. Songs already in the library are not added twice`}
+        onclick={() => void libraryStore.importFiles()}>+ Files</button
+      >
+      <button
+        type="button"
+        class="ui-btn"
+        use:tutorial={'console.import-folder'}
+        title={`Import every FLAC in a folder into ${libraryStore.importTarget}, as a library folder of the same name (its subfolders too)`}
+        onclick={() => void libraryStore.importFolders()}>+ Folder</button
+      >
+    </div>
+    {#if projectStore.library.analyzing || projectStore.library.pending > 0}
+      {@const done = projectStore.library.ready + projectStore.library.failed}
+      {@const pct = projectStore.library.total > 0 ? Math.round((done / projectStore.library.total) * 100) : 0}
+      <div class="lib-progress" use:tutorial={'console.analysis-progress'}>
+        <div class="lib-progress-head tabular">
+          <span class="what">{projectStore.library.analyzing ? `Analyzing: ${projectStore.library.analyzing}` : 'Queued for analysis'}</span>
+          <span>{projectStore.library.pending} left</span>
+        </div>
+        <div class="lib-progress-bar"><div class="lib-progress-fill" style:width={`${pct}%`}></div></div>
+      </div>
+    {/if}
     {#if treeOpen}
       <div class="lib-tree">
         <LibraryTree />
@@ -1021,7 +1051,7 @@
       {:else}
         <li class="lib-empty">
           {projectStore.library.total === 0
-            ? 'The library is empty: import songs from the timeline’s library panel.'
+            ? 'The library is empty: import songs with + Files or + Folder above.'
             : query.trim()
               ? 'No songs match.'
               : librarySelection.kind === 'crate'
@@ -1929,6 +1959,49 @@
 
   .search {
     margin: 0 12px 8px;
+  }
+
+  .lib-import {
+    display: flex;
+    gap: 6px;
+    padding: 0 12px 8px;
+  }
+
+  .lib-import .ui-btn {
+    flex: 1;
+  }
+
+  .lib-progress {
+    margin: 0 12px 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .lib-progress-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+
+  .lib-progress-head .what {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lib-progress-bar {
+    height: 3px;
+    border-radius: 2px;
+    background: var(--bg-control);
+    overflow: hidden;
+  }
+
+  .lib-progress-fill {
+    height: 100%;
+    background: var(--accent-primary);
+    transition: width 0.3s ease;
   }
 
   .lib-tree {

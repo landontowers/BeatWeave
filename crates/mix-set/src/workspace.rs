@@ -522,6 +522,7 @@ pub fn read_workspace(
             "decks A and B hold the transition's two songs, one after the other (this one has {n}); put other audio on deck C or D"
         )));
     }
+    let tempo_moved = imported.tempo_moves.first().copied().unwrap_or(false);
     let mut t = imported.transitions.into_iter().next().unwrap();
     if !t.is_for(&original.from.hash, &original.to.hash) {
         return Err(SetError::Invalid(format!(
@@ -547,6 +548,16 @@ pub fn read_workspace(
     }
     let body = |i: usize| imported.setlist.entries[i].bpm.or(imported.setlist.master_bpm).unwrap_or(0.0);
     let tempos = [body(0), body(1)];
+    // With A and B at one tempo the working file has no tempo statement to read the change
+    // back from: keep the transition's own, scaled to its (perhaps new) length.
+    if !tempo_moved {
+        t.tempo = original.tempo.clone();
+        if original.length > 0.0 && (t.length - original.length).abs() > 1e-9 {
+            let k = t.length.max(0.0) / original.length;
+            t.tempo.start = (t.tempo.start * k).clamp(0.0, t.length.max(0.0));
+            t.tempo.end = (t.tempo.end * k).clamp(t.tempo.start, t.length.max(0.0));
+        }
+    }
     Ok(EditedTransition { transition: t, grids: imported.grids, notes: imported.notes, moved, clip_files, tempos })
 }
 
@@ -650,6 +661,39 @@ mod tests {
         let back = read_workspace(&third, &saved, &set.fx, &songs, files).unwrap();
         assert!(back.moved.iter().any(|n| n.starts_with("a.flac moved from deck A to deck C")), "{:?}", back.moved);
         assert_eq!(back.transition.clips.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn a_transitions_tempo_change_survives_the_editor() {
+        use crate::transition::{TempoChange, TempoCurve};
+        with_files(|files| {
+            let songs = library();
+            let mut saved = sample("tr_ab", "a", "b");
+            saved.stems.clear();
+            saved.tempo = TempoChange { start: 12.0, end: 16.0, curve: TempoCurve::Linear };
+            let mut set = Setlist::new("t");
+            set.insert(0, "a", "a.flac");
+            set.insert(1, "b", "b.flac");
+            let open = |set: &Setlist, t: &Transition| {
+                let store = TransitionStore::in_memory(vec![t.clone()]);
+                let compiled = compile_setlist(set, &store, &songs).unwrap();
+                let src = transition_workspace(set, &compiled, 0, &songs, files.media).unwrap();
+                read_workspace(&src, t, &set.fx, &songs, files).unwrap().transition
+            };
+
+            // A and B at one tempo: nothing in the file to read, so it is kept as it was.
+            assert_eq!(open(&set, &saved).tempo, saved.tempo);
+
+            // A cut, A at 120 and B at 128: still a cut, at the same beat.
+            set.entries[1].bpm = Some(128.0);
+            let mut cut = saved.clone();
+            cut.tempo = TempoChange { start: 8.0, end: 8.0, curve: TempoCurve::SCurve };
+            let back = open(&set, &cut).tempo;
+            assert_eq!((back.start, back.end), (8.0, 8.0));
+
+            // A ramp over part of the transition keeps its span and curve.
+            assert_eq!(open(&set, &saved).tempo, saved.tempo);
+        });
     }
 
     #[test]

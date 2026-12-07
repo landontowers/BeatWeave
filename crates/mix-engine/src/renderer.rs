@@ -943,9 +943,15 @@ impl MixPlaybackEngine {
             if let Ok(guard) = live_s.try_read() {
                 if guard.0 != self.stems_rev {
                     self.stems_rev = guard.0;
-                    self.stems_cache = guard.1.clone();
+                    // Merged, never replaced: the service's map holds only what it decoded,
+                    // while this engine may have decoded more for songs that came in since.
+                    for (id, stems) in &guard.1 {
+                        self.stems_cache.insert(id.clone(), stems.clone());
+                    }
                     for ap in self.active.values_mut() {
-                        ap.stems = self.stems_cache.get(&ap.track_id).cloned();
+                        if let Some(stems) = self.stems_cache.get(&ap.track_id) {
+                            ap.stems = Some(stems.clone());
+                        }
                     }
                 }
             }
@@ -1174,6 +1180,9 @@ fn tempo_continues(old: &TempoMap, new: &TempoMap, cursor: u64, sr: u32) -> bool
     (b_old - b_new).abs() <= 1e-6 && (old.bpm_at_beat(b_old) - new.bpm_at_beat(b_new)).abs() <= 1e-6
 }
 
+/// The error a cancelled render ends with.
+pub const RENDER_CANCELLED: &str = "the export was cancelled";
+
 /// Renders a `[start_sec, end_sec]` window (or full mix if `end_sec` is `None`) to `RenderedAudio`.
 pub fn render_mix_range(
     mix: &CompiledMix,
@@ -1226,7 +1235,8 @@ pub fn render_mix_range_with_stems(
 
 /// Renders the mix from `start_sec` (to `end_sec`, or its end) straight into a 24-bit FLAC
 /// file, block by block: the whole recording is never held in memory. `on_progress` gets the
-/// fraction done.
+/// fraction done. Setting `cancel` stops the render with an error and leaves no file behind.
+#[allow(clippy::too_many_arguments)]
 pub fn render_mix_to_flac(
     mix: &CompiledMix,
     start_sec: f64,
@@ -1235,6 +1245,7 @@ pub fn render_mix_to_flac(
     stem_cache: Option<&StemCache>,
     output_flac: &std::path::Path,
     mut on_progress: Option<&mut dyn FnMut(f64)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), MixError> {
     let mut engine = MixPlaybackEngine::new(mix.clone(), HashMap::new(), start_sec, end_sec, opts.clone())?;
     if let Some(sc) = stem_cache {
@@ -1244,6 +1255,9 @@ pub fn render_mix_to_flac(
     let sample_rate = engine.sample_rate();
     let mut done = 0usize;
     mix_analysis::encode_flac_24bit_streaming(output_flac, sample_rate, Some(total as u64), |left, right| {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(MixError::DspProcess(RENDER_CANCELLED.into()));
+        }
         let Some((l, r, _)) = engine.next_block()? else { return Ok(false) };
         left.extend_from_slice(l);
         right.extend_from_slice(r);

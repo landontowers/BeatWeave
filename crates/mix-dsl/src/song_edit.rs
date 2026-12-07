@@ -838,7 +838,7 @@ struct NewPlay<'a> {
 /// Edits adding a `track` declaration (before the timeline) and a `play` of it (at the
 /// timeline's end).
 fn new_song_edits(src: &str, ast: &MixScript, song: &NewPlay) -> [Edit; 2] {
-    let path = song.path.replace('\\', "\\\\").replace('"', "\\\"");
+    let path = crate::lexer::escape_str(&song.path);
     let props: String = song.props.iter().map(|p| format!("  {p}\n")).collect();
     let decl = format!("track {} \"{path}\" {{\n{props}}}\n\n", song.track_id);
     let decl_at = ast
@@ -1181,7 +1181,7 @@ pub fn paste_songs(
             None => {
                 let id = free_id(&taken, &song.track_id);
                 taken.insert(id.clone());
-                let path = script_path(&song.file).replace('\\', "\\\\").replace('"', "\\\"");
+                let path = crate::lexer::escape_str(&script_path(&song.file));
                 let props: String = song.track_props.iter().map(|p| format!("  {p}\n")).collect();
                 decls.push_str(&format!("track {id} \"{path}\" {{\n{props}}}\n\n"));
                 id

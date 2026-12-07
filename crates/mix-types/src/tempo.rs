@@ -30,11 +30,35 @@ struct SamplePoint {
 
 /// Integral-based tempo map supporting constant segments and smooth BPM ramps
 /// without cumulative rounding drift.
+///
+/// Serialized as its segments only: the lookup table is rebuilt from them on load. (It is 64
+/// points per beat of every ramp, megabytes for a long set, and was sent with every snapshot.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(into = "TempoMapData", try_from = "TempoMapData")]
 pub struct TempoMap {
     segments: Vec<TempoSegment>,
     /// Precomputed cumulative time lookup table for S-curve and multi-segment queries.
     lut: Vec<SamplePoint>,
+}
+
+/// What a [`TempoMap`] is stored and sent as.
+#[derive(Serialize, Deserialize)]
+struct TempoMapData {
+    segments: Vec<TempoSegment>,
+}
+
+impl From<TempoMap> for TempoMapData {
+    fn from(map: TempoMap) -> Self {
+        TempoMapData { segments: map.segments }
+    }
+}
+
+impl TryFrom<TempoMapData> for TempoMap {
+    type Error = MixError;
+
+    fn try_from(data: TempoMapData) -> Result<Self, MixError> {
+        TempoMap::from_segments(data.segments)
+    }
 }
 
 const SCURVE_SUBDIVISIONS_PER_BEAT: usize = 64;
@@ -282,6 +306,21 @@ fn invert_linear(b0: f64, b1: f64, span_b: f64, dt: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_tempo_map_is_sent_as_its_segments_and_rebuilt() {
+        let map = TempoMap::from_segments(vec![
+            TempoSegment { start_beat: 0.0, end_beat: Some(64.0), start_bpm: 120.0, end_bpm: 120.0, curve: TempoCurveKind::Linear },
+            TempoSegment { start_beat: 64.0, end_beat: Some(128.0), start_bpm: 120.0, end_bpm: 128.0, curve: TempoCurveKind::SCurve },
+            TempoSegment { start_beat: 128.0, end_beat: None, start_bpm: 128.0, end_bpm: 128.0, curve: TempoCurveKind::Linear },
+        ])
+        .unwrap();
+        let json = serde_json::to_string(&map).unwrap();
+        assert!(!json.contains("lut") && json.len() < 600, "{json}");
+        let back: TempoMap = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, map);
+    }
+
     use super::*;
 
     #[test]

@@ -42,6 +42,9 @@ pub struct Imported {
     pub grids: Vec<(String, GridOverride)>,
     /// What could not be carried over, in words.
     pub notes: Vec<String>,
+    /// For each transition, whether the tempo moved in it. When it didn't, its `tempo` is only
+    /// a default (the whole transition), not something the `.mix` said.
+    pub tempo_moves: Vec<bool>,
 }
 
 /// Where effects may sit: inside a transition, give or take this many beats.
@@ -232,7 +235,9 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
         let bpm = bpm.unwrap_or(song.info.bpm);
         let downbeat = downbeat.unwrap_or(song.info.downbeat_sec);
         if (bpm - song.info.bpm).abs() > 0.01 || (downbeat - song.info.downbeat_sec).abs() > 0.005 {
-            grids.push((song.hash.clone(), GridOverride { file: file_name(&song.info), bpm, downbeat_sec: downbeat }));
+            let grid = GridOverride { file: file_name(&song.info), bpm, downbeat_sec: downbeat };
+            grid.check().map_err(|e| SetError::Invalid(format!("track `{id}`: {e}")))?;
+            grids.push((song.hash.clone(), grid));
         }
         found.insert(id.clone(), (song, bpm, downbeat));
     }
@@ -248,6 +253,7 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
     // The joints.
     let n = songs.len();
     let mut transitions = Vec::new();
+    let mut tempo_moves = Vec::new();
     for i in 0..n - 1 {
         let (a, b) = (&songs[i], &songs[i + 1]);
         let at = b.start();
@@ -259,6 +265,8 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
             notes.push(format!("{}, {} and {} play at once: only pairs are kept", file_of(a), file_of(b), file_of(c)));
         }
         let tempo = tempo_change(&mix.tempo_map, at, length.max(0.0));
+        tempo_moves.push(tempo.is_some());
+        let tempo = tempo.unwrap_or(TempoChange { start: 0.0, end: length.max(0.0), curve: TempoCurve::SCurve });
         let song_ref = |s: &Song| {
             let (song, bpm, downbeat) = song_of(s);
             SongRef { hash: song.hash.clone(), file: file_name(&song.info), bpm: *bpm, downbeat_sec: *downbeat }
@@ -386,13 +394,25 @@ pub(crate) fn import_with_clips(src: &str, name: &str, find: &mut FindSong, give
             out: transitions.get(i).map_or(JointChoice::Resolve, |t| JointChoice::Transition(t.id.clone())),
         });
     }
-    Ok(Imported { setlist, transitions, grids, notes })
+    Ok(Imported { setlist, transitions, grids, notes, tempo_moves })
 }
 
-/// When, within `[at, at + length]`, the tempo moves: the span of the tempo map's ramps there
-/// (the whole transition if there are none).
-fn tempo_change(map: &mix_types::TempoMap, at: f64, length: f64) -> TempoChange {
+/// When, within `[at, at + length]`, the tempo moves: the span of the tempo map's ramps there,
+/// or the beat of a step from one steady tempo to another (a cut). `None` when the tempo doesn't
+/// move there at all.
+fn tempo_change(map: &mix_types::TempoMap, at: f64, length: f64) -> Option<TempoChange> {
     let mut span: Option<(f64, f64, TempoCurve)> = None;
+    for pair in map.segments().windows(2) {
+        let (prev, next) = (&pair[0], &pair[1]);
+        let step = (prev.end_bpm - next.start_bpm).abs() > 1e-6;
+        if step && next.start_beat > at - 1e-6 && next.start_beat < at + length + 1e-6 {
+            let t = (next.start_beat - at).clamp(0.0, length);
+            span = Some(match span {
+                None => (t, t, TempoCurve::SCurve),
+                Some((l, h, c)) => (l.min(t), h.max(t), c),
+            });
+        }
+    }
     for seg in map.segments() {
         let seg_end = seg.end_beat.unwrap_or(f64::INFINITY);
         let ramps = (seg.start_bpm - seg.end_bpm).abs() > 1e-6;
@@ -409,8 +429,7 @@ fn tempo_change(map: &mix_types::TempoMap, at: f64, length: f64) -> TempoChange 
             Some((l, h, c)) => (l.min(lo), h.max(hi), c),
         });
     }
-    let (start, end, curve) = span.unwrap_or((0.0, length, TempoCurve::SCurve));
-    TempoChange { start, end, curve }
+    span.map(|(start, end, curve)| TempoChange { start, end, curve })
 }
 
 /// Whether `copy_songs` takes this top-level statement into a song: a deck effect lying wholly

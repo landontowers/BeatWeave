@@ -20,10 +20,27 @@ pub struct GridOverride {
     pub downbeat_sec: f64,
 }
 
+impl GridOverride {
+    /// A grid the engine can play: a finite tempo in 40–300 BPM and a finite downbeat, not
+    /// before the start of the file.
+    pub fn check(&self) -> Result<(), String> {
+        if !(self.bpm.is_finite() && (40.0..=300.0).contains(&self.bpm)) {
+            return Err(format!("{}: {} BPM is not a usable tempo (40 to 300)", self.file, self.bpm));
+        }
+        if !(self.downbeat_sec.is_finite() && self.downbeat_sec >= 0.0) {
+            return Err(format!("{}: a downbeat at {}s is not usable", self.file, self.downbeat_sec));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GridOverrides {
     path: PathBuf,
     grids: BTreeMap<String, GridOverride>,
+    /// Entries that were skipped when the file was read, and why. One bad line must not take
+    /// every setlist down with it.
+    pub problems: Vec<String>,
 }
 
 impl GridOverrides {
@@ -32,29 +49,39 @@ impl GridOverrides {
         let path = path.into();
         let src = match std::fs::read_to_string(&path) {
             Ok(src) => src,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GridOverrides { path, grids: BTreeMap::new() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GridOverrides { path, ..Default::default() }),
             Err(e) => return Err(SetError::Io(format!("{}: {e}", path.display()))),
         };
         let mut grids = BTreeMap::new();
+        let mut problems = Vec::new();
         for item in text::items(&src).map_err(|e| SetError::Invalid(format!("{}: {e}", path.display())))? {
-            let fail = |msg: String| SetError::Invalid(format!("{}: {msg}", path.display()));
-            if item.keyword != "song" {
-                return Err(fail(format!("unknown item `{}`", item.keyword)));
+            let read = || -> Result<(String, GridOverride), String> {
+                if item.keyword != "song" {
+                    return Err(format!("unknown item `{}`", item.keyword));
+                }
+                let file = text::string_arg(&src, &item, 0).map_err(|e| e.to_string())?;
+                let props = match item.body {
+                    Some(body) => text::assigns(&src, body).map_err(|e| e.to_string())?,
+                    None => Vec::new(),
+                };
+                let hash = text::want_string(&src, &props, "hash").map_err(|e| e.to_string())?;
+                let bpm = text::want_number(&src, &props, "bpm").map_err(|e| e.to_string())?;
+                let (Some(hash), Some(bpm)) = (hash, bpm) else {
+                    return Err(format!("`song \"{file}\"` needs `hash` and `bpm`"));
+                };
+                let downbeat_sec = text::want_seconds(&src, &props, "downbeat").map_err(|e| e.to_string())?.unwrap_or(0.0);
+                let grid = GridOverride { file, bpm, downbeat_sec };
+                grid.check()?;
+                Ok((hash, grid))
+            };
+            match read() {
+                Ok((hash, grid)) => {
+                    grids.insert(hash, grid);
+                }
+                Err(e) => problems.push(format!("{}: skipped an entry: {e}", path.display())),
             }
-            let file = text::string_arg(&src, &item, 0).map_err(|e| fail(e.to_string()))?;
-            let props = match item.body {
-                Some(body) => text::assigns(&src, body).map_err(|e| fail(e.to_string()))?,
-                None => Vec::new(),
-            };
-            let hash = text::want_string(&src, &props, "hash").map_err(|e| fail(e.to_string()))?;
-            let bpm = text::want_number(&src, &props, "bpm").map_err(|e| fail(e.to_string()))?;
-            let (Some(hash), Some(bpm)) = (hash, bpm) else {
-                return Err(fail(format!("`song \"{file}\"` needs `hash` and `bpm`")));
-            };
-            let downbeat_sec = text::want_seconds(&src, &props, "downbeat").map_err(|e| fail(e.to_string()))?.unwrap_or(0.0);
-            grids.insert(hash, GridOverride { file, bpm, downbeat_sec });
         }
-        Ok(GridOverrides { path, grids })
+        Ok(GridOverrides { path, grids, problems })
     }
 
     pub fn in_memory() -> Self {
@@ -79,6 +106,7 @@ impl GridOverrides {
 
     /// Sets a song's grid and writes the file.
     pub fn set(&mut self, hash: &str, grid: GridOverride) -> Result<(), SetError> {
+        grid.check().map_err(SetError::Invalid)?;
         self.grids.insert(hash.into(), grid);
         self.write()
     }
@@ -109,9 +137,7 @@ impl GridOverrides {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, &self.path)?;
+        mix_types::write_replace(&self.path, out)?;
         Ok(())
     }
 }
@@ -154,6 +180,23 @@ mod tests {
         .into();
         let fixed = WithGrids { songs: &songs, grids: &back }.song("abc").unwrap();
         assert_eq!((fixed.bpm, fixed.downbeat_sec, fixed.duration_sec), (125.0, 0.849, 180.0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_bad_entry_is_skipped_and_never_written() {
+        let path = std::env::temp_dir().join(format!("mix-set-grids-bad-{}.txt", std::process::id()));
+        std::fs::write(
+            &path,
+            "song \"ok.flac\" { hash = \"aa\" bpm = 124.000 downbeat = 0.1s }\nsong \"bad.flac\" { hash = \"bb\" bpm = inf }\n",
+        )
+        .unwrap();
+        let mut grids = GridOverrides::open(&path).unwrap();
+        assert!(grids.get("aa").is_some() && grids.get("bb").is_none());
+        assert_eq!(grids.problems.len(), 1, "{:?}", grids.problems);
+        let inf = GridOverride { file: "x.flac".into(), bpm: f64::INFINITY, downbeat_sec: 0.0 };
+        assert!(grids.set("cc", inf).is_err());
+        assert!(grids.set("cc", GridOverride { file: "x.flac".into(), bpm: 128.0, downbeat_sec: f64::NAN }).is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

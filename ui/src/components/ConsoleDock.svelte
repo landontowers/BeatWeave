@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { open } from '@tauri-apps/plugin-dialog';
   import {
     EFFECT_CONTROLS,
     MANIP_CATEGORIES,
@@ -53,10 +52,6 @@
   );
 
   let libraryTreeOpen = $state(globalThis.localStorage?.getItem('djmix.dockTreeOpen') !== 'false');
-  /** Where imports go, in words. */
-  const importTarget = $derived(
-    libraryStore.importFolder ? `“${folderPath(projectStore.library.folders, libraryStore.importFolder)}”` : 'the Library',
-  );
   const filteredLibraryTracks = $derived.by(() => {
     const q = libraryQuery.trim().toLowerCase();
     const list = libraryStore.filter(projectStore.library.tracks).filter((t) => {
@@ -81,26 +76,6 @@
     const m = Math.floor(whole / 60);
     const s = whole % 60;
     return `${m}:${String(s).padStart(2, '0')}`;
-  }
-
-  async function handleImportLibraryFiles() {
-    const selected = await open({
-      multiple: true,
-      filters: [{ name: 'FLAC Audio', extensions: ['flac'] }],
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    await projectStore.importLibraryPaths(paths, libraryStore.importFolder);
-  }
-
-  async function handleImportLibraryFolder() {
-    const selected = await open({
-      directory: true,
-      multiple: true,
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    await projectStore.importLibraryPaths(paths, libraryStore.importFolder);
   }
 
   /** The pending "Insert song after…" / "Replace with…" pick, while its song still exists. */
@@ -540,8 +515,8 @@
             type="button"
             class="ui-btn primary half"
             use:tutorial={'console.import-files'}
-            title={`Import one or more FLAC files into ${importTarget}. Songs already in the library are not added twice`}
-            onclick={() => void handleImportLibraryFiles()}
+            title={`Import one or more FLAC files into ${libraryStore.importTarget}. Songs already in the library are not added twice`}
+            onclick={() => void libraryStore.importFiles()}
           >
             + Files
           </button>
@@ -549,8 +524,8 @@
             type="button"
             class="ui-btn half"
             use:tutorial={'console.import-folder'}
-            title={`Import every FLAC in a folder into ${importTarget}, as a library folder of the same name (its subfolders too)`}
-            onclick={() => void handleImportLibraryFolder()}
+            title={`Import every FLAC in a folder into ${libraryStore.importTarget}, as a library folder of the same name (its subfolders too)`}
+            onclick={() => void libraryStore.importFolders()}
           >
             + Folder
           </button>

@@ -77,13 +77,13 @@ pub fn export_metadata(
     txt_path: Option<&Path>,
 ) -> Result<(), MixError> {
     if let Some(p) = cue_path {
-        std::fs::write(p, format_cue_sheet(mix, audio_filename))?;
+        mix_types::write_replace(p, format_cue_sheet(mix, audio_filename))?;
     }
     if let Some(p) = json_path {
-        std::fs::write(p, format_tracklist_json(mix)?)?;
+        mix_types::write_replace(p, format_tracklist_json(mix)?)?;
     }
     if let Some(p) = txt_path {
-        std::fs::write(p, format_tracklist_txt(mix))?;
+        mix_types::write_replace(p, format_tracklist_txt(mix))?;
     }
     Ok(())
 }

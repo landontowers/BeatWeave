@@ -167,34 +167,7 @@ fn report_tracks(snap: &mix_engine::ProjectSnapshot) {
     }
 }
 
-fn default_cache_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let legacy = home.join(".cache").join("djmixscripter");
-            if legacy.exists() {
-                return legacy;
-            }
-            return home
-                .join("Library")
-                .join("Caches")
-                .join("com.djmixscripter.studio");
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-        {
-            return xdg.join("djmixscripter");
-        }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            return home.join(".cache").join("djmixscripter");
-        }
-    }
-    std::env::temp_dir().join("djmixscripter")
-}
+use mix_engine::default_cache_dir;
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
@@ -265,8 +238,11 @@ fn render_script(script: &Path, args: RenderArgs) -> Result<(), String> {
 
     // Copy the .mix script into the export folder alongside the audio
     let copied_mix = export_dir.join(format!("{bundle_name}.mix"));
-    if script != copied_mix {
-        std::fs::copy(script, &copied_mix).map_err(|e| e.to_string())?;
+    // Compared as files, not as spellings: `./x.mix` and `x.mix` are the same file, and copying
+    // a file onto itself truncates it. The copy goes through a new file, renamed into place.
+    if !is_same_file(script, &copied_mix) {
+        let text = std::fs::read(script).map_err(|e| e.to_string())?;
+        mix_types::write_replace(&copied_mix, text).map_err(|e| e.to_string())?;
     }
 
     let opts = RenderOptions {
@@ -335,7 +311,7 @@ fn compile_set_file(path: &Path, data: &DataArg) -> Result<(Setlist, CompiledSet
     let set = read_setlist(path)?;
     let store = open_store(data)?;
     let grids = open_grids(data)?;
-    let library = LibrarySongs::load(&default_cache_dir());
+    let library = library_songs(&data.dir(), &default_cache_dir());
     let songs = WithGrids { songs: &library, grids: &grids };
     let compiled = compile_setlist(&set, &store, &songs).map_err(|e| e.to_string())?;
     for w in &compiled.warnings {
@@ -352,7 +328,7 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
             }
             let cache_dir = default_cache_dir();
             let cache = AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
-            let mut library = LibrarySongs::load(&cache_dir);
+            let mut library = library_songs(&default_data_dir(), &cache_dir);
             let name = name.unwrap_or_else(|| setlist.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
             let mut set = Setlist::new(&name);
             set.master_bpm = master_bpm;
@@ -362,7 +338,7 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
                 let file = info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 set.insert(usize::MAX, &hash, &file);
             }
-            std::fs::write(&setlist, set.to_text()).map_err(|e| e.to_string())?;
+            mix_types::write_replace(&setlist, set.to_text()).map_err(|e| e.to_string())?;
             println!("Wrote {} ({} songs)", setlist.display(), set.entries.len());
         }
         SetCommand::Check { setlist, data } => {
@@ -408,7 +384,7 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
             let (_, compiled) = compile_set_file(&setlist, &data)?;
             match output {
                 Some(out) => {
-                    std::fs::write(&out, &compiled.script).map_err(|e| e.to_string())?;
+                    mix_types::write_replace(&out, &compiled.script).map_err(|e| e.to_string())?;
                     println!("Wrote {}", out.display());
                 }
                 None => print!("{}", compiled.script),
@@ -420,13 +396,13 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
             }
             let cache_dir = default_cache_dir();
             let cache = AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
-            let mut library = LibrarySongs::load(&cache_dir);
+            let mut library = library_songs(&data.dir(), &cache_dir);
             let locator = TrackLocator::from_cache_dir(&cache_dir);
             let mut store = open_store(&data)?;
             let mut grids = open_grids(&data)?;
             let into = ImportInto { store: &mut store, grids: &mut grids, replace_grids };
             let done = import_mix_file(&mix, name.as_deref(), &mut library, &cache, &locator, into)?;
-            std::fs::write(&setlist, done.setlist.to_text()).map_err(|e| e.to_string())?;
+            mix_types::write_replace(&setlist, done.setlist.to_text()).map_err(|e| e.to_string())?;
             for note in &done.notes {
                 eprintln!("note: {note}");
             }
@@ -452,7 +428,7 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
                 return Ok(());
             }
             let cache_dir = default_cache_dir();
-            let analysed = LibrarySongs::load(&cache_dir).song(&hash);
+            let analysed = library_songs(&data.dir(), &cache_dir).song(&hash);
             let base = grids.get(&hash).map(|g| (g.bpm, g.downbeat_sec)).or(analysed.map(|i| (i.bpm, i.downbeat_sec)));
             let (Some(bpm), Some(downbeat)) = (bpm.or(base.map(|b| b.0)), downbeat.or(base.map(|b| b.1))) else {
                 return Err(format!("{file} is not analysed: give both --bpm and --downbeat"));
@@ -484,7 +460,7 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
             let (_, export_dir, _) = resolve_export_paths(&setlist, render.output.clone(), Some(stem.clone()));
             std::fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
             let script = export_dir.join(format!("{stem}.mix"));
-            std::fs::write(&script, &compiled.script).map_err(|e| e.to_string())?;
+            mix_types::write_replace(&script, &compiled.script).map_err(|e| e.to_string())?;
             let set_copy = export_dir.join(format!("{stem}.set"));
             if set_copy != setlist {
                 std::fs::copy(&setlist, &set_copy).map_err(|e| e.to_string())?;
@@ -493,6 +469,19 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The library's songs: its index in `data_dir`, and the analysis cache.
+fn library_songs(data_dir: &Path, cache_dir: &Path) -> LibrarySongs {
+    LibrarySongs::load(&mix_engine::library_index_path(data_dir, cache_dir), cache_dir)
+}
+
+/// Whether `a` and `b` name the same existing file, however each is spelled.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn resolve_export_paths(
@@ -538,6 +527,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_file_is_recognised_however_it_is_spelled() {
+        let dir = std::env::temp_dir().join(format!("djmix-cli-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("x.mix"), "x").unwrap();
+        assert!(is_same_file(&dir.join("x.mix"), &dir.join("sub").join("..").join("x.mix")));
+        assert!(!is_same_file(&dir.join("x.mix"), &dir.join("y.mix")), "a file that doesn't exist yet");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_cli_subcommands() {

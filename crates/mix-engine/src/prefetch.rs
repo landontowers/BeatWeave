@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use mix_types::Relock;
 
 use mix_analysis::DecodedFlac;
 use mix_stems::StemCache;
@@ -58,7 +60,7 @@ impl Prefetcher {
 
     /// Replaces the tracks wanted, nearest first. Decoded tracks no longer wanted are dropped.
     pub fn want(&self, tracks: Vec<(String, PathBuf)>) {
-        let Ok(mut s) = self.shared.state.lock() else { return };
+        let mut s = self.shared.state.relock();
         if s.wanted == tracks {
             return;
         }
@@ -69,14 +71,14 @@ impl Prefetcher {
 
     /// Whether `id` is decoded and waiting.
     pub fn is_ready(&self, id: &str) -> bool {
-        self.shared.state.lock().map(|s| s.ready.contains_key(id)).unwrap_or(false)
+        self.shared.state.relock().ready.contains_key(id)
     }
 
     /// Takes track `id` if it is decoded, waiting first if the worker is decoding it now.
     pub(crate) fn take(&self, id: &str) -> Option<Prefetched> {
-        let mut s = self.shared.state.lock().ok()?;
+        let mut s = self.shared.state.relock();
         while s.busy.as_deref() == Some(id) {
-            s = self.shared.done.wait(s).ok()?;
+            s = self.shared.done.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
         let got = s.ready.remove(id);
         if got.is_some() {
@@ -88,9 +90,7 @@ impl Prefetcher {
 
 impl Drop for Prefetcher {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.shared.state.lock() {
-            s.stop = true;
-        }
+        self.shared.state.relock().stop = true;
         self.shared.work.notify_all();
     }
 }
@@ -98,7 +98,7 @@ impl Drop for Prefetcher {
 fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&StemCache>) {
     loop {
         let (id, path) = {
-            let Ok(mut s) = shared.state.lock() else { return };
+            let mut s = shared.state.relock();
             loop {
                 if s.stop {
                     return;
@@ -112,10 +112,7 @@ fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&StemCache>) {
                     s.busy = Some(next.0.clone());
                     break next;
                 }
-                s = match shared.work.wait(s) {
-                    Ok(s) => s,
-                    Err(_) => return,
-                };
+                s = shared.work.wait(s).unwrap_or_else(PoisonError::into_inner);
             }
         };
 
@@ -129,7 +126,7 @@ fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&StemCache>) {
         }))
         .unwrap_or_else(|_| Err(mix_types::MixError::DspProcess(format!("decoding {} panicked", path.display()))));
 
-        let Ok(mut s) = shared.state.lock() else { return };
+        let mut s = shared.state.relock();
         s.busy = None;
         match decoded {
             Ok(p) if s.wanted.iter().any(|(t, _)| *t == id) => {

@@ -88,12 +88,24 @@ impl StemEngine {
     }
 
     pub fn active_provider(&self) -> Option<ExecutionProviderKind> {
-        self.loaded.lock().ok().and_then(|g| {
-            g.as_ref().map(|b| match b {
-                LoadedBackend::Gpu { provider, .. } => *provider,
-                LoadedBackend::Cpu(_) => ExecutionProviderKind::CpuSimd,
-            })
+        self.backend().as_ref().map(|b| match b {
+            LoadedBackend::Gpu { provider, .. } => *provider,
+            LoadedBackend::Cpu(_) => ExecutionProviderKind::CpuSimd,
         })
+    }
+
+    /// The loaded model. A split that panicked while holding it may have left the model in any
+    /// state, so after a panic the model is dropped and the next split loads a fresh one.
+    fn backend(&self) -> std::sync::MutexGuard<'_, Option<LoadedBackend>> {
+        match self.loaded.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                self.loaded.clear_poison();
+                guard
+            }
+        }
     }
 
     fn ensure_loaded<F>(&self, on_progress: &mut F) -> Result<()>
@@ -101,10 +113,7 @@ impl StemEngine {
         F: FnMut(StemSplitProgress),
     {
         {
-            let guard = self
-                .loaded
-                .lock()
-                .map_err(|_| StemsError::Runtime("stem engine lock poisoned".into()))?;
+            let guard = self.backend();
             if guard.is_some() {
                 return Ok(());
             }
@@ -132,11 +141,7 @@ impl StemEngine {
             Self::init_cpu_backend(&bytes)?
         };
 
-        let mut guard = self
-            .loaded
-            .lock()
-            .map_err(|_| StemsError::Runtime("stem engine lock poisoned".into()))?;
-        *guard = Some(backend);
+        *self.backend() = Some(backend);
         Ok(())
     }
 
@@ -210,10 +215,7 @@ impl StemEngine {
         self.ensure_loaded(&mut on_progress)?;
 
         let expected_len = left.len();
-        let mut guard = self
-            .loaded
-            .lock()
-            .map_err(|_| StemsError::Runtime("stem engine lock poisoned".into()))?;
+        let mut guard = self.backend();
         let backend = guard
             .as_mut()
             .ok_or_else(|| StemsError::Runtime("stem backend not initialized".into()))?;
@@ -225,15 +227,19 @@ impl StemEngine {
                     provider: p,
                     on_progress: &mut on_progress,
                 };
-                match pollster::block_on(model.separate_with_listener(
-                    left,
-                    right,
-                    sample_rate,
-                    &mut bridge,
-                )) {
-                    Ok(stems) if stems_are_finite(&stems) => (p, stems),
-                    Ok(_) | Err(_) => {
-                        // Fall back cleanly to CPU SIMD if GPU produced non-finite values or failed.
+                // A GPU driver can panic mid-split; treat that like any other GPU failure.
+                let gpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pollster::block_on(model.separate_with_listener(
+                        left,
+                        right,
+                        sample_rate,
+                        &mut bridge,
+                    ))
+                }));
+                match gpu {
+                    Ok(Ok(stems)) if stems_are_finite(&stems) => (p, stems),
+                    _ => {
+                        // Fall back cleanly to CPU SIMD if GPU produced non-finite values, failed or panicked.
                         let weights_path =
                             ensure_htdemucs_weights(&self.cache_root, |ev| on_progress(ev))?;
                         let bytes = std::fs::read(&weights_path)?;
@@ -325,8 +331,16 @@ mod tests {
     #[test]
     #[ignore = "downloads 84MB weights and tests hardware Vulkan/Metal separation"]
     fn benchmark_htdemucs_wgpu_separation() {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let cache_root = PathBuf::from(home).join(".cache").join("djmixscripter");
+        // Opt-in only: `--include-ignored` alone must stay offline and off the GPU.
+        if std::env::var_os("DJMIX_GPU_TESTS").is_none_or(|v| v != "1") {
+            eprintln!("skipped: set DJMIX_GPU_TESTS=1 to run");
+            return;
+        }
+        // Never the user's cache: creating ~/.cache/djmixscripter switches the macOS app to it.
+        // DJMIX_STEMS_TEST_CACHE keeps the downloaded weights between runs.
+        let cache_root = std::env::var_os("DJMIX_STEMS_TEST_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("djmix-stems-bench"));
         let engine = StemEngine::new(&cache_root);
 
         let sr = 48_000u32;

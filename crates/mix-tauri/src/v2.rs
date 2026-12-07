@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use mix_types::Relock;
+
 use mix_engine::LibrarySongs;
 use mix_set::{
     ClipFiles, CompiledSet, FoundSong, GridOverrides, JointChoice, JointKind, Keep, ResizeRoom, SetError, Setlist, SongSource,
@@ -58,12 +60,12 @@ impl AppAccess for AppState {
     }
     fn playing(&self) -> Option<Playing> {
         let sec = {
-            let tp = self.transport.lock().ok()?;
+            let tp = self.transport.relock();
             let tp = tp.as_ref().filter(|tp| tp.is_playing() || tp.is_paused())?;
-            let offset = *self.playback_offset_sec.lock().ok()?;
+            let offset = *self.playback_offset_sec.relock();
             offset + tp.cursor_sample() as f64 / tp.sample_rate().max(1) as f64
         };
-        let eng = self.engine.lock().ok()?;
+        let eng = self.engine.relock();
         let script = eng.script_path()?.to_path_buf();
         let tempo = &eng.compiled().ok()?.tempo_map;
         let beat = tempo.seconds_to_beat(sec);
@@ -71,7 +73,7 @@ impl AppAccess for AppState {
     }
     fn publish(&self, script: &str) -> Result<(), String> {
         let snap = {
-            let mut eng = self.engine.lock().map_err(|e| e.to_string())?;
+            let mut eng = self.engine.relock();
             eng.commit_script_text(script).map_err(|e| e.to_string())?
         };
         self.library.emit_project(&snap);
@@ -83,6 +85,9 @@ impl AppAccess for AppState {
 pub struct V2State {
     data_dir: PathBuf,
     session: Mutex<Session>,
+    /// Held by every change to a setlist or the transitions, from reading the files to writing
+    /// them back, so two changes at once can't read the same file and lose one of the edits.
+    edits: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -111,7 +116,13 @@ impl V2State {
     }
 
     pub fn with_dir(data_dir: PathBuf) -> Self {
-        V2State { data_dir, session: Mutex::new(Session::default()) }
+        V2State { data_dir, session: Mutex::new(Session::default()), edits: Mutex::new(()) }
+    }
+
+    /// One change at a time (see `edits`). A panic in an earlier change leaves nothing half
+    /// done here, so a poisoned lock is taken as it is.
+    fn one_change(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.edits.relock()
     }
 
     fn last_setlist_file(&self) -> PathBuf {
@@ -287,9 +298,7 @@ fn read_setlist(path: &Path) -> Result<Setlist, String> {
 }
 
 fn write_setlist(path: &Path, set: &Setlist) -> Result<(), String> {
-    let tmp = path.with_extension("set.tmp");
-    std::fs::write(&tmp, set.to_text()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    mix_types::write_replace(path, set.to_text()).map_err(|e| e.to_string())
 }
 
 /// Everything a view or an edit needs, loaded fresh.
@@ -315,7 +324,7 @@ impl Loaded {
 }
 
 fn build_view(v2: &V2State, loaded: &Loaded, path: &Path) -> Result<SetlistView, String> {
-    let session = v2.session.lock().map_err(|e| e.to_string())?;
+    let session = v2.session.relock();
     let compiled = loaded.compile();
     let (compiled, error) = match compiled {
         Ok(c) => (Some(c), None),
@@ -402,7 +411,8 @@ fn build_view(v2: &V2State, loaded: &Loaded, path: &Path) -> Result<SetlistView,
         error,
         can_undo: !session.undo.is_empty(),
         can_redo: !session.redo.is_empty(),
-        editing: session.editing.as_ref().map(Editing::view),
+        // Only this setlist's: a transition being edited in another setlist stays out of its view.
+        editing: session.editing.as_ref().filter(|e| e.setlist == path).map(Editing::view),
     })
 }
 
@@ -433,10 +443,15 @@ fn live_check(live: &Live, set: &Setlist, store: &TransitionStore, songs: &WithG
     Ok(compiled.script)
 }
 
+/// Runs a command's blocking work (reading and writing files, analysing songs, rendering) without
+/// stalling the async runtime: the worker hands its other tasks to other threads first.
+fn blocking<R>(work: impl FnOnce() -> R) -> R {
+    tokio::task::block_in_place(work)
+}
+
 fn current_path(v2: &V2State) -> Result<PathBuf, String> {
     v2.session
-        .lock()
-        .map_err(|e| e.to_string())?
+        .relock()
         .path
         .clone()
         .ok_or_else(|| "no setlist is open".to_string())
@@ -445,16 +460,19 @@ fn current_path(v2: &V2State) -> Result<PathBuf, String> {
 fn open_path(v2: &V2State, app: &dyn AppAccess, path: PathBuf) -> Result<SetlistView, String> {
     let loaded = Loaded::open(v2, app, &path)?;
     {
-        let mut s = v2.session.lock().map_err(|e| e.to_string())?;
+        let mut s = v2.session.relock();
         if s.path.as_ref() != Some(&path) {
             s.undo.clear();
             s.redo.clear();
         }
         s.path = Some(path.clone());
     }
+    let view = build_view(v2, &loaded, &path)?;
+    // Remembered for the next launch only once it opened: a setlist that fails to build must not
+    // be reopened, and fail, at every start.
     let _ = std::fs::create_dir_all(&v2.data_dir);
     let _ = std::fs::write(v2.last_setlist_file(), path.to_string_lossy().as_bytes());
-    build_view(v2, &loaded, &path)
+    Ok(view)
 }
 
 /// Fingerprint and file name of a song, analysing it if the library has not.
@@ -495,7 +513,7 @@ pub struct SetlistImported {
 /// Imports a v1 mix as a new setlist at `setlist_path`, saving its transitions to the library.
 #[tauri::command]
 pub async fn setlist_import(v2: State<'_, V2State>, app: State<'_, AppState>, mix_path: String, setlist_path: String) -> Result<SetlistImported, String> {
-    setlist_import_impl(&v2, &*app, mix_path, setlist_path)
+    blocking(|| setlist_import_impl(&v2, &*app, mix_path, setlist_path))
 }
 
 pub(crate) fn setlist_import_impl(v2: &V2State, app: &dyn AppAccess, mix_path: String, setlist_path: String) -> Result<SetlistImported, String> {
@@ -529,7 +547,7 @@ pub fn setlist_current(v2: State<'_, V2State>, app: State<'_, AppState>) -> Resu
 }
 
 pub(crate) fn setlist_current_impl(v2: &V2State, app: &dyn AppAccess) -> Result<Option<SetlistView>, String> {
-    let open = v2.session.lock().map_err(|e| e.to_string())?.path.clone();
+    let open = v2.session.relock().path.clone();
     let path = match open {
         Some(p) => p,
         None => match std::fs::read_to_string(v2.last_setlist_file()) {
@@ -596,7 +614,7 @@ fn commit(v2: &V2State, path: &Path, before: String, loaded: &Loaded) -> Result<
         return Ok(());
     }
     write_setlist(path, &loaded.set)?;
-    let mut s = v2.session.lock().map_err(|e| e.to_string())?;
+    let mut s = v2.session.relock();
     s.undo.push(before);
     if s.undo.len() > 200 {
         s.undo.remove(0);
@@ -607,16 +625,21 @@ fn commit(v2: &V2State, path: &Path, before: String, loaded: &Loaded) -> Result<
 
 #[tauri::command]
 pub async fn setlist_edit(v2: State<'_, V2State>, app: State<'_, AppState>, edit: SetlistEdit) -> Result<SetlistView, String> {
-    setlist_edit_impl(&v2, &*app, edit)
+    blocking(|| setlist_edit_impl(&v2, &*app, edit))
 }
 
 pub(crate) fn setlist_edit_impl(v2: &V2State, app: &dyn AppAccess, edit: SetlistEdit) -> Result<SetlistView, String> {
+    let _one = v2.one_change();
     let path = current_path(v2)?;
     let mut loaded = Loaded::open(v2, app, &path)?;
+    let before_set = loaded.set.clone();
     let before = loaded.set.to_text();
-    let live = live_before(v2, app, &path, &loaded);
     // Adding songs may analyse them: that blocks this command's worker thread, not the UI.
     apply_edit(app, &mut loaded, edit)?;
+    // The playhead is read after that (slow) part, so the check below uses where it is now.
+    let edited = std::mem::replace(&mut loaded.set, before_set);
+    let live = live_before(v2, app, &path, &loaded);
+    loaded.set = edited;
     if let Some(live) = &live
         && loaded.set.to_text() != before
     {
@@ -639,10 +662,11 @@ pub struct RendersFolded {
 /// sounds now. One undo step.
 #[tauri::command]
 pub async fn setlist_fold_renders(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<RendersFolded, String> {
-    setlist_fold_renders_impl(&v2, &*app)
+    blocking(|| setlist_fold_renders_impl(&v2, &*app))
 }
 
 pub(crate) fn setlist_fold_renders_impl(v2: &V2State, app: &dyn AppAccess) -> Result<RendersFolded, String> {
+    let _one = v2.one_change();
     let path = current_path(v2)?;
     let mut loaded = Loaded::open(v2, app, &path)?;
     if live_before(v2, app, &path, &loaded).is_some() {
@@ -752,7 +776,8 @@ pub async fn setlist_export(
             let _ = handle.emit("setlist-export-progress", f);
         }
     };
-    setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress)
+    app.export_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    blocking(|| setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress, &app.export_cancel))
 }
 
 pub(crate) fn setlist_export_impl(
@@ -761,6 +786,7 @@ pub(crate) fn setlist_export_impl(
     name: String,
     cue_sheet: bool,
     progress: &mut dyn FnMut(f64),
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<SetlistExported, String> {
     use mix_engine::metadata::{format_cue_timestamp, format_hms_timestamp};
     let path = current_path(v2)?;
@@ -768,13 +794,13 @@ pub(crate) fn setlist_export_impl(
     let compiled = loaded.compile().map_err(|e| format!("the setlist can't be built: {e}"))?;
     let view = build_view(v2, &loaded, &path)?;
     let safe = safe_file_name(&name, &safe_file_name(&loaded.set.name, "setlist"));
-    let dir = path.parent().unwrap_or(Path::new(".")).join("exports").join(&safe);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = mix_types::fsx::create_dir_within(path.parent().unwrap_or(Path::new(".")), &["exports", &safe])
+        .map_err(|e| e.to_string())?;
 
     // The generated mix, rendered by an engine of its own.
     std::fs::create_dir_all(v2.workspace_dir()).map_err(|e| e.to_string())?;
     let script = v2.workspace_dir().join(format!("{safe} (export).mix"));
-    std::fs::write(&script, &compiled.script).map_err(|e| e.to_string())?;
+    mix_types::write_replace(&script, &compiled.script).map_err(|e| e.to_string())?;
     let mut engine = mix_engine::EngineService::new(app.cache_dir()).map_err(|e| e.to_string())?;
     let snapshot = engine.load_script(&script).map_err(|e| e.to_string())?;
     if !snapshot.missing_tracks.is_empty() {
@@ -782,16 +808,23 @@ pub(crate) fn setlist_export_impl(
         return Err(format!("these files can't be found, so the export would have silence: {}", names.join(", ")));
     }
     let flac_name = format!("{safe}.flac");
-    engine
-        .render_full(&dir.join(&flac_name), &mix_engine::RenderOptions::default(), Some(progress))
-        .map_err(|e| format!("rendering failed: {e}"))?;
+    let rendered = engine
+        .render_to_flac(0.0, None, &dir.join(&flac_name), &mix_engine::RenderOptions::default(), Some(progress), Some(cancel))
+        .map_err(|e| match e.to_string() {
+            e if e.contains(mix_engine::RENDER_CANCELLED) => mix_engine::RENDER_CANCELLED.to_string(),
+            e => format!("rendering failed: {e}"),
+        });
+    let _ = std::fs::remove_file(&script);
+    rendered?;
     let mut files = vec![flac_name.clone()];
 
     if cue_sheet {
         // Each song from where it comes in (the start of the transition into it).
-        let clean = |s: &str| s.replace('"', "'");
+        // Names and tags on one line each: a line break in a tag must not add CUE commands.
+        let line = mix_dsl::lexer::one_line;
+        let clean = |s: &str| line(s).replace('"', "'");
         let mut cue = format!("TITLE \"{}\"\nFILE \"{}\" WAVE\n", clean(&loaded.set.name), clean(&flac_name));
-        let mut txt = format!("{}\n\n", loaded.set.name);
+        let mut txt = format!("{}\n\n", line(&loaded.set.name));
         for (n, song) in view.songs.iter().enumerate() {
             cue.push_str(&format!("  TRACK {:02} AUDIO\n    TITLE \"{}\"\n", n + 1, clean(&song.title)));
             if let Some(artist) = &song.artist {
@@ -801,16 +834,15 @@ pub(crate) fn setlist_export_impl(
             let hms = format_hms_timestamp(song.start_sec);
             let hms = hms.split('.').next().unwrap_or(&hms);
             match &song.artist {
-                Some(artist) => txt.push_str(&format!("{hms}  {artist} - {}\n", song.title)),
-                None => txt.push_str(&format!("{hms}  {}\n", song.title)),
+                Some(artist) => txt.push_str(&format!("{hms}  {} - {}\n", line(artist), line(&song.title))),
+                None => txt.push_str(&format!("{hms}  {}\n", line(&song.title))),
             }
         }
         for (file, text) in [(format!("{safe}.cue"), cue), (format!("{safe} tracklist.txt"), txt)] {
-            std::fs::write(dir.join(&file), text).map_err(|e| e.to_string())?;
+            mix_types::write_replace(dir.join(&file), text).map_err(|e| e.to_string())?;
             files.push(file);
         }
     }
-    let _ = std::fs::remove_file(&script);
     Ok(SetlistExported { dir: dir.to_string_lossy().into_owned(), files, warnings: compiled.warnings })
 }
 
@@ -832,10 +864,11 @@ pub fn reveal_path(path: String) -> Result<(), String> {
 }
 
 fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<SetlistView, String> {
+    let _one = v2.one_change();
     let path = current_path(v2)?;
     let current = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let next = {
-        let s = v2.session.lock().map_err(|e| e.to_string())?;
+        let s = v2.session.relock();
         if undo { s.undo.last().cloned() } else { s.redo.last().cloned() }
     };
     let Some(text) = next else { return open_path(v2, app, path) };
@@ -846,7 +879,7 @@ fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<Setlist
         app.publish(&script)?;
     }
     {
-        let mut s = v2.session.lock().map_err(|e| e.to_string())?;
+        let mut s = v2.session.relock();
         if undo {
             s.undo.pop();
             s.redo.push(current);
@@ -855,7 +888,7 @@ fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<Setlist
             s.undo.push(current);
         }
     }
-    std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+    mix_types::write_replace(&path, &text).map_err(|e| e.to_string())?;
     loaded.set = read_setlist(&path)?;
     build_view(v2, &loaded, &path)
 }
@@ -890,7 +923,7 @@ pub(crate) fn setlist_preview_impl(v2: &V2State, app: &dyn AppAccess) -> Result<
     let compiled = loaded.compile().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(v2.workspace_dir()).map_err(|e| e.to_string())?;
     let out = preview_path(v2, &path);
-    std::fs::write(&out, compiled.script).map_err(|e| e.to_string())?;
+    mix_types::write_replace(&out, compiled.script).map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().into_owned())
 }
 
@@ -921,10 +954,11 @@ pub async fn song_cover(app: State<'_, AppState>, hash: String, path: String) ->
 /// path, for the timeline to open.
 #[tauri::command]
 pub async fn transition_edit(v2: State<'_, V2State>, app: State<'_, AppState>, joint: usize) -> Result<String, String> {
-    transition_edit_impl(&v2, &*app, joint)
+    blocking(|| transition_edit_impl(&v2, &*app, joint))
 }
 
 pub(crate) fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usize) -> Result<String, String> {
+    let _one = v2.one_change();
     let path = current_path(v2)?;
     let loaded = Loaded::open(v2, app, &path)?;
     let compiled = loaded.compile().map_err(|e| e.to_string())?;
@@ -938,8 +972,8 @@ pub(crate) fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usi
     let dir = v2.workspace_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let workspace = dir.join("transition.mix");
-    std::fs::write(&workspace, script).map_err(|e| e.to_string())?;
-    v2.session.lock().map_err(|e| e.to_string())?.editing = Some(Editing {
+    mix_types::write_replace(&workspace, script).map_err(|e| e.to_string())?;
+    v2.session.relock().editing = Some(Editing {
         setlist: path,
         from_uid: j.from_uid,
         to_uid: j.to_uid,
@@ -954,11 +988,12 @@ pub(crate) fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usi
 /// pair instead of over the one it was opened from, and picks the new variant at the joint.
 #[tauri::command]
 pub async fn transition_save(v2: State<'_, V2State>, app: State<'_, AppState>, variant_name: Option<String>) -> Result<TransitionSaved, String> {
-    transition_save_impl(&v2, &*app, variant_name)
+    blocking(|| transition_save_impl(&v2, &*app, variant_name))
 }
 
 pub(crate) fn transition_save_impl(v2: &V2State, app: &dyn AppAccess, variant_name: Option<String>) -> Result<TransitionSaved, String> {
-    let editing = v2.session.lock().map_err(|e| e.to_string())?.editing.clone().ok_or("no transition is being edited")?;
+    let _one = v2.one_change();
+    let editing = v2.session.relock().editing.clone().ok_or("no transition is being edited")?;
     let mut loaded = Loaded::open(v2, app, &editing.setlist)?;
     let src = std::fs::read_to_string(&editing.workspace).map_err(|e| e.to_string())?;
     let edited = with_clip_files(&loaded.store, &editing.workspace, |files| {
@@ -1035,8 +1070,16 @@ pub(crate) fn transition_save_impl(v2: &V2State, app: &dyn AppAccess, variant_na
         notes.push("the setlist changed while editing: the transition is saved, but the setlist was left as it is".into());
     }
     commit(v2, &editing.setlist, before, &loaded)?;
-    v2.session.lock().map_err(|e| e.to_string())?.editing = None;
-    let view = build_view(v2, &loaded, &editing.setlist)?;
+    let current = {
+        let mut s = v2.session.relock();
+        s.editing = None;
+        s.path.clone()
+    };
+    // The view of the setlist that is open now, which is not always the one saved into.
+    let view = match current {
+        Some(path) if path != editing.setlist => build_view(v2, &Loaded::open(v2, app, &path)?, &path)?,
+        _ => build_view(v2, &loaded, &editing.setlist)?,
+    };
     Ok(TransitionSaved { view, notes })
 }
 
@@ -1051,7 +1094,7 @@ pub async fn transition_resize(
     length: f64,
     keep_end: bool,
 ) -> Result<String, String> {
-    transition_resize_impl(&v2, &*app, &script, length, keep_end)
+    blocking(|| transition_resize_impl(&v2, &*app, &script, length, keep_end))
 }
 
 pub(crate) fn transition_resize_impl(
@@ -1061,7 +1104,7 @@ pub(crate) fn transition_resize_impl(
     length: f64,
     keep_end: bool,
 ) -> Result<String, String> {
-    let editing = v2.session.lock().map_err(|e| e.to_string())?.editing.clone().ok_or("no transition is being edited")?;
+    let editing = v2.session.relock().editing.clone().ok_or("no transition is being edited")?;
     let loaded = Loaded::open(v2, app, &editing.setlist)?;
     let compiled = loaded.compile().map_err(|e| e.to_string())?;
     let i = compiled
@@ -1100,7 +1143,7 @@ pub fn transition_cancel(v2: State<'_, V2State>) -> Result<(), String> {
 }
 
 pub(crate) fn transition_cancel_impl(v2: &V2State) -> Result<(), String> {
-    v2.session.lock().map_err(|e| e.to_string())?.editing = None;
+    v2.session.relock().editing = None;
     Ok(())
 }
 
@@ -1122,6 +1165,7 @@ fn change_store_live(
     path: &Path,
     change: impl Fn(&mut TransitionStore) -> Result<(), SetError>,
 ) -> Result<(), String> {
+    let _one = v2.one_change();
     let mut loaded = Loaded::open(v2, app, path)?;
     if let Some(live) = live_before(v2, app, path, &loaded) {
         let mut trial = TransitionStore::in_memory(loaded.store.all().to_vec());
@@ -1138,6 +1182,7 @@ pub fn transition_rename(v2: State<'_, V2State>, app: State<'_, AppState>, id: S
 }
 
 pub(crate) fn transition_rename_impl(v2: &V2State, app: &dyn AppAccess, id: String, name: String) -> Result<SetlistView, String> {
+    let _one = v2.one_change();
     let mut store = v2.store()?;
     let mut t = store.get(&id).cloned().ok_or("no such transition")?;
     t.name = name.trim().to_string();
@@ -1218,6 +1263,44 @@ mod tests {
         let v2 = V2State::with_dir(dir.join("data"));
         let lib = FakeLibrary { entries, cache: dir.join("cache"), playing: Mutex::new(None), published: Mutex::new(Vec::new()) };
         (dir, v2, lib)
+    }
+
+    /// Writes the analysis the cache would hold for `flac`, so a test skips the (slow) analyser.
+    fn seed_analysis(cache: &Path, flac: &Path, bpm: f64, frames: u64, sample_rate: u32) {
+        let hash = mix_analysis::fingerprint_file(flac).unwrap();
+        let json = serde_json::json!({
+            "analysis_version": mix_analysis::ANALYSIS_VERSION,
+            "asset": {
+                "id": "t", "path": flac.to_string_lossy(), "title": null, "artist": null,
+                "duration_samples": frames, "sample_rate": sample_rate, "integrated_lufs": -14.0,
+                "beatgrid": { "bpm": bpm, "first_downbeat_sec": 0.0, "time_signature": [4, 4], "key": null, "custom_beats_sec": null }
+            },
+            "peaks": { "samples_per_bucket": 512, "has_bands": false, "buckets": [] }
+        });
+        std::fs::create_dir_all(cache).unwrap();
+        std::fs::write(cache.join(format!("{hash}.json")), json.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_transition_being_edited_stays_with_its_own_setlist() {
+        let (dir, v2, lib) = setup("other-set");
+        let first = dir.join("t.set").to_string_lossy().into_owned();
+        let second = dir.join("u.set");
+        std::fs::copy(dir.join("t.set"), &second).unwrap();
+        let second = second.to_string_lossy().into_owned();
+
+        setlist_open_impl(&v2, &lib, first.clone()).unwrap();
+        transition_edit_impl(&v2, &lib, 0).unwrap();
+        let other = setlist_open_impl(&v2, &lib, second.clone()).unwrap();
+        assert!(other.editing.is_none(), "another setlist does not show the open transition");
+        assert!(setlist_open_impl(&v2, &lib, first.clone()).unwrap().editing.is_some(), "its own setlist still does");
+
+        // Saved while the other setlist is open: the answer is the setlist on screen.
+        setlist_open_impl(&v2, &lib, second.clone()).unwrap();
+        let saved = transition_save_impl(&v2, &lib, None).unwrap();
+        assert_eq!(saved.view.path, second);
+        assert!(saved.view.editing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1337,17 +1420,7 @@ mod tests {
         // The timeline analysed it, so the analysis cache knows it; that must not count as a
         // library song (it would leave the transition playing a scratch file).
         let hash = mix_analysis::fingerprint_file(&mashup).unwrap();
-        std::fs::create_dir_all(&lib.cache).unwrap();
-        let analysed = serde_json::json!({
-            "analysis_version": 2,
-            "asset": {
-                "id": "tmp", "path": mashup.to_string_lossy(), "title": null, "artist": null,
-                "duration_samples": 44_100, "sample_rate": 44_100, "integrated_lufs": -14.0,
-                "beatgrid": { "bpm": 120.0, "first_downbeat_sec": 0.0, "time_signature": [4, 4], "key": null, "custom_beats_sec": null }
-            },
-            "peaks": { "samples_per_bucket": 512, "has_bands": false, "buckets": [] }
-        });
-        std::fs::write(lib.cache.join(format!("{hash}.json")), analysed.to_string()).unwrap();
+        seed_analysis(&lib.cache, &mashup, 120.0, 44_100, 44_100);
         assert!(mix_set::SongSource::song(&library(&lib).unwrap().songs, &hash).is_some(), "found through the cache");
         let src = std::fs::read_to_string(&ws).unwrap().replace(
             "timeline {\n",
@@ -1424,14 +1497,19 @@ mod tests {
     #[test]
     fn a_setlist_exports_to_flac_with_a_cue_sheet_and_tracklist() {
         let (dir, v2, lib) = setup("export");
-        // Real audio this time: 128 s of a quiet tone for each song.
+        // Real audio this time: 128 s of a quiet tone for each song, at the render's 48 kHz so
+        // nothing is resampled, with the analysis pre-seeded so the analyser doesn't run.
+        const SR: u32 = 48_000;
         for (h, hz) in [("aa", 220.0), ("bb", 330.0), ("cc", 440.0)] {
-            let tone: Vec<f64> = (0..44_100 * 128).map(|i| (i as f64 * hz * std::f64::consts::TAU / 44_100.0).sin() * 0.1).collect();
-            mix_analysis::encode_flac_24bit(&dir.join("music").join(format!("{h}.flac")), 44_100, &tone, &tone).unwrap();
+            let frames = SR as usize * 128;
+            let tone: Vec<f64> = (0..frames).map(|i| (i as f64 * hz * std::f64::consts::TAU / SR as f64).sin() * 0.1).collect();
+            let flac = dir.join("music").join(format!("{h}.flac"));
+            mix_analysis::encode_flac_24bit(&flac, SR, &tone, &tone).unwrap();
+            seed_analysis(&lib.cache, &flac, 120.0, frames as u64, SR);
         }
         let view = setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
         let mut last = 0.0;
-        let done = setlist_export_impl(&v2, &lib, "My set: take 1".into(), true, &mut |f| last = f).unwrap();
+        let done = setlist_export_impl(&v2, &lib, "My set: take 1".into(), true, &mut |f| last = f, &Default::default()).unwrap();
         assert_eq!(last, 1.0);
         let out = dir.join("exports").join("My set_ take 1");
         assert_eq!(PathBuf::from(&done.dir), out);

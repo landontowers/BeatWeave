@@ -135,6 +135,19 @@ timeline {
         "rendered mix exceeded -1 dBTP ceiling: {peak}"
     );
 
+    // A cancelled render fails and leaves no file, partial or otherwise.
+    let cancelled_flac = dir.join("cancelled.flac");
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let err = svc.render_to_flac(0.0, None, &cancelled_flac, &opts, None, Some(&cancel)).unwrap_err();
+    assert!(err.to_string().contains(mix_engine::RENDER_CANCELLED), "{err}");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("cancelled"))
+        .collect();
+    assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+
     // Render transition slice
     let slice_flac = dir.join("transition.flac");
     svc.render_range(3.0, 8.0, &slice_flac, &opts).unwrap();
