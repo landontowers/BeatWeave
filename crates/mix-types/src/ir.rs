@@ -317,6 +317,7 @@ impl Default for FxDefaults {
 #[derive(Debug, Clone, Copy)]
 pub struct FxSetting {
     pub key: &'static str,
+    pub field: &'static str,
     pub param: Option<&'static str>,
     pub min: f64,
     pub max: f64,
@@ -326,10 +327,24 @@ pub struct FxSetting {
     pub set: fn(&mut FxDefaults, f64),
 }
 
+/// Serializable effect setting metadata exported to the UI so slider bounds stay synced with Rust.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FxSettingSchema {
+    pub key: String,
+    pub field: String,
+    pub param: Option<String>,
+    pub min: f64,
+    pub max: f64,
+    pub suffix: String,
+    pub round: bool,
+    pub default_value: f64,
+}
+
 macro_rules! fx_setting {
     ($key:literal, $param:expr, $field:ident, $min:expr, $max:expr, $suffix:literal, $round:expr) => {
         FxSetting {
             key: $key,
+            field: stringify!($field),
             param: $param,
             min: $min,
             max: $max,
@@ -375,6 +390,24 @@ pub const FX_SETTINGS: &[FxSetting] = &[
 
 pub fn find_fx_setting(key: &str) -> Option<&'static FxSetting> {
     FX_SETTINGS.iter().find(|s| s.key == key)
+}
+
+/// Returns serializable metadata and default values for all supported `set { }` effect parameters.
+pub fn fx_settings_schema() -> Vec<FxSettingSchema> {
+    let defaults = FxDefaults::default();
+    FX_SETTINGS
+        .iter()
+        .map(|s| FxSettingSchema {
+            key: s.key.to_string(),
+            field: s.field.to_string(),
+            param: s.param.map(str::to_string),
+            min: s.min,
+            max: s.max,
+            suffix: s.suffix.to_string(),
+            round: s.round,
+            default_value: (s.get)(&defaults),
+        })
+        .collect()
 }
 
 /// Flattened, sample-accurate Timeline IR consumed by `mix-engine`.

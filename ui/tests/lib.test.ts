@@ -80,6 +80,7 @@ import {
 } from '../src/lib/trackLabel.ts';
 import {
   EFFECT_CONTROLS,
+  applyFxSettingsSchema,
   MANIP_SPECS,
   RISER_STYLES,
   formatBarBeat,
@@ -372,6 +373,23 @@ test('MANIP_SPECS normalization round-trips, EFFECT_CONTROLS presets, and time f
   assert.ok(hpfSpec.formatDisplay(0.5).includes('529 Hz'));
   assert.equal(EFFECT_CONTROLS['lpf.mix']?.[0]?.key, 'lpf_res');
   assert.equal(EFFECT_CONTROLS['hpf.mix']?.[0]?.key, 'hpf_res');
+
+  const lpfRes = EFFECT_CONTROLS['lpf.mix']![0]!;
+  const origMax = lpfRes.max;
+  applyFxSettingsSchema([
+    {
+      key: 'lpf_res',
+      field: 'lpf_res',
+      param: 'lpf.res',
+      min: 0.5,
+      max: 12.0,
+      suffix: '',
+      round: false,
+      default_value: 1.0,
+    },
+  ]);
+  assert.equal(lpfRes.max, 12.0);
+  lpfRes.max = origMax;
 
   assert.equal(formatTimecode(0), '00:00.00');
   assert.equal(formatTimecode(65.25), '01:05.25');
@@ -972,7 +990,7 @@ test('a playing set is split into played, playing, armed and future', () => {
   assert.equal(liveZones(songs, joints, 189, 120, customRules).songs[1], 'playing');
 });
 
-import { autoMutedStems, stemIsolationSteps } from '../src/lib/stemIsolation.ts';
+import { autoMutedStems, isolationStatusNote, stemIsolationSteps } from '../src/lib/stemIsolation.ts';
 
 /** A one-song mix (placement 7 on deck A, beats 0–256) with stem keyframes. */
 function stemMix(keys: Record<string, [beat: number, value: number, stmt: number][]>) {
@@ -1055,6 +1073,8 @@ test('the automatic mutes follow the effect and go when a second stem gets one',
   // A mute the user made by hand over the whole song is not automatic and stays.
   const handMuted = stemMix({ vocals: [[32, 0, 1], [64, 1, 1]], drums: [[0, 0, 2], [256, 0, 3]] });
   assert.deepEqual(autoMutedStems(handMuted, 7), []);
+  assert.equal(isolationStatusNote(stemMix({}), isolated), 'One stem has an effect: the other stems are muted under it');
+  assert.equal(isolationStatusNote(isolated, stemMix({})), 'Stem mutes lifted: with effects on two stems, set each stem yourself');
 });
 
 test('library folders show their subfolders\' songs, crates keep their order', () => {

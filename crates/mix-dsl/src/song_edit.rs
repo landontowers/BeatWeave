@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mix_types::{CompiledMix, ParamTarget, TrackPlacement};
+use mix_types::{CompiledMix, ParamTarget, StemKind, TrackPlacement};
 
 use crate::ast::*;
 use crate::error::DslError;
@@ -666,6 +666,349 @@ pub fn combine_split_songs(
 
     edits.extend(deletion_edits(src, &index, &[right_play_id])?);
     apply_edits(src, edits)
+}
+
+/// Checks that `left` and `right` form a valid contiguous split pair and returns their combined
+/// duration in beats.
+pub fn validate_split_pair(left: &TrackPlacement, right: &TrackPlacement) -> Result<f64, DslError> {
+    if left.deck != right.deck || left.track_id != right.track_id {
+        return Err(DslError::Patch(
+            "only contiguous split clips of the same song on the same deck can combine".into(),
+        ));
+    }
+    if left.pitch_mode != right.pitch_mode || left.sync_mode != right.sync_mode {
+        return Err(DslError::Patch("clips must share stretch and sync settings to combine".into()));
+    }
+    let target_bpm_matches = match (left.target_bpm, right.target_bpm) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+        _ => false,
+    };
+    if !target_bpm_matches || (left.gain_trim_db - right.gain_trim_db).abs() >= 1e-4 {
+        return Err(DslError::Patch("clips must share BPM and gain trim to combine".into()));
+    }
+    let seam_gap = ((left.set_start_beat + left.duration_beats) - right.set_start_beat).abs();
+    let cue_gap = ((left.track_cue_in_beat + left.duration_beats) - right.track_cue_in_beat).abs();
+    if seam_gap >= 0.02 || cue_gap >= 0.02 {
+        return Err(DslError::Patch("clips are not aligned at a continuous split seam".into()));
+    }
+    Ok((right.set_start_beat + right.duration_beats) - left.set_start_beat)
+}
+
+/// Recombines multiple chains of contiguous split placement IDs in one atomic script edit.
+pub fn combine_split_chains(src: &str, mix: &CompiledMix, chains: &[Vec<u64>]) -> Result<String, DslError> {
+    let mut chain_specs = Vec::with_capacity(chains.len());
+    for chain in chains {
+        if chain.len() < 2 {
+            return Err(DslError::Patch("each split chain must contain at least two clips".into()));
+        }
+        let first = find_placement(mix, chain[0])?;
+        let mut right_starts = Vec::with_capacity(chain.len() - 1);
+        for id in &chain[1..] {
+            right_starts.push(find_placement(mix, *id)?.set_start_beat);
+        }
+        chain_specs.push((first.deck.clone(), first.track_id.clone(), first.set_start_beat, right_starts));
+    }
+
+    let mut text = src.to_string();
+    let mut cur_mix = mix.clone();
+    let mut merged = 0usize;
+
+    for (deck, track_id, left_start, right_starts) in chain_specs {
+        for right_start in right_starts {
+            let left = cur_mix
+                .placements
+                .iter()
+                .find(|p| p.deck == deck && p.track_id == track_id && (p.set_start_beat - left_start).abs() < 0.02)
+                .ok_or_else(|| DslError::Patch("left split clip no longer present while combining".into()))?;
+            let right = cur_mix
+                .placements
+                .iter()
+                .find(|p| p.deck == deck && p.track_id == track_id && (p.set_start_beat - right_start).abs() < 0.02)
+                .ok_or_else(|| DslError::Patch("right split clip no longer present while combining".into()))?;
+            let combined_dur = validate_split_pair(left, right)?;
+            let left_play = match &left.origin {
+                Some(o) if o.template_call_id.is_none() => o.stmt_id,
+                _ => {
+                    return Err(DslError::Patch(
+                        "this song is played from a template: unroll the template first".into(),
+                    ));
+                }
+            };
+            let right_play = match &right.origin {
+                Some(o) if o.template_call_id.is_none() => o.stmt_id,
+                _ => {
+                    return Err(DslError::Patch(
+                        "this song is played from a template: unroll the template first".into(),
+                    ));
+                }
+            };
+            text = combine_split_songs(&text, left_play, right_play, combined_dur)?;
+            let ast = parse_script(&text)?;
+            cur_mix = crate::compile_script(&ast, &mix.tracks)?;
+            merged += 1;
+        }
+    }
+
+    if merged == 0 {
+        return Err(DslError::Patch("no combinable split clips found".into()));
+    }
+    Ok(text)
+}
+
+fn own_stem_stmt_ids(mix: &CompiledMix, placement_id: u64, stem: StemKind) -> Vec<NodeId> {
+    let Some(p) = mix.placements.iter().find(|p| p.id == placement_id) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for auto in &mix.automations {
+        if let ParamTarget::DeckStem { deck, stem: s } = &auto.target
+            && deck == &p.deck
+            && *s == stem
+        {
+            for kf in &auto.keyframes {
+                if let Some(o) = &kf.origin
+                    && o.song == Some(placement_id)
+                    && o.template_call_id.is_none()
+                    && !ids.contains(&o.stmt_id)
+                {
+                    ids.push(o.stmt_id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn clip_stem_muted(mix: &CompiledMix, placement_id: u64, stem: StemKind) -> bool {
+    let Some(p) = mix.placements.iter().find(|p| p.id == placement_id) else {
+        return false;
+    };
+    let Some(auto) = mix
+        .automations
+        .iter()
+        .find(|a| matches!(&a.target, ParamTarget::DeckStem { deck, stem: s } if deck == &p.deck && *s == stem))
+    else {
+        return false;
+    };
+    let mut found = false;
+    for kf in &auto.keyframes {
+        if kf.origin.as_ref().and_then(|o| o.song) == Some(placement_id) {
+            found = true;
+            if kf.value > 0.01 {
+                return false;
+            }
+        }
+    }
+    found
+}
+
+fn insert_stem_mutes(
+    src: &str,
+    tracks: &HashMap<String, mix_types::TrackAsset>,
+    inserts: &[(u64, Vec<StemKind>, f64, f64)],
+) -> Result<String, DslError> {
+    if inserts.is_empty() {
+        return Ok(src.to_string());
+    }
+    let ast = parse_script(src)?;
+    let mix = crate::compile_script(&ast, tracks)?;
+    let index = StmtIndex::new(&ast);
+    let mut edits = Vec::with_capacity(inserts.len());
+    for (pid, stems, from_beat, to_beat) in inserts {
+        let p = find_placement(&mix, *pid)?;
+        let (play_stmt, _) = index.play_for(p)?;
+        let start = from_beat.clamp(p.set_start_beat, p.set_start_beat + p.duration_beats) - zero_beat(p);
+        let end = to_beat.clamp(p.set_start_beat, p.set_start_beat + p.duration_beats) - zero_beat(p);
+        let mut lines = Vec::with_capacity(stems.len() * 2);
+        for stem in stems {
+            lines.push(format!("set stem.{} = 0% at {}", stem.as_str(), fmt_signed_beats(start)));
+            lines.push(format!("set stem.{} = 0% at {}", stem.as_str(), fmt_signed_beats(end)));
+        }
+        edits.push(song_insert_edit(src, play_stmt, &lines));
+    }
+    apply_edits(src, edits)
+}
+
+/// Replaces existing stem statements for `changes` on `placement_id`, muting (`true`) or unmuting
+/// (`false`) each listed stem across the placement's span in one atomic text edit.
+pub fn set_clip_stem_mutes(
+    src: &str,
+    mix: &CompiledMix,
+    placement_id: u64,
+    changes: &[(StemKind, bool)],
+) -> Result<String, DslError> {
+    let p = find_placement(mix, placement_id)?;
+    let ast = parse_script(src)?;
+    StmtIndex::new(&ast).play_for(p)?;
+
+    let mut delete_ids = Vec::new();
+    let mut mute_stems = Vec::new();
+    for (stem, mute) in changes {
+        for id in own_stem_stmt_ids(mix, placement_id, *stem) {
+            if !delete_ids.contains(&id) {
+                delete_ids.push(id);
+            }
+        }
+        if *mute {
+            mute_stems.push(*stem);
+        }
+    }
+
+    let mut text = if delete_ids.is_empty() { src.to_string() } else { delete_statements(src, &delete_ids)? };
+    if !mute_stems.is_empty() {
+        text = insert_stem_mutes(
+            &text,
+            &mix.tracks,
+            &[(placement_id, mute_stems, p.set_start_beat, p.set_start_beat + p.duration_beats)],
+        )?;
+    }
+    Ok(text)
+}
+
+/// Solos `stem` on `placement_id` (muting the other three stems), or unmutes all stems if `stem`
+/// is already the sole unmuted stem, in one atomic edit.
+pub fn toggle_clip_stem_solo(
+    src: &str,
+    mix: &CompiledMix,
+    placement_id: u64,
+    stem: StemKind,
+) -> Result<String, DslError> {
+    let is_already_soloed = !clip_stem_muted(mix, placement_id, stem)
+        && StemKind::ALL.into_iter().filter(|s| *s != stem).all(|s| clip_stem_muted(mix, placement_id, s));
+    let changes: [(StemKind, bool); 4] = StemKind::ALL.map(|s| (s, !is_already_soloed && s != stem));
+    set_clip_stem_mutes(src, mix, placement_id, &changes)
+}
+
+struct StemKeys {
+    min_beat: f64,
+    max_beat: f64,
+    all_silent: bool,
+    stmt_ids: Vec<NodeId>,
+}
+
+fn own_stem_keys_map(mix: &CompiledMix, pid: u64) -> Option<HashMap<StemKind, StemKeys>> {
+    let p = mix.placements.iter().find(|x| x.id == pid)?;
+    let mut out: HashMap<StemKind, StemKeys> = HashMap::new();
+    for auto in &mix.automations {
+        let ParamTarget::DeckStem { deck, stem } = &auto.target else { continue };
+        if deck != &p.deck {
+            continue;
+        }
+        for kf in &auto.keyframes {
+            let Some(o) = &kf.origin else { continue };
+            if o.song != Some(pid) {
+                continue;
+            }
+            let entry = out.entry(*stem).or_insert_with(|| StemKeys {
+                min_beat: f64::INFINITY,
+                max_beat: f64::NEG_INFINITY,
+                all_silent: true,
+                stmt_ids: Vec::new(),
+            });
+            entry.min_beat = entry.min_beat.min(kf.time.beat);
+            entry.max_beat = entry.max_beat.max(kf.time.beat);
+            if kf.value > 0.01 {
+                entry.all_silent = false;
+            }
+            if o.template_call_id.is_none() && !entry.stmt_ids.contains(&o.stmt_id) {
+                entry.stmt_ids.push(o.stmt_id);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn shaped_stems(keys: &HashMap<StemKind, StemKeys>) -> Vec<StemKind> {
+    StemKind::ALL.into_iter().filter(|s| keys.get(s).is_some_and(|k| !k.all_silent)).collect()
+}
+
+fn auto_mutes_for(keys: &HashMap<StemKind, StemKeys>, shaped: &[StemKind]) -> Vec<StemKind> {
+    if shaped.len() != 1 {
+        return Vec::new();
+    }
+    let lone_stem = shaped[0];
+    let lone = &keys[&lone_stem];
+    StemKind::ALL
+        .into_iter()
+        .filter(|s| {
+            *s != lone_stem
+                && keys.get(s).is_some_and(|k| {
+                    k.all_silent
+                        && (k.min_beat - lone.min_beat).abs() <= 1e-6
+                        && (k.max_beat - lone.max_beat).abs() <= 1e-6
+                })
+        })
+        .collect()
+}
+
+/// Mirrors `stemIsolationSteps`: after an effect edit took `before` to `after`, automatically
+/// mutes the other stems when exactly one stem has an effect, or lifts those automatic mutes once
+/// a second stem gets an effect (or the lone effect is removed).
+pub fn isolate_stems(src: &str, before: &CompiledMix, after: &CompiledMix) -> Result<Option<String>, DslError> {
+    let mut delete_ids: Vec<NodeId> = Vec::new();
+    let mut inserts: Vec<(u64, Vec<StemKind>, f64, f64)> = Vec::new();
+
+    for p in &after.placements {
+        let Some(was_keys) = own_stem_keys_map(before, p.id) else { continue };
+        let Some(now_keys) = own_stem_keys_map(after, p.id) else { continue };
+        let was_shaped = shaped_stems(&was_keys);
+        let now_shaped = shaped_stems(&now_keys);
+        let was_auto = auto_mutes_for(&was_keys, &was_shaped);
+        let was_lone = (was_shaped.len() == 1).then(|| was_shaped[0]);
+        let now_lone = (now_shaped.len() == 1).then(|| now_shaped[0]);
+
+        if let Some(lone) = now_lone {
+            let now_k = &now_keys[&lone];
+            let same_lone = was_lone == Some(lone)
+                && was_keys.get(&lone).is_some_and(|wk| {
+                    (wk.min_beat - now_k.min_beat).abs() <= 1e-6 && (wk.max_beat - now_k.max_beat).abs() <= 1e-6
+                });
+            if same_lone || (now_k.max_beat - now_k.min_beat) <= 1e-6 {
+                continue;
+            }
+            let stems: Vec<StemKind> = StemKind::ALL
+                .into_iter()
+                .filter(|t| {
+                    *t != lone
+                        && (!now_keys.contains_key(t)
+                            || (was_auto.contains(t) && now_keys.get(t).is_some_and(|k| k.all_silent)))
+                })
+                .collect();
+            if stems.is_empty() {
+                continue;
+            }
+            for t in &stems {
+                if let Some(k) = now_keys.get(t) {
+                    for id in &k.stmt_ids {
+                        if !delete_ids.contains(id) {
+                            delete_ids.push(*id);
+                        }
+                    }
+                }
+            }
+            inserts.push((p.id, stems, now_k.min_beat, now_k.max_beat));
+        } else if was_lone.is_some() && !was_auto.is_empty() {
+            for t in &was_auto {
+                if let Some(k) = now_keys.get(t)
+                    && k.all_silent
+                {
+                    for id in &k.stmt_ids {
+                        if !delete_ids.contains(id) {
+                            delete_ids.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if delete_ids.is_empty() && inserts.is_empty() {
+        return Ok(None);
+    }
+    let mut text = if delete_ids.is_empty() { src.to_string() } else { delete_statements(src, &delete_ids)? };
+    text = insert_stem_mutes(&text, &after.tracks, &inserts)?;
+    Ok(Some(text))
 }
 
 /// A rendered audio file that takes the place of several songs (see [`replace_songs_with_track`]).
@@ -2199,5 +2542,77 @@ timeline {
             (fresh.deck.as_str(), fresh.set_start_beat, fresh.track_cue_in_beat, fresh.duration_beats),
             ("B", 144.0, 0.0, 64.0)
         );
+    }
+
+    #[test]
+    fn atomic_stem_solo_mute_and_isolation_run_in_one_edit() {
+        let src = r#"
+track t "t.flac" { bpm = 120 }
+timeline {
+  play t on deck A at 0b {
+    cue_in = 0b
+    duration = 64b
+  }
+}
+"#;
+        let mix = compile(src);
+        let soloed = toggle_clip_stem_solo(src, &mix, 1, StemKind::Vocals).unwrap();
+        let solo_mix = compile(&soloed);
+        assert!(!clip_stem_muted(&solo_mix, 1, StemKind::Vocals));
+        assert!(clip_stem_muted(&solo_mix, 1, StemKind::Drums));
+        assert!(clip_stem_muted(&solo_mix, 1, StemKind::Bass));
+        assert!(clip_stem_muted(&solo_mix, 1, StemKind::Other));
+
+        let unsoloed = toggle_clip_stem_solo(&soloed, &solo_mix, 1, StemKind::Vocals).unwrap();
+        let clean_mix = compile(&unsoloed);
+        for stem in StemKind::ALL {
+            assert!(!clip_stem_muted(&clean_mix, 1, stem));
+        }
+
+        // Adding a lone stem effect triggers automatic isolation mutes over [8, 24] in one pass.
+        let with_effect =
+            add_effect_keyframe_with_mode(&unsoloed, &clean_mix, "A", 8.0, "stem.vocals", "100%", true).unwrap();
+        let after_one =
+            add_effect_keyframe_with_mode(&with_effect, &compile(&with_effect), "A", 24.0, "stem.vocals", "100%", true)
+                .unwrap();
+        let isolated = isolate_stems(&after_one, &clean_mix, &compile(&after_one)).unwrap().unwrap();
+        let iso_mix = compile(&isolated);
+        assert!(clip_stem_muted(&iso_mix, 1, StemKind::Drums));
+        assert!(clip_stem_muted(&iso_mix, 1, StemKind::Bass));
+        assert!(clip_stem_muted(&iso_mix, 1, StemKind::Other));
+
+        // Shaping a second stem lifts the automatic mutes atomically.
+        let with_drums =
+            add_effect_keyframe_with_mode(&isolated, &iso_mix, "A", 12.0, "stem.drums", "50%", true).unwrap();
+        let lifted = isolate_stems(&with_drums, &iso_mix, &compile(&with_drums)).unwrap().unwrap();
+        let lifted_mix = compile(&lifted);
+        assert!(!clip_stem_muted(&lifted_mix, 1, StemKind::Bass));
+        assert!(!clip_stem_muted(&lifted_mix, 1, StemKind::Other));
+    }
+
+    #[test]
+    fn combine_split_chains_merges_multi_part_splits_atomically() {
+        let src = r#"
+track t "t.flac" { bpm = 120 }
+timeline {
+  play t on deck A at 0b {
+    cue_in = 0b
+    duration = 16b
+  }
+  play t on deck A at 16b {
+    cue_in = 16b
+    duration = 16b
+  }
+  play t on deck A at 32b {
+    cue_in = 32b
+    duration = 32b
+  }
+}
+"#;
+        let mix = compile(src);
+        let merged = combine_split_chains(src, &mix, &[vec![1, 2, 3]]).unwrap();
+        let after = compile(&merged);
+        assert_eq!(after.placements.len(), 1);
+        assert_eq!(after.placements[0].duration_beats, 64.0);
     }
 }

@@ -429,6 +429,11 @@ fn set_fx_default_in_text(text: &str, key: &str, value: f64) -> Result<String, S
 }
 
 #[tauri::command]
+fn get_fx_settings() -> Vec<mix_types::FxSettingSchema> {
+    mix_types::fx_settings_schema()
+}
+
+#[tauri::command]
 fn set_fx_default(state: State<'_, AppState>, key: String, value: f64) -> Result<ProjectSnapshot, String> {
     catch_command(|| {
         let mut eng = state.engine.relock();
@@ -1180,30 +1185,33 @@ fn combine_split_placements(
     edit_script(&state, |src, mix| {
         let left = find_placement(mix, left_id)?;
         let right = find_placement(mix, right_id)?;
-        if left.deck != right.deck || left.track_id != right.track_id {
-            return Err(DslError::Patch(
-                "only contiguous split clips of the same song on the same deck can combine".into(),
-            ));
-        }
-        if left.pitch_mode != right.pitch_mode || left.sync_mode != right.sync_mode {
-            return Err(DslError::Patch("clips must share stretch and sync settings to combine".into()));
-        }
-        let target_bpm_matches = match (left.target_bpm, right.target_bpm) {
-            (None, None) => true,
-            (Some(a), Some(b)) => (a - b).abs() < 1e-3,
-            _ => false,
-        };
-        if !target_bpm_matches || (left.gain_trim_db - right.gain_trim_db).abs() >= 1e-4 {
-            return Err(DslError::Patch("clips must share BPM and gain trim to combine".into()));
-        }
-        let seam_gap = ((left.set_start_beat + left.duration_beats) - right.set_start_beat).abs();
-        let cue_gap = ((left.track_cue_in_beat + left.duration_beats) - right.track_cue_in_beat).abs();
-        if seam_gap >= 0.02 || cue_gap >= 0.02 {
-            return Err(DslError::Patch("clips are not aligned at a continuous split seam".into()));
-        }
-        let combined_dur = (right.set_start_beat + right.duration_beats) - left.set_start_beat;
+        let combined_dur = song_edit::validate_split_pair(left, right)?;
         song_edit::combine_split_songs(src, play_id(mix, left_id)?, play_id(mix, right_id)?, combined_dur)
     })
+}
+
+#[tauri::command]
+fn combine_split_chains(state: State<'_, AppState>, chains: Vec<Vec<u64>>) -> Result<ProjectSnapshot, String> {
+    edit_script(&state, |src, mix| song_edit::combine_split_chains(src, mix, &chains))
+}
+
+#[tauri::command]
+fn set_clip_stem_mute(
+    state: State<'_, AppState>,
+    placement_id: u64,
+    stem: StemKind,
+    mute: bool,
+) -> Result<ProjectSnapshot, String> {
+    edit_script(&state, |src, mix| song_edit::set_clip_stem_mutes(src, mix, placement_id, &[(stem, mute)]))
+}
+
+#[tauri::command]
+fn toggle_clip_stem_solo(
+    state: State<'_, AppState>,
+    placement_id: u64,
+    stem: StemKind,
+) -> Result<ProjectSnapshot, String> {
+    edit_script(&state, |src, mix| song_edit::toggle_clip_stem_solo(src, mix, placement_id, stem))
 }
 
 /// Beats rendered past the songs' end to catch effect tails (echo, reverb); the clip keeps
@@ -1440,16 +1448,24 @@ fn add_effect_keyframe(
     value: String,
     connected: Option<bool>,
 ) -> Result<ProjectSnapshot, String> {
-    edit_script(&state, |src, mix| {
-        song_edit::add_effect_keyframe_with_mode(
+    edit_script(&state, |src, before_mix| {
+        let updated = song_edit::add_effect_keyframe_with_mode(
             src,
-            mix,
+            before_mix,
             &deck,
             beat.max(0.0),
             &path,
             &value,
             connected.unwrap_or(true),
-        )
+        )?;
+        if path.starts_with("stem.") {
+            let after_ast = mix_dsl::parse_script(&updated)?;
+            let after_mix = mix_dsl::compile_script(&after_ast, &before_mix.tracks)?;
+            if let Some(isolated) = song_edit::isolate_stems(&updated, before_mix, &after_mix)? {
+                return Ok(isolated);
+            }
+        }
+        Ok(updated)
     })
 }
 
@@ -1530,7 +1546,14 @@ async fn update_script_text(state: State<'_, AppState>, text: String, save: bool
 fn apply_ast_patch(state: State<'_, AppState>, patch: AstPatch) -> Result<ProjectSnapshot, String> {
     catch_command(|| {
         let mut eng = state.engine.relock();
-        eng.apply_ast_patch(patch).map_err(|e| e.to_string())
+        let snap = eng.snapshot().map_err(|e| e.to_string())?;
+        let updated = mix_dsl::apply_patch(&snap.script_text, &patch).map_err(|e| e.to_string())?;
+        let after_ast = mix_dsl::parse_script(&updated).map_err(|e| e.to_string())?;
+        let after_mix = mix_dsl::compile_script(&after_ast, &snap.compiled.tracks).map_err(|e| e.to_string())?;
+        let final_text = song_edit::isolate_stems(&updated, &snap.compiled, &after_mix)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(updated);
+        eng.commit_script_text(&final_text).map_err(|e| e.to_string())
     })
 }
 
@@ -1871,6 +1894,7 @@ fn main() {
             v2::transition_delete,
             open_project,
             set_deck_count,
+            get_fx_settings,
             set_fx_default,
             add_song_to_deck,
             get_library,
@@ -1887,6 +1911,9 @@ fn main() {
             trim_song_placement,
             split_song_placement,
             combine_split_placements,
+            combine_split_chains,
+            set_clip_stem_mute,
+            toggle_clip_stem_solo,
             bounce_placements,
             insert_song_after,
             copy_songs,

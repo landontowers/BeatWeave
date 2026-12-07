@@ -4,6 +4,7 @@ import type {
   AstPatchPayload,
   BeatPosition,
   CopiedSong,
+  FxSettingSchema,
   LibrarySnapshot,
   LibraryImported,
   LibraryOrganized,
@@ -15,6 +16,7 @@ import type {
   SetlistEdit,
   SetlistImported,
   SetlistView,
+  StemKind,
   TransitionSaved,
   RendersFolded,
   SetlistExported,
@@ -139,6 +141,10 @@ export const backendIpc = {
     return invoke('set_deck_count', { count });
   },
 
+  getFxSettings(): Promise<FxSettingSchema[]> {
+    return invoke('get_fx_settings');
+  },
+
   setFxDefault(key: string, value: number): Promise<ProjectSnapshot> {
     return invoke('set_fx_default', { key, value });
   },
@@ -231,6 +237,18 @@ export const backendIpc = {
 
   combineSplitPlacements(leftId: number, rightId: number): Promise<ProjectSnapshot> {
     return invoke('combine_split_placements', { leftId, rightId });
+  },
+
+  combineSplitChains(chains: number[][]): Promise<ProjectSnapshot> {
+    return invoke('combine_split_chains', { chains });
+  },
+
+  setClipStemMute(placementId: number, stem: StemKind, mute: boolean): Promise<ProjectSnapshot> {
+    return invoke('set_clip_stem_mute', { placementId, stem, mute });
+  },
+
+  toggleClipStemSolo(placementId: number, stem: StemKind): Promise<ProjectSnapshot> {
+    return invoke('toggle_clip_stem_solo', { placementId, stem });
   },
 
   /** Renders songs, as they sound with their effects, into one new file that replaces them. */

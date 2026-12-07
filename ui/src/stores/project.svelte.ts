@@ -1,7 +1,7 @@
 import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
 import { findCombinableChains, findPlacementsStraddlingBeat } from '../lib/clipSplitSeam';
 import { modKey } from '../lib/platform';
-import { stemIsolationSteps } from '../lib/stemIsolation';
+import { isolationStatusNote } from '../lib/stemIsolation';
 import type {
   AstPatchPayload,
   CompiledMix,
@@ -268,30 +268,6 @@ class ProjectStore {
     }
   }
 
-  private stemStatementIds(placementId: number, stem: StemKind): number[] {
-    const snap = this.snapshot;
-    if (!snap) return [];
-    const p = snap.compiled.placements.find((x) => x.id === placementId);
-    if (!p) return [];
-    const ids = new Set<number>();
-    for (const auto of snap.compiled.automations) {
-      const t = auto.target;
-      if (
-        typeof t === 'object' &&
-        'DeckStem' in t &&
-        t.DeckStem.deck === p.deck &&
-        t.DeckStem.stem === stem
-      ) {
-        for (const kf of auto.keyframes) {
-          if (kf.origin && kf.origin.song === placementId && kf.origin.template_call_id === null) {
-            ids.add(kf.origin.stmt_id);
-          }
-        }
-      }
-    }
-    return [...ids];
-  }
-
   clipStemMuted(placementId: number, stem: StemKind): boolean {
     const snap = this.snapshot;
     if (!snap) return false;
@@ -312,37 +288,14 @@ class ProjectStore {
   async setClipStemMute(placementId: number, stem: StemKind, mute: boolean) {
     const snap = this.snapshot;
     if (!snap) return;
-    const p = snap.compiled.placements.find((x) => x.id === placementId);
-    if (!p) return;
     this.error = null;
     const prev = snap.script_text;
-    let curSnap = snap;
     try {
-      const ids = this.stemStatementIds(placementId, stem);
-      if (ids.length > 0) {
-        curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
-      }
-      if (mute) {
-        curSnap = await backendIpc.addEffectKeyframe(
-          p.deck,
-          p.set_start_beat,
-          `stem.${stem}`,
-          '0%',
-          true,
-        );
-        curSnap = await backendIpc.addEffectKeyframe(
-          p.deck,
-          p.set_start_beat + p.duration_beats,
-          `stem.${stem}`,
-          '0%',
-          true,
-        );
-      }
-      if (prev !== curSnap.script_text) this.pushUndo(prev);
-      await this.applySnapshot(curSnap);
+      const next = await backendIpc.setClipStemMute(placementId, stem, mute);
+      if (prev !== next.script_text) this.pushUndo(prev);
+      await this.applySnapshot(next);
     } catch (e) {
       this.error = String(e);
-      await this.adoptPartial(prev, snap, curSnap);
     }
   }
 
@@ -359,46 +312,14 @@ class ProjectStore {
   async toggleClipStemSolo(placementId: number, stem: StemKind) {
     const snap = this.snapshot;
     if (!snap) return;
-    const p = snap.compiled.placements.find((x) => x.id === placementId);
-    if (!p) return;
-    const allStems: StemKind[] = ['vocals', 'drums', 'bass', 'other'];
-    const isAlreadySoloed =
-      !this.clipStemMuted(placementId, stem) &&
-      allStems.filter((s) => s !== stem).every((s) => this.clipStemMuted(placementId, s));
-
     this.error = null;
     const prev = snap.script_text;
-    let curSnap = snap;
     try {
-      // All four stems' statements in one patch: ids are renumbered after every edit.
-      const ids = allStems.flatMap((s) => this.stemStatementIds(placementId, s));
-      if (ids.length > 0) {
-        curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
-      }
-      if (!isAlreadySoloed) {
-        for (const s of allStems) {
-          if (s === stem) continue;
-          curSnap = await backendIpc.addEffectKeyframe(
-            p.deck,
-            p.set_start_beat,
-            `stem.${s}`,
-            '0%',
-            true,
-          );
-          curSnap = await backendIpc.addEffectKeyframe(
-            p.deck,
-            p.set_start_beat + p.duration_beats,
-            `stem.${s}`,
-            '0%',
-            true,
-          );
-        }
-      }
-      if (prev !== curSnap.script_text) this.pushUndo(prev);
-      await this.applySnapshot(curSnap);
+      const next = await backendIpc.toggleClipStemSolo(placementId, stem);
+      if (prev !== next.script_text) this.pushUndo(prev);
+      await this.applySnapshot(next);
     } catch (e) {
       this.error = String(e);
-      await this.adoptPartial(prev, snap, curSnap);
     }
   }
 
@@ -780,34 +701,12 @@ class ProjectStore {
       deck: chain[0].deck,
       track_id: chain[0].track_id,
       leftStart: chain[0].set_start_beat,
-      rightStarts: chain.slice(1).map((p) => p.set_start_beat),
     }));
 
     this.error = null;
     const prev = this.snapshot.script_text;
-    const start = this.snapshot;
-    let snap = start;
     try {
-      let mergedCount = 0;
-      for (const spec of chainSpecs) {
-        for (const rightStart of spec.rightStarts) {
-          const left = snap.compiled.placements.find(
-            (p) =>
-              p.deck === spec.deck &&
-              p.track_id === spec.track_id &&
-              Math.abs(p.set_start_beat - spec.leftStart) < 0.02,
-          );
-          const right = snap.compiled.placements.find(
-            (p) =>
-              p.deck === spec.deck &&
-              p.track_id === spec.track_id &&
-              Math.abs(p.set_start_beat - rightStart) < 0.02,
-          );
-          if (!left || !right) break;
-          snap = await backendIpc.combineSplitPlacements(left.id, right.id);
-          mergedCount++;
-        }
-      }
+      const snap = await backendIpc.combineSplitChains(chains.map((chain) => chain.map((p) => p.id)));
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       const nextSelected: number[] = [];
@@ -822,10 +721,9 @@ class ProjectStore {
       }
       this.selectedPlacementIds = nextSelected;
       this.statusMessage =
-        mergedCount > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
+        chainSpecs.length > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
     } catch (e) {
       this.error = String(e);
-      await this.adoptPartial(prev, start, snap);
     }
   }
 
@@ -1012,9 +910,8 @@ class ProjectStore {
     const prev = this.snapshot?.script_text;
     const before = this.snapshot?.compiled;
     try {
-      let snap = await backendIpc.applyAstPatch(patch);
-      this.isolationNote = null;
-      if (before) snap = await this.isolateStems(before, snap);
+      const snap = await backendIpc.applyAstPatch(patch);
+      this.isolationNote = before ? isolationStatusNote(before, snap.compiled) : null;
       if (prev !== undefined && prev !== snap.script_text) {
         this.pushUndo(prev);
       }
@@ -1038,49 +935,14 @@ class ProjectStore {
     const prev = this.snapshot.script_text;
     const before = this.snapshot.compiled;
     try {
-      let snap = await backendIpc.addEffectKeyframe(deck, beat, path, value, connected);
-      this.isolationNote = null;
-      snap = await this.isolateStems(before, snap);
+      const snap = await backendIpc.addEffectKeyframe(deck, beat, path, value, connected);
+      this.isolationNote = isolationStatusNote(before, snap.compiled);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       this.statusMessage = this.isolationNote ?? `Added ${connected ? '' : 'unconnected '}${path} ${connected ? 'keyframe' : 'point'} @ ${beat.toFixed(2)}b`;
     } catch (e) {
       this.error = String(e);
     }
-  }
-
-  /**
-   * After an effect edit, mutes the other stems of a song whose only stem effect is on one
-   * stem, or lifts those mutes once a second stem has one (see `lib/stemIsolation`). Part of
-   * the same undo step as the edit.
-   */
-  private async isolateStems(before: CompiledMix, snap: ProjectSnapshot): Promise<ProjectSnapshot> {
-    const steps = stemIsolationSteps(before, snap.compiled);
-    if (steps.length === 0) return snap;
-    let muted = 0;
-    try {
-      // Delete first, in one patch: statement ids are renumbered after each edit.
-      const ids = steps.flatMap((s) => s.deleteIds);
-      if (ids.length > 0) snap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
-      for (const step of steps) {
-        if (!step.mute) continue;
-        for (const stem of step.mute.stems) {
-          for (const beat of [step.mute.from, step.mute.to]) {
-            snap = await backendIpc.addEffectKeyframe(step.deck, beat, `stem.${stem}`, '0%', true);
-          }
-          muted++;
-        }
-      }
-    } catch (e) {
-      // The user's edit went in; keep it, and the mutes that did, and say what didn't.
-      this.isolationNote = `The edit is in, but the other stems could not be muted: ${e}`;
-      return snap;
-    }
-    this.isolationNote =
-      muted > 0
-        ? 'One stem has an effect: the other stems are muted under it'
-        : 'Stem mutes lifted: with effects on two stems, set each stem yourself';
-    return snap;
   }
 
   /** Deletes the script statements behind a range-clear selection. */

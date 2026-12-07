@@ -10,8 +10,8 @@ pub use error::MixError;
 pub use fsx::write_replace;
 pub use ir::{
     AstOrigin, BeatGrid, BusId, CompiledMix, DeckId, EqBand, FX_SETTINGS, FilterMode, FilterParam, FxDefaults,
-    FxSetting, ParamTarget, PitchMode, PlacementId, StemKind, SyncMode, TempoMode, TrackAsset, TrackId, TrackPlacement,
-    TracklistMarker, find_fx_setting,
+    FxSetting, FxSettingSchema, ParamTarget, PitchMode, PlacementId, StemKind, SyncMode, TempoMode, TrackAsset,
+    TrackId, TrackPlacement, TracklistMarker, find_fx_setting, fx_settings_schema,
 };
 pub use sync::Relock;
 pub use tempo::{TempoCurveKind, TempoMap, TempoSegment};

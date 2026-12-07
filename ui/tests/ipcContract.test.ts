@@ -11,6 +11,7 @@ import type {
   SetlistEdit,
   SetlistView,
 } from '../src/ipc/types.ts';
+import { EFFECT_CONTROLS } from '../src/lib/manipSpecs.ts';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
 const CLIENT_PATH = join(REPO_ROOT, 'ui', 'src', 'ipc', 'client.ts');
@@ -447,4 +448,34 @@ test('shared IPC fixtures match TypeScript payload types and SetlistView keys', 
   assert.ok(SAMPLE_SETLIST_VIEW.editing !== null);
   assert.deepEqual(sortedKeys(SAMPLE_SETLIST_VIEW.editing), fixture.setlistViewKeys.editing);
   assert.deepEqual(sortedKeys(SAMPLE_SETLIST_VIEW.live_rules), fixture.setlistViewKeys.live_rules);
+});
+
+test('EFFECT_CONTROLS schema matches Rust FX_SETTINGS keys, fields, and bounds', () => {
+  const irRs = readFileSync(join(REPO_ROOT, 'crates', 'mix-types', 'src', 'ir.rs'), 'utf8');
+  const rustSettings = new Map<string, { field: string; min: number; max: number }>();
+  const re =
+    /fx_setting!\(\s*"([^"]+)"\s*,\s*(?:Some\("[^"]+"\)|None)\s*,\s*([a-z0-9_]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,/g;
+  for (const m of irRs.matchAll(re)) {
+    rustSettings.set(m[1], { field: m[2], min: Number(m[3]), max: Number(m[4]) });
+  }
+  assert.ok(rustSettings.size >= 29, `expected >=29 FX_SETTINGS, found ${rustSettings.size}`);
+
+  for (const controls of Object.values(EFFECT_CONTROLS)) {
+    if (!controls) continue;
+    for (const c of controls) {
+      const rust = rustSettings.get(c.key);
+      assert.ok(rust, `EFFECT_CONTROLS key '${c.key}' missing from Rust FX_SETTINGS`);
+      assert.equal(c.field, rust.field, `field mismatch for '${c.key}'`);
+      if (c.uiMin === undefined) {
+        assert.equal(c.min, rust.min, `min mismatch for '${c.key}'`);
+      } else {
+        assert.ok(c.min >= rust.min, `uiMin below Rust min for '${c.key}'`);
+      }
+      if (c.uiMax === undefined) {
+        assert.equal(c.max, rust.max, `max mismatch for '${c.key}'`);
+      } else {
+        assert.ok(c.max <= rust.max, `uiMax above Rust max for '${c.key}'`);
+      }
+    }
+  }
 });

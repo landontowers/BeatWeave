@@ -16,6 +16,7 @@
   import SetlistBar from './components/SetlistBar.svelte';
   import TutorialLayer from './components/TutorialLayer.svelte';
   import { setlistStore } from './stores/setlist.svelte';
+  import { applyFxSettingsSchema } from './lib/manipSpecs';
 
   let topBarRef = $state<ReturnType<typeof TopTransportBar> | null>(null);
 
@@ -263,6 +264,12 @@
     window.addEventListener('blur', handleWindowBlur);
     void projectStore.initLibrary();
     void setlistStore.init();
+    void backendIpc
+      .getFxSettings()
+      .then(applyFxSettingsSchema)
+      .catch(() => {
+        // Running outside Tauri WebView
+      });
 
     let unlisten: (() => void) | undefined;
     backendIpc

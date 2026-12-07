@@ -93,6 +93,17 @@ export interface TracklistMarker {
   start_sec: number;
 }
 
+export interface FxSettingSchema {
+  key: string;
+  field: keyof FxDefaults;
+  param: string | null;
+  min: number;
+  max: number;
+  suffix: string;
+  round: boolean;
+  default_value: number;
+}
+
 export interface FxDefaults {
   gate_rate_beats: number;
   gate_duty: number;

@@ -139,3 +139,29 @@ export function autoMutedStems(mix: CompiledMix, pid: number): StemKind[] {
   const s = songStems(mix, pid);
   return s ? autoMutes(s) : [];
 }
+
+/** Human-readable status note describing stem auto-isolation changes between two compiled mixes. */
+export function isolationStatusNote(before: CompiledMix, after: CompiledMix): string | null {
+  let muted = 0;
+  let lifted = 0;
+  for (const p of after.placements) {
+    const was = songStems(before, p.id);
+    const now = songStems(after, p.id);
+    if (!was || !now) continue;
+    const wasAuto = autoMutes(was);
+    const nowAuto = autoMutes(now);
+    const nowLone = now.shaped.length === 1 ? now.shaped[0] : null;
+    if (nowAuto.length > 0) {
+      const wasLone = was.shaped.length === 1 ? was.shaped[0] : null;
+      const spanChanged =
+        wasLone !== nowLone ||
+        !sameSpan(span(was.keys.get(wasLone!)!), span(now.keys.get(nowLone!)!));
+      if (spanChanged) muted += nowAuto.length;
+    } else if (wasAuto.length > 0) {
+      lifted += wasAuto.length;
+    }
+  }
+  if (muted > 0) return 'One stem has an effect: the other stems are muted under it';
+  if (lifted > 0) return 'Stem mutes lifted: with effects on two stems, set each stem yourself';
+  return null;
+}
