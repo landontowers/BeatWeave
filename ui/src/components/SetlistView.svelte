@@ -383,7 +383,22 @@
     if (s.kind === 'folder') return folderPath(lib.folders, s.id);
     return lib.crates.find((c) => c.id === s.id)?.name ?? '';
   });
-  const inSetlist = $derived(new Set(songs.map((s) => s.hash)));
+  /** Where each song sits in the open setlist (1-based), by its content hash. */
+  const setPositions = $derived.by(() => {
+    const at = new Map<string, number[]>();
+    songs.forEach((s, i) => at.set(s.hash, [...(at.get(s.hash) ?? []), i + 1]));
+    return at;
+  });
+
+  function positionsOf(t: LibraryEntry): number[] {
+    return t.content_hash ? (setPositions.get(t.content_hash) ?? []) : [];
+  }
+
+  function inSetText(at: number[]): string {
+    if (at.length === 0) return '';
+    const list = at.length === 1 ? `${at[0]}` : `${at.slice(0, -1).join(', ')} and ${at[at.length - 1]}`;
+    return `Already in the set as song ${list}`;
+  }
 
   function useTrack(t: LibraryEntry) {
     if (setlistStore.pickReplacement(t.path)) return;
@@ -472,10 +487,10 @@
           type="button"
           class="ui-btn"
           aria-disabled={songs.length === 0 || Boolean(view.error)}
-          title="Open the set in the timeline" use:tutorial={'setlist.timeline'}
+          title="See the whole set in the timeline (Ctrl+3)" use:tutorial={'setlist.timeline'}
           onclick={() => {
             if (songs.length > 0 && !view.error) void setlistStore.openInTimeline();
-          }}>Timeline</button
+          }}>Set timeline</button
         >
         <button
           type="button"
@@ -795,7 +810,7 @@
                   <span class="armed-tag" title="Up next: you can still switch it until it starts">Next</span>
                 {/if}
                 {#if setlistStore.setlist?.editing?.from_uid === j.from_uid && setlistStore.setlist?.editing?.to_uid === j.to_uid}
-                  <span class="editing-tag">In the editor</span>
+                  <span class="editing-tag" title="Open in the Transition view, with any unsaved changes: Edit goes back to it">In the editor</span>
                 {/if}
                 <select
                   class="ui-input variant"
@@ -928,6 +943,7 @@
     </div>
     <input class="ui-input search" placeholder="Search songs" aria-label="Search the library" use:tutorial={'library.search'} bind:value={query} />
     <div class="lib-cols" role="group" aria-label="Sort the library" use:tutorial={'library.columns'}>
+      <span class="in-set-slot" aria-hidden="true">#</span>
       <button type="button" class="col-title" aria-pressed={librarySort?.by === 'title'} onclick={() => sortBy('title')}
         >Title{sortMark('title')}</button
       >
@@ -949,16 +965,19 @@
     </div>
     <ul class="lib-list">
       {#each libraryTracks as t (t.path)}
+        {@const at = positionsOf(t)}
         <li>
           <button
             type="button"
             class="lib-item" use:tutorial={'library.song'}
-            class:used={t.content_hash ? inSetlist.has(t.content_hash) : false}
+            class:used={at.length > 0}
             draggable="true"
             disabled={!view}
             title={setlistStore.replacingUid !== null
               ? 'Replace the song with this one'
-              : 'Double-click or drag into the setlist'}
+              : at.length > 0
+                ? `${inSetText(at)}. Double-click or drag to add it again`
+                : 'Double-click or drag into the setlist'}
             ondragstart={(e) => {
               if (!e.dataTransfer) return;
               e.dataTransfer.effectAllowed = 'copy';
@@ -971,6 +990,11 @@
               if (setlistStore.replacingUid === null) useTrack(t);
             }}
           >
+            <span class="in-set-slot">
+              {#if at.length > 0}
+                <span class="in-set tabular" aria-label={inSetText(at)}>{at[0]}{at.length > 1 ? '+' : ''}</span>
+              {/if}
+            </span>
             <span class="titles">
               <span class="title">{t.title}</span>
               <span class="sub">{t.artist ?? ''}</span>
@@ -1795,7 +1819,7 @@
 
   .lib-resize:focus-visible::after,
   .resizing .lib-resize::after {
-    background: var(--accent);
+    background: var(--accent-primary);
   }
 
   @media (hover: hover) {
@@ -1987,10 +2011,30 @@
     opacity: 0.6;
   }
 
-  .lib-item.used .title::after {
-    content: ' · in set';
-    color: var(--text-muted);
+  /* A song already in the open setlist: its place in the set, in an accent badge. */
+  .in-set-slot {
+    flex-shrink: 0;
+    width: 22px;
+    display: flex;
+    justify-content: center;
     font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .in-set {
+    min-width: 18px;
+    padding: 1px 4px;
+    border-radius: 9px;
+    background: var(--accent-primary);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 14px;
+    text-align: center;
+  }
+
+  .lib-item.used .title {
+    color: var(--text-secondary);
   }
 
   @media (hover: hover) {

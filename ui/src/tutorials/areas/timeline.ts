@@ -17,25 +17,7 @@ export const timelineTerms = {
 } satisfies Record<string, Term>;
 
 export const timelineTutorials = {
-  // ---- Top bar: file and history
-  'timeline.new': {
-    title: 'New',
-    what: 'Starts an empty .mix file to arrange songs on the timeline.',
-    how: 'Click or press `Ctrl+N`, then choose where to save it.',
-    terms: ['mix-file'],
-  },
-  'timeline.open': {
-    title: 'Open',
-    what: 'Opens a .mix file you saved before.',
-    how: 'Click or press `Ctrl+O`, then pick the file.',
-    terms: ['mix-file'],
-  },
-  'timeline.project': {
-    title: 'Project file',
-    what: 'Shows the name of the .mix file you are working on.',
-    how: 'Your timeline edits are saved into this file. Use New or Open to switch files.',
-    terms: ['mix-file'],
-  },
+  // ---- Top bar: history
   'timeline.history': {
     title: 'Undo and Redo',
     what: 'Steps back or forward through your changes to the mix.',

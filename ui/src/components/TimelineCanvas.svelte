@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import { open, save } from '@tauri-apps/plugin-dialog';
   import DeckHeaderColumn from './DeckHeaderColumn.svelte';
   import MinimapNavBar from './MinimapNavBar.svelte';
   import { MANIP_SPECS, formatBarBeat, type ManipSpec } from '../lib/manipSpecs';
@@ -40,6 +39,7 @@
   } from '../lib/clipSplitSeam';
   import { formatDeckClipLabel, formatTrackDisplayName } from '../lib/trackLabel';
   import { projectStore } from '../stores/project.svelte';
+  import { setlistStore } from '../stores/setlist.svelte';
   import { uiStore } from '../stores/ui.svelte';
   import type { TutorialId } from '../tutorials/index.ts';
   import { tutorial, tutorialRegions } from '../tutorials/tutorial.ts';
@@ -3218,26 +3218,6 @@
     }
     void projectStore.addSongToDeck(flacPath, deck, beat, bpmOverride, downbeatOverride);
   }
-
-  async function handleColdNew() {
-    const selected = await save({
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-      defaultPath: 'new_set.mix',
-    });
-    if (typeof selected === 'string') {
-      await projectStore.newProject(selected);
-    }
-  }
-
-  async function handleColdOpen() {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-    });
-    if (typeof selected === 'string') {
-      await projectStore.openProject(selected);
-    }
-  }
 </script>
 
 <div class="arrangement" onwheel={handleWheel}>
@@ -3295,14 +3275,15 @@
 
       {#if !projectStore.snapshot}
         <div class="onboarding-card">
-          <h2>DjMixScripter</h2>
-          <p>Create a new mix script or open an existing <code>.mix</code> file to begin arranging.</p>
+          <h2>{setlistStore.view === 'transition' ? 'No transition open' : 'No set loaded'}</h2>
+          <p>
+            {setlistStore.view === 'transition'
+              ? 'Open a transition from the setlist: Edit on the transition between two songs.'
+              : 'Open a setlist with songs in it, then choose Set to see the whole set here.'}
+          </p>
           <div class="onboarding-actions">
-            <button type="button" class="ui-btn primary" use:tutorial={'timeline.new'} onclick={handleColdNew}>
-              Create New .mix
-            </button>
-            <button type="button" class="ui-btn" use:tutorial={'timeline.open'} onclick={handleColdOpen}>
-              Open Existing .mix
+            <button type="button" class="ui-btn primary" onclick={() => void setlistStore.show('setlist')}>
+              Go to the setlist
             </button>
           </div>
         </div>

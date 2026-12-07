@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { open, save } from '@tauri-apps/plugin-dialog';
   import { formatBarBeat, formatTimecode } from '../lib/manipSpecs';
   import { projectStore } from '../stores/project.svelte';
   import { uiStore } from '../stores/ui.svelte';
@@ -46,13 +45,6 @@
   let exportBtnEl = $state<HTMLButtonElement | null>(null);
   let exportPopEl = $state<HTMLDivElement | null>(null);
 
-  function projectBasename(): string {
-    const p = projectStore.snapshot?.script_path;
-    if (!p) return 'No .mix open';
-    const parts = p.split(/[\\/]/);
-    return parts[parts.length - 1] || p;
-  }
-
   function tempoRampArrow(): string {
     const snap = projectStore.snapshot;
     if (!snap) return '';
@@ -89,26 +81,6 @@
     }
   }
 
-  async function handleNew() {
-    const selected = await save({
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-      defaultPath: 'new_set.mix',
-    });
-    if (typeof selected === 'string') {
-      await projectStore.newProject(selected);
-    }
-  }
-
-  async function handleOpen() {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-    });
-    if (typeof selected === 'string') {
-      await projectStore.openProject(selected);
-    }
-  }
-
   async function handleStartExport() {
     const sliceOnly = exportScope === 'range' && projectStore.hasValidInOut;
     await projectStore.exportBundle(exportName, sliceOnly, includeCue);
@@ -142,34 +114,34 @@
         type="button"
         class="seg-btn"
         aria-pressed={setlistStore.view === 'setlist'}
-        title="Setlist: songs in order and the transitions between them"
+        title="Setlist: songs in order and the transitions between them (Ctrl+1)"
         use:tutorial={'app.view-setlist'}
-        onclick={() => setlistStore.setView('setlist')}>Setlist</button
+        onclick={() => void setlistStore.show('setlist')}>Setlist</button
       >
       <button
         type="button"
         class="seg-btn"
-        aria-pressed={setlistStore.view === 'timeline'}
-        title="Timeline: play the set, edit a transition, or work on a .mix"
-        use:tutorial={'app.view-timeline'}
-        onclick={() => setlistStore.setView('timeline')}>Timeline</button
+        aria-pressed={setlistStore.view === 'transition'}
+        aria-disabled={!setlistStore.canShowTransition}
+        title={setlistStore.canShowTransition
+          ? 'Transition: edit the transition you opened (Ctrl+2)'
+          : 'Transition: open one first, with Edit on a transition in the setlist'}
+        use:tutorial={'app.view-transition'}
+        onclick={() => void setlistStore.show('transition')}>Transition</button
+      >
+      <button
+        type="button"
+        class="seg-btn"
+        aria-pressed={setlistStore.view === 'set'}
+        aria-disabled={!setlistStore.canShowSet}
+        title={setlistStore.canShowSet
+          ? 'Set: the whole set in the timeline, built from its transitions (Ctrl+3)'
+          : 'Set: add songs to a setlist first'}
+        use:tutorial={'app.view-set'}
+        onclick={() => void setlistStore.show('set')}>Set</button
       >
     </div>
-    {#if setlistStore.view === 'timeline'}
-    <span class="sep" role="separator" aria-orientation="vertical"></span>
-    <button type="button" class="ui-btn" title="New .mix project (Ctrl+N)" use:tutorial={'timeline.new'} onclick={handleNew}>
-      New
-    </button>
-    <button type="button" class="ui-btn" title="Open .mix project (Ctrl+O)" use:tutorial={'timeline.open'} onclick={handleOpen}>
-      Open
-    </button>
-    <span
-      class="project-pill tabular"
-      title={projectStore.snapshot?.script_path ?? 'Create or open a .mix script'}
-      use:tutorial={'timeline.project'}
-    >
-      {projectBasename()}
-    </span>
+    {#if setlistStore.view !== 'setlist'}
     <span class="sep" role="separator" aria-orientation="vertical"></span>
     <button
       type="button"
@@ -206,7 +178,7 @@
     {/if}
   </div>
 
-  {#if setlistStore.view === 'timeline'}
+  {#if setlistStore.view !== 'setlist'}
   <!-- Center Cluster: 6-Button SVG Transport + Master LCD -->
   <div class="cluster" role="group" aria-label="Playback transport">
     <button
@@ -471,7 +443,7 @@
   </div>
   {/if}
 
-  {#if setlistStore.view !== 'timeline'}
+  {#if setlistStore.view === 'setlist'}
     <div class="cluster">{@render tutorialToggle()}</div>
   {/if}
 </header>
@@ -679,18 +651,6 @@
     min-inline-size: 84px;
   }
 
-  .project-pill {
-    max-width: 160px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 11px;
-    color: var(--text-secondary);
-    padding: 4px 8px;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-subtle);
-    border-radius: 4px;
-  }
 
   .lcd {
     height: 26px;
@@ -918,6 +878,11 @@
     border-color: var(--border-strong);
     color: var(--text-primary);
     font-weight: 500;
+  }
+
+  .seg-btn[aria-disabled='true'] {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .seg-btn:disabled {

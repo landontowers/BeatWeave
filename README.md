@@ -88,9 +88,18 @@ launch; the same button turns them off. With the keyboard, tabbing to a control 
 
 ### 0. Setlists and saved transitions (v2, in progress)
 
-The **Setlist | Timeline** switch at the left of the top bar picks the screen. The setlist
-screen is where a set is put together: the songs in order, and between each pair, a
-transition.
+The **Setlist | Transition | Set** switch at the left of the top bar picks one of three views
+(`Ctrl/Cmd+1`, `2`, `3`):
+
+- **Setlist** is where a set is put together: the songs in order, and between each pair, a
+  transition.
+- **Transition** edits one transition in the timeline: its two songs on decks A and B, its
+  effects, and extra audio on decks C and D. Open one with **Edit** in the setlist; the view
+  then keeps it, unsaved changes and undo history included, until you save or discard it, so
+  you can go to the setlist or the set and come back.
+- **Set** shows the whole set in the timeline, every deck, song and transition, built from the
+  saved transitions. Try things freely there: changes in the Set view are not kept. To keep one,
+  edit that transition.
 
 - **Start:** **New setlist**, **Open setlist**, or **Import a v1 mix…**. Importing saves each
   overlap between two songs in the mix as a transition, and keeps a gap (the first song
@@ -105,7 +114,8 @@ transition.
   beside it), with the title and artist beside the art. A small letter on the art is its deck.
   The transition into the next song sits between the two, with its picker, **Edit** and **⋯**.
 - **Add songs:** drag them from the library panel on the right, or double-click them.
-  Each song shows its BPM, key (Camelot), length and loudness (LUFS). Click a column heading
+  A song already in the setlist has a blue badge with its place in the set (`3`, or `3+` when
+  it is in more than once). Each song shows its BPM, key (Camelot), length and loudness (LUFS). Click a column heading
   to sort by it (again to reverse, a third time for the usual order). The search box also
   matches a key (`8A`) or a tempo (`128`). Drag the panel's left edge to resize it; wider
   shows more columns, and double-clicking the edge resets it.
@@ -118,8 +128,10 @@ transition.
   neighbours, so the auto transition plays instead. The menu on each transition picks the pair's
   default, another saved variant, or auto. **⋯** makes a variant the default, renames it, or
   deletes it.
-- **Edit a transition:** **Edit** opens the two songs in the timeline, with a few bars of each
-  around the overlap. Move the incoming song to change where the transition starts and how long
+- **Edit a transition:** **Edit** opens the two songs in the Transition view, with a few bars of
+  each around the overlap. A pair with no saved transition yet starts blank: the automatic
+  blend's timing and tempo match, but none of its effects. **Edit** on the transition already
+  open goes back to it as you left it. Move the incoming song to change where the transition starts and how long
   it lasts, and draw effects inside the overlap as usual. **Save** updates the transition in
   every setlist that uses it. **Save as variant…** keeps the original and adds a new version.
   **Discard** leaves it unchanged. **Save & next →** saves and opens the next transition in the
@@ -130,17 +142,22 @@ transition.
   an effect on just one stem mutes the others. It can also be an acapella or sample, or a file
   you made with **Combine into file**. It's saved as one of the transition's **clips** and
   plays wherever the transition is used. The setlist shows **+N clips** on that transition.
-  Clips can start before the overlap or run past it. Files that aren't library songs are copied
+  Clips can start before the overlap or run past it. Extra audio left on deck A or B (another
+  song, a sample, a second piece of either song) is moved to deck C or D when you save, to
+  whichever is free for its whole length, and a note says so. If both are busy there, saving
+  stops and says which audio to make room for. Files that aren't library songs are copied
   into the app's data folder (`transitions/media`) when you save. Decks A and B always hold the
   transition's two songs.
 - **Change a transition's length:** in the editor's bar, **Length** shows the overlap in bars
   (negative for a gap, shown as *N bars gap* in the setlist).
   Use **−**/**+** (4 bars at a time) or type a number and press Enter. The effects and tempo
   change inside stretch or shrink to fit. **end moves** lets the first song play on longer, and
-  the rest of the setlist keeps its timing. **start moves** brings the next song in sooner, and
-  the songs after it move earlier with it. The next song always comes in at the same beat of its
-  own. A length a song has no audio for, or that would run into the transition before or after,
-  is refused, and the message gives the longest that fits. A gap can be made shorter, longer,
+  the rest of the setlist keeps its timing; past the end of its audio it plays silence, which
+  leaves room at the end of the transition for the next song alone (its effects and clips).
+  **start moves** brings the next song in sooner, and the songs after it move earlier with it.
+  The next song always comes in at the same beat of its own. A length the next song has no
+  audio for, that starts before the first song's audio, or that would run into the transition
+  before or after, is refused, and the message gives the longest that fits. A gap can be made shorter, longer,
   or into an overlap; an overlap stays at least a beat. It's one undo step, and nothing is kept
   until you **Save**. The loop covers the whole transition: its overlap or gap, and its clips.
 - **Play set** (or **Space**) plays the set right on the setlist screen. Click a song's album
@@ -154,7 +171,7 @@ transition.
   Previous goes back to the song's start; press it again near the start for the song before.
   Next skips to the transition into the next song. Below that, **Up next** shows the next song,
   how long until it comes in, and which transition brings it in.
-- **Timeline** opens the whole set in the timeline, to look at it.
+- **Set timeline** opens the whole set in the Set view.
 - **Export…** renders the set as it plays now to a 24-bit FLAC in `exports/<name>/` beside the
   setlist file. With **CUE sheet and tracklist** on (the default), it also writes a `.cue` and a
   `tracklist.txt`, timing each song from where its transition starts. Rendering uses its own
@@ -167,7 +184,9 @@ transition.
 
 ### 1. Projects & Track Library
 
-- **Create or open a mix:** Click **New** (`Ctrl/Cmd+N`) or **Open** (`Ctrl/Cmd+O`) in the top bar to create or load a `.mix` script. DjMixScripter automatically remembers and reopens your last project on launch.
+- **Older `.mix` projects** come in through **Import a v1 mix…** on the setlist screen, which
+  turns one into a setlist with its transitions saved. The timeline no longer opens `.mix` files
+  by itself: it shows a transition being edited, or the whole set.
 - **Import audio into the Library:** Open the **Library** tab in the left Console Dock (`B` toggles dock collapse):
   - **+ Files** imports one or more `.flac` files into the selected library folder.
   - **+ Folder** recursively scans a folder for `.flac` tracks. It comes in as a library folder
@@ -331,7 +350,8 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 | Zoom to Fit Mix | `Z` |
 | Collapse / Expand Dock | `B` |
 | Solo Deck 1–4 / Clear Solo | `1`–`4` / `0` |
-| New / Open / Export | `Ctrl/Cmd+N` / `Ctrl/Cmd+O` / `Ctrl/Cmd+E` |
+| Setlist / Transition / Set view | `Ctrl/Cmd+1` / `Ctrl/Cmd+2` / `Ctrl/Cmd+3` |
+| Export | `Ctrl/Cmd+E` |
 | Undo / Redo | `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` (or `Ctrl/Cmd+Y`) |
 | Select All Clips | `Ctrl/Cmd+A` (when no text field is focused) |
 | Copy / Cut Selected Songs | `Ctrl/Cmd+C` / `Ctrl/Cmd+X` |

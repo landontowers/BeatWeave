@@ -12,14 +12,20 @@ export const appTutorials = {
   'app.view-setlist': {
     title: 'Setlist',
     what: 'Shows your set as a list: songs in order, with transitions between them.',
-    how: 'Click to switch to the Setlist screen. Start here to build a set.',
+    how: 'Click or press `Ctrl+1`. Start here to build a set.',
     terms: ['setlist', 'transition'],
   },
-  'app.view-timeline': {
-    title: 'Timeline',
-    what: 'Shows songs and effects on a timeline, beat by beat.',
-    how: 'Click to switch. Use it to fine-tune a transition, or to work on a .mix file.',
-    terms: ['mix-file'],
+  'app.view-transition': {
+    title: 'Transition',
+    what: 'Edits one transition on the timeline: its two songs, effects and extra audio.',
+    how: 'Open one with Edit in the setlist first. Then click here, or press `Ctrl+2`, to come back to it.',
+    terms: ['transition', 'deck'],
+  },
+  'app.view-set': {
+    title: 'Set',
+    what: 'Shows the whole set on the timeline, built from your saved transitions.',
+    how: 'Click or press `Ctrl+3`. Try changes freely: they are not kept here.',
+    terms: ['setlist', 'transition'],
   },
   'app.status': {
     title: 'Status bar',

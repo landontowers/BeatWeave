@@ -89,7 +89,7 @@
         <select
           class="ui-input keep"
           aria-label="Which end moves" use:tutorial={'editor.keep'}
-          title="End moves: the first song plays on longer, and the rest of the setlist keeps its timing. Start moves: the next song comes in sooner, and the songs after it move earlier with it"
+          title="End moves: the first song plays on longer (silence once its audio ends, leaving room for the next song alone), and the rest of the setlist keeps its timing. Start moves: the next song comes in sooner, and the songs after it move earlier with it"
           bind:value={moveStart}
         >
           <option value={false}>end moves</option>
@@ -100,7 +100,7 @@
     <span
       class="hint"
       use:tutorial={'editor.extra-decks'}
-      title="Decks A and B hold the two songs. For extra audio (another song's stems, an acapella, a rendered file), use + Add Deck and put it on deck C or D: it is saved with the transition."
+      title="Decks A and B hold the two songs. Extra audio (another song's stems, an acapella, a rendered file) is saved on deck C or D: use + Add Deck, or leave it on A or B and saving moves it to C or D for you."
     >
       Overlap loops (drag the ruler for part of it). Extra audio: + Add Deck, then deck C or D.
     </span>
@@ -171,9 +171,15 @@
   <div class="bar preview" role="region" aria-label="Playing a setlist" use:tutorial={'editor.preview'}>
     <span class="tag">Set</span>
     <span class="what"><strong>{setlistStore.setlist?.name}</strong></span>
-    <span class="hint">Changes made here are not kept: edit transitions from the setlist.</span>
+    <span class="hint">
+      The whole set, built from its transitions. Try things freely: changes here are not kept. To keep a change, edit
+      that transition.
+    </span>
     <span class="spacer"></span>
-    <button type="button" class="ui-btn" onclick={() => setlistStore.setView('setlist')}>Back to setlist</button>
+    {#if setlistStore.canShowTransition}
+      <button type="button" class="ui-btn" onclick={() => void setlistStore.show('transition')}>Back to the transition</button>
+    {/if}
+    <button type="button" class="ui-btn" onclick={() => void setlistStore.show('setlist')}>Back to setlist</button>
   </div>
 {/if}
 

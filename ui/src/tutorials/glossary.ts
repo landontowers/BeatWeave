@@ -47,7 +47,7 @@ export const glossary = {
   analysis: { term: 'Analysis', def: 'The app measuring a song’s tempo, beats and key once.' },
   flac: { term: 'FLAC', def: 'A lossless audio file: full quality, about half the size of WAV.' },
   'cue-sheet': { term: 'CUE sheet', def: 'A small text file listing where each song starts in the mix.' },
-  'mix-file': { term: '.mix file', def: 'A text script describing a whole mix, edited in the Timeline.' },
+  'mix-file': { term: '.mix file', def: 'A text script describing a whole mix. Import one to turn it into a setlist.' },
   cache: { term: 'Cache', def: 'Saved analysis, so songs open quickly next time.' },
 
   // Terms that only one screen's cards use.

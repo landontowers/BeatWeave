@@ -166,6 +166,19 @@ pub fn new_transition_id() -> String {
 }
 
 impl Transition {
+    /// The transition with its timing and tempo change only: no effects, effect settings, stem
+    /// lanes or clips. A new transition starts from this in the editor.
+    pub fn blank(&self) -> Transition {
+        Transition {
+            fx: Vec::new(),
+            from_effects: Vec::new(),
+            to_effects: Vec::new(),
+            stems: Vec::new(),
+            clips: Vec::new(),
+            ..self.clone()
+        }
+    }
+
     /// Reads a `.trans` file.
     pub fn parse(src: &str) -> Result<Self, SetError> {
         let mut head = None;

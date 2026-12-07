@@ -26,7 +26,7 @@ pub use live::{STARTED_GUARD_BEATS, check_live_edit, lock_beats};
 pub use setlist::{JointChoice, SetEntry, Setlist};
 pub use store::{TransitionStore, default_data_dir};
 pub use text::fmt_beats;
-pub use workspace::{CONTEXT_BEATS, ClipFiles, EditedTransition, ResizeRoom, read_workspace, resize_workspace, transition_workspace};
+pub use workspace::{CONTEXT_BEATS, ClipFiles, EditedTransition, ResizeRoom, read_workspace, resize_workspace, transition_workspace, transition_workspace_with};
 pub use transition::{Clip, Keep, Lane, Side, SongRef, TempoChange, TempoCurve, Transition, new_transition_id};
 
 /// An error reading, editing or compiling v2 files.

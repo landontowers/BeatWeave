@@ -39,9 +39,9 @@ export const setlistTutorials = {
     terms: ['mix-file'],
   },
   'setlist.timeline': {
-    title: 'Timeline',
+    title: 'Set timeline',
     what: 'Opens the whole set on the timeline, to look at it beat by beat.',
-    how: 'Click. Changes made there are not kept: edit transitions with their Edit button.',
+    how: 'Click, or press `Ctrl+3`. Changes made there are not kept: edit transitions with their Edit button.',
   },
   'setlist.export': {
     title: 'Export…',
@@ -129,7 +129,7 @@ export const setlistTutorials = {
   },
   'setlist.joint-edit': {
     title: 'Edit',
-    what: 'Opens this transition on the timeline to change its timing and effects.',
+    what: 'Opens this transition in the Transition view. A new one starts with no effects.',
     how: ['Click Edit', 'Change it while it loops', 'Click Save in the bar on top'],
     terms: ['effect'],
   },
@@ -227,7 +227,7 @@ export const setlistTutorials = {
   },
   'library.song': {
     title: 'Library song',
-    what: 'A song you can add to the set, with its tempo, key, length and loudness.',
+    what: 'A song to add. A blue number marks one already in the set, and where.',
     how: 'Double-click to add it at the end, or drag it to a spot in the setlist.',
   },
   'library.uncrate': {
@@ -304,13 +304,13 @@ export const setlistTutorials = {
   'editor.keep': {
     title: 'Which end moves',
     what: 'Chooses what moves when you change the length.',
-    how: 'End moves: later songs keep their timing. Start moves: later songs shift with it.',
+    how: 'End moves: the first song plays on, silent once its audio ends. Start moves: the next song comes in sooner.',
     diagram: 'ripple',
   },
   'editor.extra-decks': {
     title: 'Extra audio',
     what: 'Decks C and D hold extra audio saved with this transition.',
-    how: 'Click + Add Deck, then drag a song, stem or vocal onto deck C or D.',
+    how: 'Click + Add Deck, then drag audio onto deck C or D. Saving moves any left on A or B there.',
     terms: ['deck', 'clip', 'stems'],
   },
   'editor.save': {
@@ -336,8 +336,8 @@ export const setlistTutorials = {
     how: 'Click. The saved transition stays as it was.',
   },
   'editor.preview': {
-    title: 'Playing a setlist',
-    what: 'The timeline is showing your setlist. Changes here are not kept.',
-    how: 'Click Back to setlist, then use a transition’s Edit button to change it.',
+    title: 'The whole set',
+    what: 'The timeline is showing your whole set. Changes here are not kept.',
+    how: 'To keep a change, go back to the setlist and edit that transition.',
   },
 } satisfies Record<string, Tutorial<GlossaryKey>>;

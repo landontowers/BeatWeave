@@ -17,7 +17,7 @@ use mix_engine::LibrarySongs;
 use mix_set::{
     ClipFiles, CompiledSet, FoundSong, GridOverrides, JointChoice, JointKind, Keep, ResizeRoom, SetError, Setlist, SongSource,
     Transition, TransitionStore, WithGrids, check_live_edit, compile_setlist, default_data_dir, import_mix, is_rendered,
-    read_workspace, resize_workspace, transition_workspace,
+    read_workspace, resize_workspace, transition_workspace_with,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -929,8 +929,12 @@ pub(crate) fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usi
     let loaded = Loaded::open(v2, app, &path)?;
     let compiled = loaded.compile().map_err(|e| e.to_string())?;
     let media = |hash: &str| loaded.store.media_file(hash);
-    let script = transition_workspace(&loaded.set, &compiled, joint, &loaded.songs(), &media).map_err(|e| e.to_string())?;
-    let j = &compiled.joints[joint];
+    let j = compiled.joints.get(joint).ok_or_else(|| format!("the setlist has no transition {}", joint + 1))?;
+    // A pair with no saved transition yet starts from a blank one: the automatic blend's timing
+    // and tempo change, but none of its effects.
+    let original = if j.kind == JointKind::Saved { j.transition.clone() } else { j.transition.blank() };
+    let script = transition_workspace_with(&loaded.set, &compiled, joint, &original, &loaded.songs(), &media)
+        .map_err(|e| e.to_string())?;
     let dir = v2.workspace_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let workspace = dir.join("transition.mix");
@@ -940,7 +944,7 @@ pub(crate) fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usi
         from_uid: j.from_uid,
         to_uid: j.to_uid,
         kind: j.kind,
-        original: j.transition.clone(),
+        original,
         workspace: workspace.clone(),
     });
     Ok(workspace.to_string_lossy().into_owned())
@@ -970,7 +974,7 @@ pub(crate) fn transition_save_impl(v2: &V2State, app: &dyn AppAccess, variant_na
             loaded.store.keep_media(hash, path).map_err(|e| e.to_string())?;
         }
     }
-    let mut notes = edited.notes;
+    let mut notes: Vec<String> = edited.moved.into_iter().chain(edited.notes).collect();
     for (hash, grid) in &edited.grids {
         loaded.grids.set(hash, grid.clone()).map_err(|e| e.to_string())?;
         notes.push(format!("{}: song grid set to {:.2} BPM, first downbeat {:.3}s, for every setlist", grid.file, grid.bpm, grid.downbeat_sec));
@@ -1250,15 +1254,18 @@ mod tests {
         assert_eq!(view.songs[1].title, "Song bb");
         assert!(view.total_sec > 0.0);
 
-        // Edit the first (auto) transition: bring B in 8 beats later, and save it.
+        // Edit the first (auto) transition: it opens blank, with none of the auto blend's
+        // effects. Bring B in 8 beats later, and save it.
         let ws = transition_edit_impl(&v2, &lib, 0).unwrap();
         let src = std::fs::read_to_string(&ws).unwrap();
+        assert!(!src.contains("ramp fader") && !src.contains("eq.low"), "{src}");
         assert!(src.contains("on deck B at 32b"), "{src}");
         std::fs::write(&ws, src.replace("on deck B at 32b", "on deck B at 40b")).unwrap();
         let saved = transition_save_impl(&v2, &lib, None).unwrap();
         assert!(saved.notes.is_empty(), "{:?}", saved.notes);
         let j = &saved.view.joints[0];
         assert_eq!((j.kind, j.choice, j.transition.length), ("saved", "resolve", 56.0));
+        assert_eq!(j.transition.effects, 0, "saved as it was edited: blank");
         assert!(j.transition.is_default, "the first transition saved for a pair is its default");
         assert!(saved.view.editing.is_none());
         let first_id = j.transition.id.clone();

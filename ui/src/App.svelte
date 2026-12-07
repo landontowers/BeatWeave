@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { open, save } from '@tauri-apps/plugin-dialog';
   import { backendIpc } from './ipc/client';
   import { projectStore } from './stores/project.svelte';
   import {
@@ -55,26 +54,6 @@
     e.stopPropagation();
   }
 
-  async function handleNewShortcut() {
-    const selected = await save({
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-      defaultPath: 'new_set.mix',
-    });
-    if (typeof selected === 'string') {
-      await projectStore.newProject(selected);
-    }
-  }
-
-  async function handleOpenShortcut() {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-    });
-    if (typeof selected === 'string') {
-      await projectStore.openProject(selected);
-    }
-  }
-
   /** Keys on the setlist screen: its own undo and redo, and Esc to cancel a replace. */
   function handleSetlistKeyDown(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null;
@@ -107,6 +86,12 @@
         uiStore.setTutorialMode(!uiStore.tutorialMode);
         return;
       }
+    }
+    // Ctrl+1, 2, 3: the setlist, the transition being edited, the whole set.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && ['1', '2', '3'].includes(e.key)) {
+      e.preventDefault();
+      void setlistStore.show(e.key === '1' ? 'setlist' : e.key === '2' ? 'transition' : 'set');
+      return;
     }
     if (setlistStore.view === 'setlist') {
       handleSetlistKeyDown(e);
@@ -193,16 +178,6 @@
       void projectStore.redo();
       return;
     }
-    if (mod && keyLower === 'n') {
-      e.preventDefault();
-      void handleNewShortcut();
-      return;
-    }
-    if (mod && keyLower === 'o') {
-      e.preventDefault();
-      void handleOpenShortcut();
-      return;
-    }
     if (mod && keyLower === 'e') {
       e.preventDefault();
       topBarRef?.toggleExportPopover();
@@ -283,7 +258,6 @@
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
-    void projectStore.openLastProject();
     void projectStore.initLibrary();
     void setlistStore.init();
 

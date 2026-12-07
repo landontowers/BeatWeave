@@ -3,15 +3,19 @@ import type { SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
 
-/** The setlist (v2 home) or the timeline editor (v1, also used to play and edit transitions). */
-export type AppView = 'setlist' | 'timeline';
+/**
+ * The three screens: the setlist (songs in order and the transitions between them), the
+ * transition editor (one transition's two songs and its clips, in the timeline), and the set
+ * (the whole set built from its transitions, in the timeline: changes there are not kept).
+ */
+export type AppView = 'setlist' | 'transition' | 'set';
 
-const VIEW_KEY = 'djmix.view';
+/** The timeline's undo history for the transition being edited, kept while the set is shown. */
+type EditorHistory = { workspace: string; script: string; undo: string[]; redo: string[] };
 
 class SetlistStore {
-  view = $state<AppView>(
-    (globalThis.localStorage?.getItem(VIEW_KEY) as AppView | null) === 'timeline' ? 'timeline' : 'setlist',
-  );
+  /** Always the setlist at launch: the other two need a transition open or the set built. */
+  view = $state<AppView>('setlist');
   setlist = $state<SetlistView | null>(null);
   /** What is in progress, in words (null when idle). */
   busy = $state<string | null>(null);
@@ -50,14 +54,84 @@ class SetlistStore {
       .catch(() => (this.covers[song.hash] = null));
   }
 
+  /** Shows `view` as it is: whatever the timeline has loaded stays loaded. See [`show`]. */
   setView(view: AppView) {
     // Leaving the editor stops the transition playing there (a playing setlist plays on).
-    if (this.view === 'timeline' && view === 'setlist') {
+    if (this.view === 'transition' && view !== 'transition') {
       void this.stopTransition();
       if (this.editingInTimeline) this.restoreLoop();
     }
     this.view = view;
-    globalThis.localStorage?.setItem(VIEW_KEY, view);
+  }
+
+  /** Whether the Transition view has a transition to show. */
+  get canShowTransition(): boolean {
+    return Boolean(this.setlist?.editing);
+  }
+
+  /** Whether the Set view can build the set. */
+  get canShowSet(): boolean {
+    return Boolean(this.setlist && this.setlist.songs.length > 0 && !this.setlist.error);
+  }
+
+  private editorHistory: EditorHistory | null = null;
+
+  /**
+   * Goes to `view`, loading what it shows into the timeline: the transition being edited (its
+   * working file, with its undo history as it was left), or the set built from its saved
+   * transitions. One engine plays both, so switching between them stops what plays.
+   */
+  async show(view: AppView) {
+    if (view === this.view && (view === 'setlist' || this.shows(view))) return;
+    if (view === 'setlist') {
+      this.setView('setlist');
+      return;
+    }
+    if (view === 'transition') {
+      const editing = this.setlist?.editing;
+      if (!editing) return;
+      if (!this.editingInTimeline) {
+        if (projectStore.isPlaying || projectStore.isPaused) await projectStore.stop();
+        await projectStore.openProject(editing.workspace);
+        if (!this.editingInTimeline) return;
+        const h = this.editorHistory;
+        if (h && h.workspace === editing.workspace && h.script === projectStore.snapshot?.script_text) {
+          projectStore.undoStack = h.undo;
+          projectStore.redoStack = h.redo;
+        }
+        this.editorHistory = null;
+        this.loopOverlap();
+        await projectStore.refreshLoop();
+      }
+      this.setView('transition');
+      return;
+    }
+    // The set: built afresh, unless it is what is loaded (playing on if it plays).
+    if (!this.canShowSet) return;
+    if (this.editingInTimeline) {
+      this.keepEditorHistory();
+      await this.stopTransition(true);
+    }
+    if (!this.live && !(await this.load())) return;
+    this.setView('set');
+  }
+
+  /** Whether the timeline has `view`'s script loaded. */
+  private shows(view: 'transition' | 'set'): boolean {
+    return view === 'transition' ? this.editingInTimeline : this.previewingInTimeline;
+  }
+
+  /** Keeps the editor's undo history while the timeline shows something else. */
+  private keepEditorHistory() {
+    const editing = this.setlist?.editing;
+    const script = projectStore.snapshot?.script_text;
+    if (!editing || script === undefined) return;
+    this.editorHistory = {
+      workspace: editing.workspace,
+      script,
+      undo: projectStore.undoStack,
+      redo: projectStore.redoStack,
+    };
   }
 
   /** Whether the timeline shows the transition being edited. */
@@ -274,10 +348,9 @@ class SetlistStore {
     if (this.previewingInTimeline) await projectStore.stop();
   }
 
-  /** Opens the setlist's mix in the timeline (playing on if it is playing). */
+  /** Shows the whole set in the timeline (playing on if it is playing). */
   async openInTimeline() {
-    if (!this.live && !(await this.load())) return;
-    this.setView('timeline');
+    await this.show('set');
   }
 
   /** Opens transition `joint` in the timeline editor. */
@@ -300,13 +373,20 @@ class SetlistStore {
 
   /** Opens transition `joint` in the timeline editor, with its reach set as the loop range. */
   async editTransition(joint: number) {
+    // The transition already open goes back to the editor as it was left, unsaved changes and all.
+    if (this.editingJoint === joint) {
+      await this.show('transition');
+      return;
+    }
     const path = await this.run('Opening transition', () => backendIpc.transitionEdit(joint));
     if (!path) return;
     await this.refresh();
+    if (projectStore.isPlaying || projectStore.isPaused) await projectStore.stop();
     await projectStore.openProject(path);
+    this.editorHistory = null;
     this.loopOverlap();
     this.notes = [];
-    this.setView('timeline');
+    this.setView('transition');
   }
 
   /**
@@ -410,7 +490,7 @@ class SetlistStore {
     await this.stopTransition(wasPlayingIt);
     this.setlist = saved.view;
     this.notes = saved.notes;
-    this.notesTitle = 'Saved. Not kept in the transition:';
+    this.notesTitle = 'Transition saved. Notes:';
     return saved;
   }
 
