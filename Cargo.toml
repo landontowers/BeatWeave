@@ -61,7 +61,7 @@ mix-dsp = { opt-level = 3 }
 mix-analysis = { opt-level = 3 }
 mix-engine = { opt-level = 3 }
 
+# Release builds keep parallel codegen (`codegen-units = 16`) for fast local runs; CI sets
+# `CARGO_PROFILE_RELEASE_LTO=thin` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` for installers.
 [profile.release]
-lto = "thin"
-codegen-units = 1
 strip = "debuginfo"

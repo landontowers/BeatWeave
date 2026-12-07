@@ -66,7 +66,7 @@ npm --prefix ui ci
 npm --prefix ui run build          # the desktop app embeds ui/dist; build it before mix-tauri
 cargo test --workspace
 
-cargo run --release -p mix-tauri   # desktop app
+cargo run --release -p mix-tauri --features tauri/custom-protocol   # desktop app (embeds ui/dist)
 cargo run --release -p mix-cli -- check examples/my_set.mix
 cargo run --release -p mix-cli -- render examples/my_set.mix   # -> exports/my_set/
 
