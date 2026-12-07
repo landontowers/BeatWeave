@@ -102,6 +102,8 @@ pub struct EntryPosition {
 pub struct CompiledSet {
     /// A complete v1 `.mix` script.
     pub script: String,
+    /// Structured mix compiled once from `script`, carrying the tempo map without re-parsing.
+    pub mix: mix_types::CompiledMix,
     pub joints: Vec<ResolvedJoint>,
     pub positions: Vec<EntryPosition>,
     pub warnings: Vec<String>,
@@ -405,7 +407,9 @@ pub fn compile_setlist(
 
     let media = |hash: &str| store.media_file(hash);
     let script = write_script(set, &infos, &positions, &joints, body_bpm, (songs, &media), &mut warnings)?;
-    Ok(CompiledSet { script, joints, positions, warnings, total_beats })
+    let ast = mix_dsl::parse_script(&script).map_err(|e| SetError::from_dsl(&script, 0, e))?;
+    let mix = mix_dsl::compile_script(&ast, &HashMap::new()).map_err(|e| SetError::from_dsl(&script, 0, e))?;
+    Ok(CompiledSet { script, mix, joints, positions, warnings, total_beats })
 }
 
 fn write_script(

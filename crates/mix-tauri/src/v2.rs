@@ -335,12 +335,8 @@ fn build_view(v2: &V2State, loaded: &Loaded, path: &Path) -> Result<SetlistView,
         Ok(c) => (Some(c), None),
         Err(e) => (None, Some(e.to_string())),
     };
-    // Seconds come from the generated mix's tempo map.
-    let tempo = compiled.as_ref().and_then(|c| {
-        let ast = mix_dsl::parse_script(&c.script).ok()?;
-        Some(mix_dsl::compile_script(&ast, &HashMap::new()).ok()?.tempo_map)
-    });
-    let secs = |beat: f64| tempo.as_ref().map_or(0.0, |t| t.beat_to_seconds(beat.max(0.0)));
+    let tempo = compiled.as_ref().map(|c| &c.mix.tempo_map);
+    let secs = |beat: f64| tempo.map_or(0.0, |t| t.beat_to_seconds(beat.max(0.0)));
     let songs_src = loaded.songs();
     let songs =
         loaded
@@ -766,25 +762,17 @@ pub(crate) fn setlist_fold_renders_impl(v2: &V2State, app: &dyn AppAccess) -> Re
         if kept[k + 1] == kept[k] + 1 {
             continue;
         }
-        let mut t = imported.transitions[k].clone();
-        for c in &t.clips {
-            if let Some(info) = songs.song(&c.hash)
-                && (!loaded.lib.names.contains_key(&c.hash) || is_rendered(&info.path.to_string_lossy()))
-            {
-                loaded.store.keep_media(&c.hash, &info.path).map_err(|e| e.to_string())?;
-            }
+        let t = imported.transitions[k].clone();
+        let clip_count = t.clips.len();
+        let name = t.name.clone();
+        let (id, reused, clip_notes) = mix_set::save_or_reuse_transition(&mut loaded.store, t, &songs, |h, p| {
+            !loaded.lib.names.contains_key(h) || is_rendered(&p.to_string_lossy())
+        })
+        .map_err(|e| e.to_string())?;
+        notes.extend(clip_notes);
+        if !reused {
+            notes.push(format!("saved “{name}” with {clip_count} clip(s)"));
         }
-        let id = match loaded.store.find_same(&t) {
-            Some(same) => same.id.clone(),
-            None => {
-                t.id = String::new();
-                t.revision = 0;
-                t.is_default = false;
-                let name = t.name.clone();
-                notes.push(format!("saved “{name}” with {} clip(s)", t.clips.len()));
-                loaded.store.save(t).map_err(|e| e.to_string())?
-            }
-        };
         joins.push((loaded.set.entries[kept[k]].uid, id));
     }
     let gone: Vec<u64> = loaded.set.entries.iter().zip(&rendered).filter(|(_, r)| **r).map(|(e, _)| e.uid).collect();
@@ -847,18 +835,15 @@ pub(crate) fn setlist_export_impl(
     let dir = mix_types::fsx::create_dir_within(path.parent().unwrap_or(Path::new(".")), &["exports", &safe])
         .map_err(|e| e.to_string())?;
 
-    // The generated mix, rendered by an engine of its own.
-    std::fs::create_dir_all(v2.workspace_dir()).map_err(|e| e.to_string())?;
-    let script = v2.workspace_dir().join(format!("{safe} (export).mix"));
-    mix_types::write_replace(&script, &compiled.script).map_err(|e| e.to_string())?;
+    // The generated mix, compiled and rendered in memory with no temp script written to disk.
     let mut engine = mix_engine::EngineService::new(app.cache_dir()).map_err(|e| e.to_string())?;
-    let snapshot = engine.load_script(&script).map_err(|e| e.to_string())?;
+    let snapshot = engine.load_text(&compiled.script, Some(&v2.workspace_dir())).map_err(|e| e.to_string())?;
     if !snapshot.missing_tracks.is_empty() {
         let names: Vec<String> = snapshot.missing_tracks.iter().map(|m| m.path.clone()).collect();
         return Err(format!("these files can't be found, so the export would have silence: {}", names.join(", ")));
     }
     let flac_name = format!("{safe}.flac");
-    let rendered = engine
+    engine
         .render_to_flac(
             0.0,
             None,
@@ -870,9 +855,7 @@ pub(crate) fn setlist_export_impl(
         .map_err(|e| match e.to_string() {
             e if e.contains(mix_engine::RENDER_CANCELLED) => mix_engine::RENDER_CANCELLED.to_string(),
             e => format!("rendering failed: {e}"),
-        });
-    let _ = std::fs::remove_file(&script);
-    rendered?;
+        })?;
     let mut files = vec![flac_name.clone()];
 
     if cue_sheet {

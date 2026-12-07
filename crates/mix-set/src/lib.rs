@@ -20,7 +20,7 @@ pub use compile::{
     CompiledSet, EntryPosition, JointKind, ResolvedJoint, SongInfo, SongSource, auto_transition, compile_setlist,
 };
 pub use grids::{GridOverride, GridOverrides, WithGrids};
-pub use import::{FindSong, FoundSong, Imported, import_mix, is_rendered};
+pub use import::{FindSong, FoundSong, Imported, import_mix, is_rendered, save_or_reuse_transition};
 pub use live::{STARTED_GUARD_BEATS, check_live_edit, lock_beats};
 pub use setlist::{JointChoice, SetEntry, Setlist};
 pub use store::{TransitionStore, default_data_dir};

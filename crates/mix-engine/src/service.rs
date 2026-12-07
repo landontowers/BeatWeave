@@ -106,12 +106,18 @@ impl EngineService {
         self.compile_text(&text)
     }
 
+    /// Loads and compiles script `text` in memory without backing it with a file on disk.
+    pub fn load_text(&mut self, text: &str, base_dir: Option<&Path>) -> Result<ProjectSnapshot, MixError> {
+        self.script_path = None;
+        self.compile_text_in(text, base_dir)
+    }
+
     pub fn update_script_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
         self.compile_text(text)
     }
 
     pub fn apply_ast_patch(&mut self, patch: AstPatch) -> Result<ProjectSnapshot, MixError> {
-        let updated = apply_patch(&self.script_text, &patch).map_err(|e| MixError::DspProcess(e.to_string()))?;
+        let updated = apply_patch(&self.script_text, &patch).map_err(|e| MixError::Script(e.to_string()))?;
         self.commit_script_text(&updated)
     }
 
@@ -133,7 +139,7 @@ impl EngineService {
         text: &str,
     ) -> Result<ProjectSnapshot, MixError> {
         if self.script_path.as_deref() != Some(expected_path) || self.generation != expected_generation {
-            return Err(MixError::DspProcess(
+            return Err(MixError::Conflict(
                 "engine document changed while preparing edit; reload and try again".into(),
             ));
         }
@@ -418,19 +424,19 @@ impl EngineService {
     }
 
     fn compile_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
-        let ast = parse_script(text).map_err(|e| MixError::DspInit(e.to_string()))?;
+        let parent = self.script_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        self.compile_text_in(text, parent.as_deref())
+    }
+
+    fn compile_text_in(&mut self, text: &str, base_dir: Option<&Path>) -> Result<ProjectSnapshot, MixError> {
+        let ast = parse_script(text).map_err(|e| MixError::Script(e.to_string()))?;
 
         // Pre-analyze each track's file: at its path, or else wherever the library has it.
         let mut assets: HashMap<String, TrackAsset> = HashMap::new();
         let mut locator: Option<TrackLocator> = None;
         let mut missing_tracks = Vec::new();
         let mut relocated_tracks = Vec::new();
-        let base_dir = self
-            .script_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let base_dir = base_dir.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
 
         for item in &ast.items {
             if let mix_dsl::ast::TopItem::Track(t) = &item.node {
@@ -453,7 +459,7 @@ impl EngineService {
             }
         }
 
-        let mut compiled = compile_script(&ast, &assets).map_err(|e| MixError::DspInit(e.to_string()))?;
+        let mut compiled = compile_script(&ast, &assets).map_err(|e| MixError::Script(e.to_string()))?;
 
         // Ensure resolved paths from `assets` are preserved even after DSL overrides
         for (id, asset) in assets {
@@ -663,5 +669,12 @@ mod path_tests {
 
         let snap3 = svc.commit_script_if(&script_path, snap2.generation, valid).unwrap();
         assert!(snap3.generation > snap2.generation);
+
+        // Script parse error surfaces as MixError::Script, not DspInit, and load_text keeps script_path None.
+        assert!(matches!(svc.commit_script_text("invalid { @@@ }"), Err(MixError::Script(_))));
+        assert!(matches!(svc.commit_script_if(&script_path, snap2.generation, valid), Err(MixError::Conflict(_))));
+        let mem = svc.load_text(valid, Some(dir)).unwrap();
+        assert_eq!(mem.script_path, None);
+        assert_eq!(mem.compiled.placements.len(), 1);
     }
 }

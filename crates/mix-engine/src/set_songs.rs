@@ -156,37 +156,31 @@ pub fn import_mix_file(
     let mut imported =
         mix_set::import_mix(&src, name.unwrap_or(&stem), &mut find).map_err(|e| format!("{}: {e}", mix.display()))?;
 
-    // Rendered files (Combine into file) became clips: keep a copy with the transitions.
-    for c in imported.transitions.iter().flat_map(|t| &t.clips) {
-        if let Some(info) = library.song(&c.hash)
-            && let Err(e) = store.keep_media(&c.hash, &info.path)
-        {
-            imported.notes.push(format!("{}: not copied into the transitions' media folder: {e}", c.file));
-        }
-    }
-
+    // Rendered files (Combine into file) became clips: keep a copy with the transitions, and
+    // save or reuse each imported transition.
     let (mut saved, mut reused) = (0, 0);
-    for t in &imported.transitions {
-        let id = match store.find_same(t) {
-            Some(same) => {
-                reused += 1;
-                Some(same.id.clone())
-            }
-            None => match store.save(t.clone()) {
-                Ok(id) => {
+    let transitions = imported.transitions.clone();
+    for t in transitions {
+        let orig_id = t.id.clone();
+        let entry_id = match mix_set::save_or_reuse_transition(store, t, library, |_, _| true) {
+            Ok((id, was_reused, warnings)) => {
+                imported.notes.extend(warnings);
+                if was_reused {
+                    reused += 1;
+                } else {
                     saved += 1;
-                    Some(id)
                 }
-                Err(e) => {
-                    imported.notes.push(format!("not saved: {e}"));
-                    None
-                }
-            },
+                Some(id)
+            }
+            Err(e) => {
+                imported.notes.push(format!("not saved: {e}"));
+                None
+            }
         };
         if let Some(entry) =
-            imported.setlist.entries.iter_mut().find(|e| e.out == JointChoice::Transition(t.id.clone()))
+            imported.setlist.entries.iter_mut().find(|e| e.out == JointChoice::Transition(orig_id.clone()))
         {
-            entry.out = id.map_or(JointChoice::Resolve, JointChoice::Transition);
+            entry.out = entry_id.map_or(JointChoice::Resolve, JointChoice::Transition);
         }
     }
 

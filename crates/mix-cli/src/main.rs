@@ -195,7 +195,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Preview { script, from, to, click_track, solo } => {
             let mut svc = EngineService::new(default_cache_dir()).map_err(|e| e.to_string())?;
             report_tracks(&svc.load_script(&script).map_err(|e| e.to_string())?);
-            let opts = RenderOptions { block_size: 512, click_track, solo_deck: solo, muted_decks: Vec::new() };
+            let opts = RenderOptions { click_track, solo_deck: solo, ..RenderOptions::default() };
             svc.play_range(from, to, &opts).map_err(|e| e.to_string())?;
         }
         Command::ExportMeta { script, audio_name, cue, json, txt } => {
@@ -226,7 +226,7 @@ fn render_script(script: &Path, args: RenderArgs) -> Result<(), String> {
         mix_types::write_replace(&copied_mix, text).map_err(|e| e.to_string())?;
     }
 
-    let opts = RenderOptions { block_size: 512, click_track, solo_deck: solo, muted_decks: Vec::new() };
+    let opts = RenderOptions { click_track, solo_deck: solo, ..RenderOptions::default() };
     match (from, to) {
         (Some(s), Some(e)) => {
             svc.render_range(s, e, &out_flac, &opts).map_err(|err| err.to_string())?;
@@ -418,10 +418,7 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
                     .checked_sub(1)
                     .and_then(|i| compiled.joints.get(i))
                     .ok_or_else(|| format!("the setlist has transitions 1 to {}", compiled.joints.len()))?;
-                let ast = mix_dsl::parse_script(&compiled.script).map_err(|e| e.to_string())?;
-                let mix =
-                    mix_dsl::compile_script(&ast, &std::collections::HashMap::new()).map_err(|e| e.to_string())?;
-                let secs = |beat: f64| mix.tempo_map.beat_to_seconds(beat.max(0.0));
+                let secs = |beat: f64| compiled.mix.tempo_map.beat_to_seconds(beat.max(0.0));
                 render.from = Some(secs(j.at_beat - 4.0));
                 render.to = Some(secs(j.at_beat + j.transition.length + 4.0));
                 if render.name.is_none() && render.output.is_none() {

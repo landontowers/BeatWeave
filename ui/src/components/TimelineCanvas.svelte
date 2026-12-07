@@ -12,6 +12,16 @@
     perpendicularDistToSegmentLine,
   } from '../lib/curves';
   import { draggedDeckHeight, hitDeckBoundary } from '../lib/deckLayout';
+  import {
+    beatToX as pureBeatToX,
+    distToCurve as pureDistToCurve,
+    evalMixBpmAtBeat as pureEvalMixBpmAtBeat,
+    fmtBeats,
+    songZeroBeat,
+    valToY,
+    xToBeat as pureXToBeat,
+    yToNorm,
+  } from '../lib/timeline/geometry';
   import { modKey } from '../lib/platform';
   import {
     canDrawInitialPoints,
@@ -250,26 +260,11 @@
   }
 
   function beatToX(beat: number, pxPerBeat: number): number {
-    return (beat - uiStore.viewStartBeat) * pxPerBeat;
+    return pureBeatToX(beat, uiStore.viewStartBeat, pxPerBeat);
   }
 
   function xToBeat(x: number, pxPerBeat: number): number {
-    return uiStore.viewStartBeat + x / pxPerBeat;
-  }
-
-  function valToY(laneTop: number, laneH: number, norm: number): number {
-    const pad = 10;
-    return laneTop + laneH - pad - norm * (laneH - pad * 2);
-  }
-
-  function yToNorm(laneTop: number, laneH: number, y: number): number {
-    const pad = 10;
-    return Math.min(1, Math.max(0, (laneTop + laneH - pad - y) / Math.max(1, laneH - pad * 2)));
-  }
-
-  /** Mix beat of a song's beat 0 (its first downbeat): its effects are timed from here. */
-  function songZeroBeat(p: TrackPlacement): number {
-    return p.set_start_beat - p.track_cue_in_beat;
+    return pureXToBeat(x, uiStore.viewStartBeat, pxPerBeat);
   }
 
   /** The song whose `play` block owns a keyframe, if any. */
@@ -277,13 +272,6 @@
     const id = kf.origin?.song;
     if (id === null || id === undefined) return undefined;
     return projectStore.snapshot?.compiled.placements.find((p) => p.id === id);
-  }
-
-  /** The script's beat notation: `150b`, `150.5b`, or `-1.5b` for pre-downbeat positions. */
-  function fmtBeats(beat: number): string {
-    const clean = Math.abs(beat) < 1e-4 ? 0 : beat;
-    const str = clean.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
-    return `${str === '-0' ? '0' : str}b`;
   }
 
   /** What the range-clear window currently covers. */
@@ -312,22 +300,6 @@
     return selectEffectsInRange(snap.compiled, win.lo, win.hi, decks, include);
   }
 
-  function distToSegment(
-    px: number,
-    py: number,
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-  ): number {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const lenSq = dx * dx + dy * dy;
-    if (lenSq === 0) return Math.hypot(px - x1, py - y1);
-    const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
-    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-  }
-
   /** Distance from (px, py) to the lane segment from `k0` to `k1`, in the shape it is drawn. */
   function distToCurve(
     px: number,
@@ -339,59 +311,11 @@
     k1: Keyframe,
     pxPerBeat: number,
   ): number {
-    const xa = beatToX(k0.time.beat, pxPerBeat);
-    const xb = beatToX(k1.time.beat, pxPerBeat);
-    if (px < Math.min(xa, xb) - 12 || px > Math.max(xa, xb) + 12) return Infinity;
-    const yOf = (v: number) => valToY(y0, laneH, spec.toNorm(v));
-    if (k0.curve === 'Step') {
-      return Math.min(
-        distToSegment(px, py, xa, yOf(k0.value), xb, yOf(k0.value)),
-        distToSegment(px, py, xb, yOf(k0.value), xb, yOf(k1.value)),
-      );
-    }
-    const steps = Math.min(256, Math.max(1, Math.ceil(Math.abs(xb - xa) / 3)));
-    let best = Number.POSITIVE_INFINITY;
-    let lx = xa;
-    let ly = yOf(k0.value);
-    for (let k = 1; k <= steps; k++) {
-      const u = k / steps;
-      const nx = xa + (xb - xa) * u;
-      const ny = yOf(k0.value + (k1.value - k0.value) * curveShape(k0.curve, u));
-      best = Math.min(best, distToSegment(px, py, lx, ly, nx, ny));
-      lx = nx;
-      ly = ny;
-    }
-    return best;
+    return pureDistToCurve(px, py, spec, y0, laneH, k0, k1, uiStore.viewStartBeat, pxPerBeat);
   }
 
   function evalMixBpmAtBeat(beat: number): number {
-    const snap = projectStore.snapshot;
-    if (!snap) return 128;
-    const tempoAuto = snap.compiled.automations.find((a) => a.target === 'MasterTempoBpm');
-    if (tempoAuto && tempoAuto.keyframes.length > 0) {
-      const kfs = tempoAuto.keyframes;
-      if (beat <= kfs[0].time.beat) return kfs[0].value;
-      if (beat >= kfs[kfs.length - 1].time.beat) return kfs[kfs.length - 1].value;
-      for (let i = 0; i < kfs.length - 1; i++) {
-        const k0 = kfs[i];
-        const k1 = kfs[i + 1];
-        if (beat >= k0.time.beat && beat <= k1.time.beat) {
-          const span = Math.max(1e-6, k1.time.beat - k0.time.beat);
-          const t = (beat - k0.time.beat) / span;
-          return k0.value + (k1.value - k0.value) * curveShape(k0.curve, t);
-        }
-      }
-    }
-    const firstPlacement =
-      snap.compiled.placements.length > 0
-        ? snap.compiled.placements.reduce((earliest, p) =>
-            p.set_start_beat < earliest.set_start_beat ? p : earliest,
-          )
-        : undefined;
-    if (snap.compiled.tempo_mode === 'AutoCrossfade' && firstPlacement?.target_bpm != null) {
-      return firstPlacement.target_bpm;
-    }
-    return snap.compiled.initial_bpm ?? projectStore.currentBpm;
+    return pureEvalMixBpmAtBeat(projectStore.snapshot?.compiled, beat, projectStore.currentBpm);
   }
 
   function drawHeaderStatic() {

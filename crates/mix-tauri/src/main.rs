@@ -358,8 +358,13 @@ struct AppState {
     export_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn default_block_size() -> usize {
+    RenderOptions::default().block_size
+}
+
 #[derive(Debug, Deserialize)]
 struct RenderOptionsDto {
+    #[serde(default = "default_block_size")]
     block_size: usize,
     click_track: bool,
     solo_deck: Option<String>,

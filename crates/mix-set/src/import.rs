@@ -18,11 +18,40 @@ use mix_dsl::{compile_script, parse_script};
 use mix_types::{CompiledMix, PitchMode, SyncMode, TrackPlacement};
 
 use crate::SetError;
-use crate::compile::SongInfo;
+use crate::compile::{SongInfo, SongSource};
 use crate::grids::GridOverride;
 use crate::setlist::{JointChoice, OUTPUT_KEYS, SetEntry, Setlist};
+use crate::store::TransitionStore;
 use crate::text;
 use crate::transition::{Clip, SongRef, TempoChange, TempoCurve, Transition, new_transition_id};
+
+/// Stores clip media for any clip matching `should_keep_clip`, then saves `t` (as a fresh
+/// non-default transition) or reuses an identical existing transition in `store`.
+/// Returns `(transition_id, reused, clip_warnings)`.
+pub fn save_or_reuse_transition(
+    store: &mut TransitionStore,
+    mut t: Transition,
+    songs: &dyn SongSource,
+    should_keep_clip: impl Fn(&str, &std::path::Path) -> bool,
+) -> Result<(String, bool, Vec<String>), SetError> {
+    let mut warnings = Vec::new();
+    for c in &t.clips {
+        if let Some(info) = songs.song(&c.hash)
+            && should_keep_clip(&c.hash, &info.path)
+            && let Err(e) = store.keep_media(&c.hash, &info.path)
+        {
+            warnings.push(format!("{}: not copied into the transitions' media folder: {e}", c.file));
+        }
+    }
+    if let Some(same) = store.find_same(&t) {
+        return Ok((same.id.clone(), true, warnings));
+    }
+    t.id = String::new();
+    t.revision = 0;
+    t.is_default = false;
+    let id = store.save(t)?;
+    Ok((id, false, warnings))
+}
 
 /// A song the caller found for a track declaration: its fingerprint and the library's facts
 /// (the analysed grid, the real path and the duration).

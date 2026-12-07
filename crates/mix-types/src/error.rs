@@ -15,6 +15,12 @@ pub enum MixError {
     #[error("DSP processing error: {0}")]
     DspProcess(String),
 
+    #[error("script error: {0}")]
+    Script(String),
+
+    #[error("document conflict: {0}")]
+    Conflict(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

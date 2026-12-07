@@ -4,6 +4,16 @@ import test from 'node:test';
 import { FLAC_FILTER, MIX_FILTER, SETLIST_FILTER } from '../src/lib/dialogFilters.ts';
 import { barsLabel, bpmLabel, clock, fmtBars, formatDuration } from '../src/lib/format.ts';
 import { parseNumberField } from '../src/lib/numberField.ts';
+import {
+  beatToX,
+  distToCurve,
+  evalMixBpmAtBeat,
+  fmtBeats,
+  songZeroBeat,
+  valToY,
+  xToBeat,
+  yToNorm,
+} from '../src/lib/timeline/geometry.ts';
 
 import {
   childFolders,
@@ -1098,4 +1108,44 @@ test('parseNumberField rejects blank or invalid inputs and dialog filters cover 
   assert.equal(fmtBars(4), '1 bar');
   assert.equal(formatDuration(null), '--:--');
   assert.equal(formatDuration(90), '1:30');
+});
+
+test('timeline geometry transforms coordinates, measures curve distance, and evaluates BPM', () => {
+  assert.equal(beatToX(12, 4, 20), 160);
+  assert.equal(xToBeat(160, 4, 20), 12);
+  assert.equal(songZeroBeat({ set_start_beat: 16, track_cue_in_beat: 4 }), 12);
+  assert.equal(fmtBeats(0), '0b');
+  assert.equal(fmtBeats(150.5), '150.5b');
+  assert.equal(fmtBeats(-1.5), '-1.5b');
+
+  const yTop = valToY(10, 100, 1);
+  const yBot = valToY(10, 100, 0);
+  assert.equal(yToNorm(10, 100, yTop), 1);
+  assert.equal(yToNorm(10, 100, yBot), 0);
+
+  const spec = { toNorm: (v: number) => v };
+  const k0 = { time: { beat: 0, sec: 0, sample: 0 }, value: 0, curve: 'Linear' as const, origin: null };
+  const k1 = { time: { beat: 10, sec: 5, sample: 240_000 }, value: 1, curve: 'Linear' as const, origin: null };
+  assert.ok(distToCurve(50, (yTop + yBot) / 2, spec, 10, 100, k0, k1, 0, 10) < 1e-6);
+
+  assert.equal(
+    evalMixBpmAtBeat(
+      {
+        initial_bpm: 120,
+        tempo_mode: 'AutoCrossfade',
+        placements: [],
+        automations: [
+          {
+            target: 'MasterTempoBpm',
+            keyframes: [
+              { time: { beat: 0, sec: 0, sample: 0 }, value: 120, curve: 'Linear', origin: null },
+              { time: { beat: 8, sec: 4, sample: 192_000 }, value: 128, curve: 'Linear', origin: null },
+            ],
+          },
+        ],
+      } as unknown as import('../src/ipc/types.ts').CompiledMix,
+      4,
+    ),
+    124,
+  );
 });

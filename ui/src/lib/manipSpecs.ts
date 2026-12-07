@@ -1,5 +1,6 @@
 import type { ManipulationKind } from '../stores/project.svelte';
 import type { FxDefaults, ParamTarget } from '../ipc/types';
+import { BEATS_PER_BAR } from './format.ts';
 
 export type ManipCategory = 'Core' | 'Stems' | '3-Band EQ' | 'Filter' | 'FX & Sends';
 
@@ -856,8 +857,8 @@ export function formatTimecode(sec: number): string {
 
 export function formatBarBeat(beat: number): string {
   const safe = Math.max(0, Number.isFinite(beat) ? beat : 0);
-  const bar = Math.floor(safe / 4) + 1;
-  const beatInBar = (safe % 4) + 1;
+  const bar = Math.floor(safe / BEATS_PER_BAR) + 1;
+  const beatInBar = (safe % BEATS_PER_BAR) + 1;
   const beatStr = Number.isInteger(Math.round(beatInBar * 100) / 100)
     ? String(Math.floor(beatInBar))
     : beatInBar.toFixed(1);
