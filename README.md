@@ -66,12 +66,14 @@ npm --prefix ui ci
 npm --prefix ui run build          # the desktop app embeds ui/dist; build it before mix-tauri
 cargo test --workspace
 
-cargo run --release -p mix-tauri --features tauri/custom-protocol   # desktop app (embeds ui/dist)
+cargo run --release -p mix-tauri    # desktop app (embeds ui/dist)
 cargo run --release -p mix-cli -- check examples/my_set.mix
 cargo run --release -p mix-cli -- render examples/my_set.mix   # -> exports/my_set/
 
-# Hot-reload UI dev loop (serves ui/ over localhost:1420):
-(cd crates/mix-tauri && ../../ui/node_modules/.bin/tauri dev)
+# Hot-reload UI dev loop: the app loads the Vite server on localhost:1420 instead of ui/dist.
+# Without the default `custom-protocol` feature the window is white unless that server runs.
+npm --prefix ui run dev &           # or: (cd crates/mix-tauri && ../../ui/node_modules/.bin/tauri dev -- --no-default-features)
+cargo run -p mix-tauri --no-default-features
 
 # Build installable OS bundles (.dmg/.app on macOS, .deb/.AppImage on Linux):
 (cd crates/mix-tauri && ../../ui/node_modules/.bin/tauri build)

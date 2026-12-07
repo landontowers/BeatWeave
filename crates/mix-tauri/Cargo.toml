@@ -22,5 +22,12 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
+[features]
+# Serve the UI built into the binary from ui/dist. Without it the window loads the Vite dev server
+# at localhost:1420 instead, and stays white when none is running. On by default so a plain
+# `cargo build`/`cargo run` makes a working app; the dev loop turns it off (see the README).
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dev-dependencies]
 tempfile.workspace = true
