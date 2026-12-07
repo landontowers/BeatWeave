@@ -1,5 +1,14 @@
 // Setlist list edits as the UI works them out (the backend does the edit itself).
 
+import type { LiveRules } from '../ipc/types.ts';
+
+/** Fallback matching `mix_set::live` defaults for standalone unit tests without a SetlistView. */
+const DEFAULT_LIVE_RULES: LiveRules = {
+  lock_min_beats: 16,
+  lock_min_sec: 8,
+  started_guard_beats: 2,
+};
+
 /** Joints as far as runs care: whether each holds a saved transition. */
 interface JointKindOnly {
   kind: string;
@@ -29,12 +38,9 @@ export function moveTarget(
 
 // ---- Live: where the playhead leaves each song and transition (mirrors mix_set::live)
 
-/** What starts this close to the playhead counts as started. */
-export const STARTED_GUARD_BEATS = 2;
-
-/** The lock margin in beats: the longer of 16 beats and 8 seconds. */
-export function lockBeats(bpm: number): number {
-  return Math.max(16, (8 * Math.max(bpm, 1)) / 60);
+/** The lock margin in beats: the longer of `lock_min_beats` and `lock_min_sec`. */
+export function lockBeats(bpm: number, rules: LiveRules = DEFAULT_LIVE_RULES): number {
+  return Math.max(rules.lock_min_beats, (rules.lock_min_sec * Math.max(bpm, 1)) / 60);
 }
 
 /**
@@ -63,9 +69,15 @@ export interface LiveZones {
   current: number | null;
 }
 
-export function liveZones(songs: Span[], joints: JointSpan[], playhead: number, bpm: number): LiveZones {
-  const started = playhead + STARTED_GUARD_BEATS;
-  const locked = playhead + lockBeats(bpm);
+export function liveZones(
+  songs: Span[],
+  joints: JointSpan[],
+  playhead: number,
+  bpm: number,
+  rules: LiveRules = DEFAULT_LIVE_RULES,
+): LiveZones {
+  const started = playhead + rules.started_guard_beats;
+  const locked = playhead + lockBeats(bpm, rules);
   const zone = (start: number, end: number): LiveZone => {
     if (end <= playhead) return 'played';
     if (start <= started) return 'playing';

@@ -749,8 +749,6 @@ class ProjectStore {
 
   /** True while songs are being rendered into a combined file. */
   bouncing = $state(false);
-  /** Why rendering clips into a new file is not allowed here (set by the transition editor). */
-  bounceBlockedReason: () => string | null = () => null;
   /** Songs copied with Copy/Cut, kept across projects until the app closes. */
   clipboard = $state<CopiedSong[]>([]);
 
@@ -834,10 +832,15 @@ class ProjectStore {
   /** Renders the selected songs into one new file that takes their place (a mashup). */
   async bounceSelectedPlacements() {
     if (!this.snapshot || this.bouncing || this.selectedPlacementIds.length < 2) return;
-    const blocked = this.bounceBlockedReason();
-    if (blocked) {
-      this.error = blocked;
-      return;
+    if (this.snapshot.doc_kind === 'TransitionWorkspace') {
+      const onSongDecks = this.snapshot.compiled.placements.some(
+        (p) => this.selectedPlacementIds.includes(p.id) && (p.deck === 'A' || p.deck === 'B'),
+      );
+      if (onSongDecks) {
+        this.error =
+          "Can't combine the transition's songs (decks A and B) into a file: they must stay the two library songs. Copy them to deck C or D first to make a clip from them, or put split parts back end to end.";
+        return;
+      }
     }
     const ids = [...this.selectedPlacementIds];
     const prev = this.snapshot.script_text;

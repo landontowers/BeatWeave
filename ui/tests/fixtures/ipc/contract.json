@@ -131,6 +131,7 @@
       "editing",
       "error",
       "joints",
+      "live_rules",
       "master_bpm",
       "name",
       "path",
@@ -187,6 +188,11 @@
       "setlist",
       "to_uid",
       "workspace"
+    ],
+    "live_rules": [
+      "lock_min_beats",
+      "lock_min_sec",
+      "started_guard_beats"
     ]
   }
 }

@@ -229,13 +229,16 @@ fn clip_deck_name(k: usize) -> String {
 
 /// A clip's `play` statement: on `deck` at mix beat `at` (where `t = 0` is mix beat `zero`),
 /// its effects moved onto its own grid as v1 song blocks keep them.
-pub(crate) fn clip_play(id: &str, deck: &str, zero: f64, c: &Clip) -> Result<String, SetError> {
+pub(crate) fn clip_play(id: &str, deck: &str, zero: f64, c: &Clip, key: Option<&str>) -> Result<String, SetError> {
     let mut out = format!(
         "  play {id} on deck {deck} at {} {{\n    cue_in = {}\n    duration = {}\n",
         fmt_beats(zero + c.start),
         fmt_beats(c.cue),
         fmt_beats(c.duration)
     );
+    if let Some(key) = key {
+        out.push_str(&format!("    key = {}\n", quote(key)));
+    }
     if !c.props.iter().any(|(k, _)| k == "pitch_mode") {
         out.push_str("    pitch_mode = key_lock\n");
     }
@@ -424,11 +427,13 @@ fn write_script(
     let fx_defaults = FxDefaults::default();
 
     // The transitions' extra clips whose audio is found, each with its source and deck.
-    let mut clips: Vec<(f64, &Clip, ClipAudio)> = Vec::new();
+    let mut clips: Vec<(f64, &Clip, ClipAudio, String)> = Vec::new();
     for joint in joints {
-        for c in &joint.transition.clips {
+        for (idx, c) in joint.transition.clips.iter().enumerate() {
             match clip_source(c, songs, media) {
-                Some(found) => clips.push((joint.at_beat, c, found)),
+                Some(found) => {
+                    clips.push((joint.at_beat, c, found, format!("clip:{}:{}:{idx}", joint.from_uid, joint.to_uid)))
+                }
                 None => warnings.push(format!(
                     "\"{}\": the clip {} is not in the library or the transitions' media folder: it is left out",
                     joint.transition.name, c.file
@@ -437,7 +442,7 @@ fn write_script(
         }
     }
     let spans: Vec<(f64, f64)> =
-        clips.iter().map(|(zero, c, _)| (zero + c.start, zero + c.start + c.duration)).collect();
+        clips.iter().map(|(zero, c, _, _)| (zero + c.start, zero + c.start + c.duration)).collect();
     let clip_decks = clip_decks(&spans);
     let deck_count = 2 + clip_decks.iter().collect::<BTreeSet<_>>().len();
     let mut out = format!(
@@ -471,7 +476,7 @@ fn write_script(
         ));
         ids.insert(&e.hash, id);
     }
-    for (_, c, (path, bpm, downbeat)) in &clips {
+    for (_, c, (path, bpm, downbeat), _) in &clips {
         if ids.contains_key(c.hash.as_str()) {
             continue;
         }
@@ -488,16 +493,17 @@ fn write_script(
     out.push_str("timeline {\n");
     for (e, p) in set.entries.iter().zip(positions) {
         out.push_str(&format!(
-            "  play {} on deck {} at {} {{\n    cue_in = {}\n    duration = {}\n    pitch_mode = key_lock\n  }}\n",
+            "  play {} on deck {} at {} {{\n    key = {}\n    cue_in = {}\n    duration = {}\n    pitch_mode = key_lock\n  }}\n",
             ids[e.hash.as_str()],
             p.deck,
             fmt_beats(p.start_beat),
+            quote(&format!("song:{}", e.uid)),
             fmt_beats(p.cue_beat),
             fmt_beats(p.duration_beats)
         ));
     }
-    for ((zero, c, _), deck) in clips.iter().zip(&clip_decks) {
-        out.push_str(&clip_play(&ids[c.hash.as_str()], deck, *zero, c)?);
+    for ((zero, c, _, key), deck) in clips.iter().zip(&clip_decks) {
+        out.push_str(&clip_play(&ids[c.hash.as_str()], deck, *zero, c, Some(key))?);
     }
 
     // Effect settings any transition changes are set at every joint, on both of its decks, to

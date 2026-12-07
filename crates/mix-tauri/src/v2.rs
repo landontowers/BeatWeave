@@ -147,6 +147,18 @@ impl V2State {
     pub(crate) fn current_setlist_dir(&self) -> Option<PathBuf> {
         self.session.relock().path.as_deref().and_then(Path::parent).map(Path::to_path_buf)
     }
+
+    /// Classifies `path` as a transition workspace, a setlist preview mix, or a standalone timeline.
+    pub(crate) fn doc_kind_for(&self, path: &Path) -> mix_engine::DocKind {
+        let session = self.session.relock();
+        if session.editing.as_ref().is_some_and(|e| e.workspace == path) {
+            return mix_engine::DocKind::TransitionWorkspace;
+        }
+        if session.path.as_deref().is_some_and(|s| preview_path(self, s) == path) {
+            return mix_engine::DocKind::SetPreview;
+        }
+        mix_engine::DocKind::Timeline
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -168,6 +180,25 @@ pub struct SetlistView {
     can_redo: bool,
     /// The transition open in the editor, if any.
     editing: Option<EditingView>,
+    /// Live-edit lock/guard thresholds shared with the frontend timeline overlays.
+    live_rules: LiveRulesView,
+}
+
+#[derive(Debug, Serialize)]
+struct LiveRulesView {
+    lock_min_beats: f64,
+    lock_min_sec: f64,
+    started_guard_beats: f64,
+}
+
+impl LiveRulesView {
+    fn current() -> Self {
+        Self {
+            lock_min_beats: mix_set::LOCK_MIN_BEATS,
+            lock_min_sec: mix_set::LOCK_MIN_SEC,
+            started_guard_beats: mix_set::STARTED_GUARD_BEATS,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -421,6 +452,7 @@ fn build_view(v2: &V2State, loaded: &Loaded, path: &Path) -> Result<SetlistView,
         can_redo: !session.redo.is_empty(),
         // Only this setlist's: a transition being edited in another setlist stays out of its view.
         editing: session.editing.as_ref().filter(|e| e.setlist == path).map(Editing::view),
+        live_rules: LiveRulesView::current(),
     })
 }
 

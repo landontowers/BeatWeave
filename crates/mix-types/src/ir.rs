@@ -201,6 +201,9 @@ pub struct TrackAsset {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackPlacement {
     pub id: PlacementId,
+    /// Optional stable identity across recompiles (used by generated setlist scripts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub track_id: TrackId,
     pub deck: DeckId,
     pub set_start_beat: f64,

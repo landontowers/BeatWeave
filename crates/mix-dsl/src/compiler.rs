@@ -603,6 +603,7 @@ fn compile_stmt(
             }
 
             let set_start_beat = eval_time_beat(&play.at, ctx, &mix.tempo_map)?;
+            let mut key: Option<String> = None;
             let mut cue_in_beat = 0.0;
             let mut duration_beats = 64.0;
             let mut target_bpm: Option<f64> = None;
@@ -631,6 +632,15 @@ fn compile_stmt(
                     "pitch_mode" => pitch_mode = eval_pitch_mode(&prop.value)?,
                     "sync_mode" => sync_mode = eval_sync_mode(&prop.value)?,
                     "gain_trim" => gain_trim_db = eval_number(&prop.value, &ctx.vars)?,
+                    "key" => match &prop.value.node {
+                        Expr::StringLit(s) if !s.trim().is_empty() => key = Some(s.clone()),
+                        Expr::StringLit(_) => {
+                            return Err(compile_error(prop.value.span, "key cannot be empty"));
+                        }
+                        _ => {
+                            return Err(compile_error(prop.value.span, "expected string for 'key'"));
+                        }
+                    },
                     other => {
                         return Err(DslError::Compile {
                             start: prop.span.start,
@@ -653,6 +663,7 @@ fn compile_stmt(
 
             mix.placements.push(TrackPlacement {
                 id,
+                key,
                 track_id: play.track_id.clone(),
                 deck: play.deck.clone(),
                 set_start_beat,
@@ -1923,5 +1934,21 @@ timeline {
                 );
             }
         }
+    }
+
+    #[test]
+    fn play_block_records_optional_stable_key() {
+        let src = r#"
+track t "a.flac" { bpm = 120 }
+timeline {
+  play t on deck A at 0b {
+    key = "song:42"
+    duration = 16b
+  }
+}
+"#;
+        let ast = crate::parse_script(src).unwrap();
+        let mix = compile_script(&ast, &HashMap::new()).unwrap();
+        assert_eq!(mix.placements[0].key.as_deref(), Some("song:42"));
     }
 }

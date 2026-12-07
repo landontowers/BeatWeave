@@ -30,6 +30,7 @@ export interface TrackAsset {
 
 export interface TrackPlacement {
   id: number;
+  key?: string | null;
   track_id: string;
   deck: string;
   set_start_beat: number;
@@ -154,10 +155,13 @@ export interface CopiedSong {
   play_text: string;
 }
 
+export type DocKind = 'Timeline' | 'TransitionWorkspace' | 'SetPreview';
+
 export interface ProjectSnapshot {
   script_path: string | null;
   script_text: string;
   compiled: CompiledMix;
+  doc_kind?: DocKind;
   generation?: number;
   /** Tracks whose file is neither at its path nor in the library (they play silent). */
   missing_tracks?: { id: string; path: string }[];
@@ -372,6 +376,12 @@ export interface EditingTransition {
   workspace: string;
 }
 
+export interface LiveRules {
+  lock_min_beats: number;
+  lock_min_sec: number;
+  started_guard_beats: number;
+}
+
 export interface SetlistView {
   path: string;
   name: string;
@@ -385,6 +395,7 @@ export interface SetlistView {
   can_undo: boolean;
   can_redo: boolean;
   editing: EditingTransition | null;
+  live_rules: LiveRules;
 }
 
 export type SetlistEdit =

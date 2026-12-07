@@ -130,6 +130,11 @@ function makeSetlist(overrides: Partial<SetlistView> = {}): SetlistView {
     can_undo: false,
     can_redo: false,
     editing: null,
+    live_rules: {
+      lock_min_beats: 16,
+      lock_min_sec: 8,
+      started_guard_beats: 2,
+    },
     ...overrides,
   };
 }

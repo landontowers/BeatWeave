@@ -16,11 +16,25 @@ use crate::renderer::{
     RenderOptions, ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded, render_mix_range_with_stems,
 };
 
+/// What kind of document is currently loaded in [`EngineService`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DocKind {
+    /// A standalone `.mix` project file.
+    #[default]
+    Timeline,
+    /// A transition editor workspace created from a setlist.
+    TransitionWorkspace,
+    /// An in-memory or rendered setlist preview mix.
+    SetPreview,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSnapshot {
     pub script_path: Option<PathBuf>,
     pub script_text: String,
     pub compiled: CompiledMix,
+    #[serde(default)]
+    pub doc_kind: DocKind,
     /// Monotonic document revision bumped on every load or compile for compare-and-swap updates.
     #[serde(default)]
     pub generation: u64,
@@ -53,6 +67,7 @@ pub struct EngineService {
     script_path: Option<PathBuf>,
     script_text: String,
     compiled: Option<CompiledMix>,
+    doc_kind: DocKind,
     generation: u64,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
     live_stems: Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>,
@@ -73,6 +88,7 @@ impl EngineService {
             script_path: None,
             script_text: String::new(),
             compiled: None,
+            doc_kind: DocKind::Timeline,
             generation: 0,
             live_mix: Arc::new(std::sync::RwLock::new((0, CompiledMix::default()))),
             live_stems: Arc::new(std::sync::RwLock::new((0, HashMap::new()))),
@@ -101,14 +117,21 @@ impl EngineService {
     }
 
     pub fn load_script(&mut self, path: &Path) -> Result<ProjectSnapshot, MixError> {
+        self.load_script_as(path, DocKind::Timeline)
+    }
+
+    /// Loads and compiles `path`, marking the open document with `doc_kind`.
+    pub fn load_script_as(&mut self, path: &Path, doc_kind: DocKind) -> Result<ProjectSnapshot, MixError> {
         let text = std::fs::read_to_string(path)?;
         self.script_path = Some(path.to_path_buf());
+        self.doc_kind = doc_kind;
         self.compile_text(&text)
     }
 
     /// Loads and compiles script `text` in memory without backing it with a file on disk.
     pub fn load_text(&mut self, text: &str, base_dir: Option<&Path>) -> Result<ProjectSnapshot, MixError> {
         self.script_path = None;
+        self.doc_kind = DocKind::SetPreview;
         self.compile_text_in(text, base_dir)
     }
 
@@ -146,6 +169,10 @@ impl EngineService {
         self.commit_script_text(text)
     }
 
+    pub fn doc_kind(&self) -> DocKind {
+        self.doc_kind
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -165,6 +192,7 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            doc_kind: self.doc_kind,
             generation: self.generation,
             missing_tracks: self.missing_tracks.clone(),
             relocated_tracks: self.relocated_tracks.clone(),
@@ -498,6 +526,7 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            doc_kind: self.doc_kind,
             generation: self.generation,
             missing_tracks: self.missing_tracks.clone(),
             relocated_tracks: self.relocated_tracks.clone(),

@@ -1513,10 +1513,17 @@ impl MixPlaybackEngine {
     }
 }
 
+fn same_placement_source(old: &TrackPlacement, new: &TrackPlacement) -> bool {
+    match (&old.key, &new.key) {
+        (Some(a), Some(b)) => a == b,
+        _ => old.track_id == new.track_id,
+    }
+}
+
 /// Whether a placement playing under `old` plays the same audio under `new`. Its length may
 /// differ: a changed transition out of a playing song moves only where it ends.
 fn plays_the_same(old: &TrackPlacement, new: &TrackPlacement) -> bool {
-    old.track_id == new.track_id
+    same_placement_source(old, new)
         && (old.set_start_beat - new.set_start_beat).abs() <= 1e-6
         && (old.track_cue_in_beat - new.track_cue_in_beat).abs() <= 1e-6
         && (old.gain_trim_db - new.gain_trim_db).abs() <= 1e-9
@@ -1806,6 +1813,7 @@ mod tests {
         assert_eq!(total_mix_beats(&mix), 0.0);
         mix.placements.push(TrackPlacement {
             id: 1,
+            key: None,
             track_id: "t1".into(),
             deck: "A".into(),
             set_start_beat: 0.0,
@@ -1819,6 +1827,7 @@ mod tests {
         });
         mix.placements.push(TrackPlacement {
             id: 2,
+            key: None,
             track_id: "t2".into(),
             deck: "B".into(),
             set_start_beat: 16.0,
@@ -1908,6 +1917,7 @@ mod tests {
         );
         mix.placements.push(TrackPlacement {
             id: 1,
+            key: None,
             track_id: "t1".into(),
             deck: "A".into(),
             set_start_beat: 0.0,
@@ -2052,6 +2062,7 @@ mod tests {
         }
         mix.placements.push(TrackPlacement {
             id: 1,
+            key: None,
             track_id: "t1".into(),
             deck: "A".into(),
             set_start_beat: 0.0,
@@ -2065,6 +2076,7 @@ mod tests {
         });
         mix.placements.push(TrackPlacement {
             id: 2,
+            key: None,
             track_id: "t2".into(),
             deck: "B".into(),
             set_start_beat: 8.125, // intentionally mid-block!
@@ -2222,6 +2234,7 @@ mod tests {
         }
         mix.placements.push(TrackPlacement {
             id: 1,
+            key: None,
             track_id: "t1".into(),
             deck: "A".into(),
             set_start_beat: 0.0,
@@ -2235,6 +2248,7 @@ mod tests {
         });
         mix.placements.push(TrackPlacement {
             id: 2,
+            key: None,
             track_id: "t2".into(),
             deck: "B".into(),
             set_start_beat: 16.0,
@@ -2358,6 +2372,7 @@ mod tests {
         }
         mix.placements.push(TrackPlacement {
             id: 1,
+            key: None,
             track_id: "treble".into(),
             deck: "A".into(),
             set_start_beat: 0.0,
@@ -2371,6 +2386,7 @@ mod tests {
         });
         mix.placements.push(TrackPlacement {
             id: 2,
+            key: None,
             track_id: "bass".into(),
             deck: "B".into(),
             set_start_beat: 0.0,
@@ -2520,6 +2536,7 @@ mod tests {
         );
         mix.placements.push(TrackPlacement {
             id: 1,
+            key: None,
             track_id: "t".into(),
             deck: "A".into(),
             set_start_beat: 0.0,
@@ -2618,6 +2635,7 @@ mod tests {
             );
             mix.placements.push(TrackPlacement {
                 id: (idx + 1) as u64,
+                key: None,
                 track_id: id,
                 deck: "A".into(),
                 set_start_beat: idx as f64 * 2.0,
@@ -2693,6 +2711,7 @@ mod tests {
     fn place(id: u64, track: &str, deck: &str, start: f64, dur: f64) -> TrackPlacement {
         TrackPlacement {
             id,
+            key: None,
             track_id: track.into(),
             deck: deck.into(),
             set_start_beat: start,
@@ -2761,6 +2780,30 @@ mod tests {
         *live.write().unwrap() = (4, now_tempo);
         eng.next_block().unwrap();
         assert_ne!(eng.active.get(&2).map(|ap| ap.lufs_gain), Some(0.123));
+    }
+
+    #[test]
+    fn stable_placement_key_keeps_playing_song_when_track_id_changes() {
+        let (mut mix, _dir) = tone_mix("live_key", 2, 32.0);
+        mix.placements = vec![TrackPlacement { key: Some("song:1".into()), ..place(1, "t0", "A", 0.0, 32.0) }];
+        let live = Arc::new(std::sync::RwLock::new((1_u64, mix.clone())));
+        let mut eng = MixPlaybackEngine::new(mix.clone(), HashMap::new(), 0.0, None, RenderOptions::default())
+            .unwrap()
+            .with_live_mix(1, Arc::clone(&live));
+        for _ in 0..4 {
+            eng.next_block().unwrap();
+        }
+        eng.active.get_mut(&1).unwrap().lufs_gain = 0.456;
+
+        let mut edited = mix.clone();
+        let asset = edited.tracks["t0"].clone();
+        edited.tracks.insert("t0_renamed".into(), asset);
+        edited.placements =
+            vec![TrackPlacement { key: Some("song:1".into()), ..place(9, "t0_renamed", "A", 0.0, 32.0) }];
+        *live.write().unwrap() = (2, edited);
+        eng.next_block().unwrap();
+        assert_eq!(eng.active.get(&9).map(|ap| ap.lufs_gain), Some(0.456));
+        assert!(!eng.active.contains_key(&1));
     }
 
     #[test]

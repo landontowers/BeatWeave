@@ -376,6 +376,11 @@ const SAMPLE_SETLIST_VIEW: SetlistView = {
     id: 't1',
     workspace: '/tmp/ws.mix',
   },
+  live_rules: {
+    lock_min_beats: 16,
+    lock_min_sec: 8,
+    started_guard_beats: 2,
+  },
 };
 
 test('every invoke command and argument key in client.ts matches Rust tauri commands', () => {
@@ -441,4 +446,5 @@ test('shared IPC fixtures match TypeScript payload types and SetlistView keys', 
   );
   assert.ok(SAMPLE_SETLIST_VIEW.editing !== null);
   assert.deepEqual(sortedKeys(SAMPLE_SETLIST_VIEW.editing), fixture.setlistViewKeys.editing);
+  assert.deepEqual(sortedKeys(SAMPLE_SETLIST_VIEW.live_rules), fixture.setlistViewKeys.live_rules);
 });

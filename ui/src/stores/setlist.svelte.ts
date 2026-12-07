@@ -155,7 +155,13 @@ class SetlistStore {
   get zones(): LiveZones | null {
     const set = this.setlist;
     if (!set || !this.live) return null;
-    return liveZones(set.songs, set.joints, projectStore.cursorBeat, projectStore.currentBpm);
+    return liveZones(
+      set.songs,
+      set.joints,
+      projectStore.cursorBeat,
+      projectStore.currentBpm,
+      set.live_rules,
+    );
   }
 
   /** The changes waiting their turn, and how many there are. */
@@ -615,16 +621,3 @@ class SetlistStore {
 }
 
 export const setlistStore = new SetlistStore();
-
-// Decks A and B hold the transition's two library songs, so they can't become a rendered file;
-// clips on decks C and D can.
-projectStore.bounceBlockedReason = () => {
-  if (!setlistStore.editingInTimeline) return null;
-  const placements = projectStore.snapshot?.compiled.placements ?? [];
-  const onSongDecks = placements.some(
-    (p) => projectStore.selectedPlacementIds.includes(p.id) && (p.deck === 'A' || p.deck === 'B'),
-  );
-  return onSongDecks
-    ? "Can't combine the transition's songs (decks A and B) into a file: they must stay the two library songs. Copy them to deck C or D first to make a clip from them, or put split parts back end to end."
-    : null;
-};

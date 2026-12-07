@@ -400,15 +400,20 @@ struct BeatPositionDto {
 }
 
 #[tauri::command]
-async fn open_project(state: State<'_, AppState>, path: String) -> Result<ProjectSnapshot, String> {
+async fn open_project(
+    state: State<'_, AppState>,
+    v2: State<'_, v2::V2State>,
+    path: String,
+) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
     let cache_dir = state.library.cache_dir.clone();
+    let doc_kind = v2.doc_kind_for(Path::new(&path));
     spawn_command(move || {
         let p = PathBuf::from(&path);
         let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
         mix_engine::warm_analysis(&cache_dir, Some(&p), &text);
         let mut eng = engine.relock();
-        eng.load_script(&p).map_err(|e| e.to_string())
+        eng.load_script_as(&p, doc_kind).map_err(|e| e.to_string())
     })
     .await
 }
@@ -739,6 +744,41 @@ fn split_placement_stems(state: State<'_, AppState>, placement_id: u64) -> Resul
     })
 }
 
+fn ensure_workspace_combine_allowed<'a>(
+    doc_kind: mix_engine::DocKind,
+    decks: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    if doc_kind == mix_engine::DocKind::TransitionWorkspace && decks.into_iter().any(|d| d == "A" || d == "B") {
+        return Err(
+            "Can't combine the transition's songs (decks A and B) into a file: they must stay the two library songs. \
+             Copy them to deck C or D first to make a clip from them, or put split parts back end to end."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn ensure_workspace_loop_allowed(doc_kind: mix_engine::DocKind) -> Result<(), String> {
+    if doc_kind == mix_engine::DocKind::TransitionWorkspace {
+        return Err("Looping a song region is not supported inside a transition workspace.".into());
+    }
+    Ok(())
+}
+
+fn ensure_workspace_stem_extract_allowed(doc_kind: mix_engine::DocKind, deck: &str) -> Result<(), String> {
+    if doc_kind == mix_engine::DocKind::TransitionWorkspace {
+        return Err(if deck == "A" || deck == "B" {
+            "Can't split the transition's songs (decks A and B) onto all four decks inside a transition workspace."
+                .into()
+        } else {
+            "Can't extract stems across decks A-D inside a transition workspace: decks A and B must stay the \
+             transition's two library songs."
+                .into()
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn extract_stems_to_decks(state: State<'_, AppState>, placement_id: u64) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
@@ -752,6 +792,7 @@ async fn extract_stems_to_decks(state: State<'_, AppState>, placement_id: u64) -
             .find(|p| p.id == placement_id)
             .ok_or_else(|| format!("placement {placement_id} not found"))?
             .clone();
+        ensure_workspace_stem_extract_allowed(snap.doc_kind, &p.deck)?;
         let asset = snap
             .compiled
             .tracks
@@ -1192,6 +1233,7 @@ async fn bounce_placements(state: State<'_, AppState>, placement_ids: Vec<u64>) 
             chosen.push(find_placement(mix, *id).map_err(|e| e.to_string())?.clone());
             play_ids.push(play_id(mix, *id).map_err(|e| e.to_string())?);
         }
+        ensure_workspace_combine_allowed(snap.doc_kind, chosen.iter().map(|p| p.deck.as_str()))?;
         chosen.sort_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
         let start = chosen[0].set_start_beat;
         let end = chosen.iter().map(|p| p.set_start_beat + p.duration_beats).fold(f64::MIN, f64::max);
@@ -1320,6 +1362,7 @@ fn loop_song_region(
     loop_end_beat: f64,
     loop_count: usize,
 ) -> Result<ProjectSnapshot, String> {
+    ensure_workspace_loop_allowed(state.engine.relock().doc_kind())?;
     edit_script(&state, |src, mix| {
         let p = find_placement(mix, placement_id)?;
         let p_start = p.set_start_beat;
@@ -1878,6 +1921,22 @@ mod tests {
     use mix_types::{AstOrigin, PitchMode, SyncMode};
 
     #[test]
+    fn transition_workspace_edit_policy_blocks_disallowed_song_edits() {
+        use mix_engine::DocKind;
+
+        assert!(ensure_workspace_combine_allowed(DocKind::TransitionWorkspace, ["A", "C"]).is_err());
+        assert!(ensure_workspace_combine_allowed(DocKind::TransitionWorkspace, ["C", "D"]).is_ok());
+        assert!(ensure_workspace_combine_allowed(DocKind::Timeline, ["A", "B"]).is_ok());
+
+        assert!(ensure_workspace_loop_allowed(DocKind::TransitionWorkspace).is_err());
+        assert!(ensure_workspace_loop_allowed(DocKind::Timeline).is_ok());
+
+        assert!(ensure_workspace_stem_extract_allowed(DocKind::TransitionWorkspace, "A").is_err());
+        assert!(ensure_workspace_stem_extract_allowed(DocKind::TransitionWorkspace, "C").is_err());
+        assert!(ensure_workspace_stem_extract_allowed(DocKind::Timeline, "A").is_ok());
+    }
+
+    #[test]
     fn choosing_a_tempo_mode_removes_the_scripted_tempo_lines() {
         let src = "set { initial_bpm = 145 }\ntimeline {\n  ramp tempo from 145 at 32b to 142.5 at 120b curve s_curve\n  at 200b {\n    set tempo = 150 at 200b\n    ramp deck[A].fader from 100% at 200b to 0% at 210b\n  }\n}\n";
         let ast = mix_dsl::parse_script(src).unwrap();
@@ -1897,6 +1956,7 @@ mod tests {
         let mut mix = CompiledMix::default();
         mix.placements.push(TrackPlacement {
             id: 10,
+            key: None,
             track_id: "t1".into(),
             deck: "A".into(),
             set_start_beat: 0.0,
@@ -1917,6 +1977,7 @@ mod tests {
         });
         mix.placements.push(TrackPlacement {
             id: 11,
+            key: None,
             track_id: "t2".into(),
             deck: "B".into(),
             set_start_beat: 32.0,
@@ -2085,6 +2146,7 @@ mod tests {
         assert_eq!(sorted_keys(&view["joints"][0]["transition"]), fixture_keys(&fixture, "transition"));
         assert_eq!(sorted_keys(&view["joints"][0]["variants"][0]), fixture_keys(&fixture, "transition"));
         assert_eq!(sorted_keys(&view["editing"]), fixture_keys(&fixture, "editing"));
+        assert_eq!(sorted_keys(&view["live_rules"]), fixture_keys(&fixture, "live_rules"));
     }
 
     #[test]

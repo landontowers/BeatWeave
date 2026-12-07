@@ -967,6 +967,9 @@ test('a playing set is split into played, playing, armed and future', () => {
   z = liveZones(songs, joints, 300, 120);
   assert.deepEqual(z.songs, ['played', 'playing', 'future']);
   assert.deepEqual(z.joints, ['played', 'future']);
+  const customRules = { lock_min_beats: 32, lock_min_sec: 12, started_guard_beats: 4 };
+  assert.equal(lockBeats(120, customRules), 32);
+  assert.equal(liveZones(songs, joints, 189, 120, customRules).songs[1], 'playing');
 });
 
 import { autoMutedStems, stemIsolationSteps } from '../src/lib/stemIsolation.ts';

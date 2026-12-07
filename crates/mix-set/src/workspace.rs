@@ -184,7 +184,7 @@ fn workspace_text(
     play(&mut out, &ids[0], "A", 0.0, a_cue, at + t.length, effects_for(Side::From, t.exit)?);
     play(&mut out, &ids[1], "B", at, t.entry, overlap + b_after, effects_for(Side::To, t.entry)?);
     for ((c, _), deck) in clips.iter().zip(&decks) {
-        out.push_str(&clip_play(&clip_ids[c.hash.as_str()], deck, at, c)?);
+        out.push_str(&clip_play(&clip_ids[c.hash.as_str()], deck, at, c, None)?);
     }
     if (a_bpm - b_bpm).abs() > 1e-6 {
         if t.tempo.end - t.tempo.start < 0.01 {
