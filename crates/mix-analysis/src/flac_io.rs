@@ -154,7 +154,7 @@ fn parse_picture_block(b: &[u8]) -> Option<(u32, FlacPicture)> {
 }
 
 pub fn decode_flac_stereo(path: &Path) -> Result<DecodedFlac, MixError> {
-    let (info, left, right) = decode_flac_stereo_inner(path, None, |v| v)?;
+    let (info, left, right) = decode_flac_stereo_inner(path, None, |v| v, DecodeLimits::DEFAULT)?;
     Ok(DecodedFlac { info, left, right })
 }
 
@@ -167,7 +167,7 @@ pub fn decode_flac_stereo_f32_cancellable(
     path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<DecodedFlacF32, MixError> {
-    let (info, left, right) = decode_flac_stereo_inner(path, cancel, |v| v as f32)?;
+    let (info, left, right) = decode_flac_stereo_inner(path, cancel, |v| v as f32, DecodeLimits::DEFAULT)?;
     Ok(DecodedFlacF32 { info, left, right })
 }
 
@@ -175,6 +175,7 @@ fn decode_flac_stereo_inner<T>(
     path: &Path,
     cancel: Option<&AtomicBool>,
     convert: impl Fn(f64) -> T,
+    limits: DecodeLimits,
 ) -> Result<(FlacInfo, Vec<T>, Vec<T>), MixError> {
     let mut reader = claxon::FlacReader::open(path)
         .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
@@ -192,23 +193,24 @@ fn decode_flac_stereo_inner<T>(
         return Err(MixError::DspInit("FLAC has 0 channels".into()));
     }
     // Files come from anywhere: a tiny file can claim hours of audio (silence compresses to
-    // almost nothing), so neither the header nor the decode is trusted past these limits.
-    let max_frames = u64::from(si.sample_rate.max(1)) * MAX_DECODE_SECONDS;
+    // almost nothing), and STREAMINFO's length may be unknown (0) or understated. So neither the
+    // header nor the decode is trusted past these limits, and the decode checks the frames it
+    // actually produced against them, not only what the header declared.
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).max(1);
+    let raw_frame_bytes = channels as u64 * u64::from(si.bits_per_sample.div_ceil(8).max(1));
+    let out_frame_bytes = 2 * std::mem::size_of::<T>() as u64;
+    let max_frames = limits.max_frames(si.sample_rate, file_len, raw_frame_bytes, out_frame_bytes);
+    let too_much = |frames: u64| {
+        let secs = u64::from(si.sample_rate.max(1)) * limits.max_seconds;
+        MixError::DspInit(if frames > secs {
+            format!("{} is longer than {} hours, which is not supported", path.display(), limits.max_seconds / 3600)
+        } else {
+            format!("{} holds far more audio than its size or memory allows, so it is not read", path.display())
+        })
+    };
     let declared = si.samples.unwrap_or(0);
     if declared > max_frames {
-        return Err(MixError::DspInit(format!(
-            "{} is longer than {} hours, which is not supported",
-            path.display(),
-            MAX_DECODE_SECONDS / 3600
-        )));
-    }
-    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).max(1);
-    let raw_bytes = declared * channels as u64 * u64::from(si.bits_per_sample.div_ceil(8));
-    if raw_bytes > LARGE_RAW_BYTES && raw_bytes / file_len > MAX_EXPANSION {
-        return Err(MixError::DspInit(format!(
-            "{} claims far more audio than its size can hold, so it is not read",
-            path.display()
-        )));
+        return Err(too_much(declared));
     }
     let mut left = Vec::with_capacity(declared as usize);
     let mut right = Vec::with_capacity(declared as usize);
@@ -226,7 +228,7 @@ fn decode_flac_stereo_inner<T>(
         left.extend(l.iter().map(|&v| convert(f64::from(v) * scale)));
         right.extend(r.iter().map(|&v| convert(f64::from(v) * scale)));
         if left.len() as u64 > max_frames {
-            return Err(MixError::DspInit(format!("{} decodes to more audio than its header says", path.display())));
+            return Err(too_much(left.len() as u64));
         }
         buffer = block.into_buffer();
     }
@@ -234,8 +236,38 @@ fn decode_flac_stereo_inner<T>(
     Ok((info, left, right))
 }
 
+/// Caps on what a whole-file decode may produce (`SEC-5`).
+#[derive(Debug, Clone, Copy)]
+struct DecodeLimits {
+    max_seconds: u64,
+    max_expansion: u64,
+    large_raw_bytes: u64,
+    max_output_bytes: u64,
+}
+
+impl DecodeLimits {
+    const DEFAULT: Self = Self {
+        max_seconds: MAX_DECODE_SECONDS,
+        max_expansion: MAX_EXPANSION,
+        large_raw_bytes: LARGE_RAW_BYTES,
+        max_output_bytes: MAX_OUTPUT_BYTES,
+    };
+
+    /// The most frames a file of `file_len` bytes may decode to: within the length cap, within
+    /// [`MAX_EXPANSION`] of its size (once large), and within the memory cap for the output.
+    fn max_frames(&self, sample_rate: u32, file_len: u64, raw_frame_bytes: u64, out_frame_bytes: u64) -> u64 {
+        let by_length = u64::from(sample_rate.max(1)) * self.max_seconds;
+        let by_ratio = self.large_raw_bytes.max(file_len.saturating_mul(self.max_expansion)) / raw_frame_bytes.max(1);
+        let by_memory = self.max_output_bytes / out_frame_bytes.max(1);
+        by_length.min(by_ratio).min(by_memory)
+    }
+}
+
 /// The longest file decoded whole, in seconds.
 const MAX_DECODE_SECONDS: u64 = 4 * 3600;
+/// The most memory one whole-file decode may fill (both channels): 6 GiB is 4 hours of 48 kHz
+/// stereo as `f32`, or about 2 hours as `f64`.
+const MAX_OUTPUT_BYTES: u64 = 6 << 30;
 /// How many times its own size a large file's audio may be, decoded. Real FLAC is about 2:1,
 /// and even quiet music stays far below this; a file over it is mostly declared silence. Small
 /// files are exempt (a short silent clip is harmless, and compresses just as far).
@@ -293,9 +325,33 @@ impl FlacEncoder {
     }
 }
 
+/// A `.part` file being written; deleted when dropped unless [`PartFile::commit`] moved it into
+/// place, so no error path leaves one behind (`SEC-1`).
+struct PartFile {
+    path: std::path::PathBuf,
+    committed: bool,
+}
+
+impl PartFile {
+    /// Moves the finished file over `dest`.
+    fn commit(mut self, dest: &Path) -> Result<(), MixError> {
+        std::fs::rename(&self.path, dest)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Creates a new, uniquely named, empty `.part` file beside `path` for an encoder to write, with
 /// `create_new` (O_EXCL), so a link planted at a predictable name is never written through.
-fn reserve_part_file(path: &Path) -> Result<std::path::PathBuf, MixError> {
+fn reserve_part_file(path: &Path) -> Result<PartFile, MixError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -304,7 +360,7 @@ fn reserve_part_file(path: &Path) -> Result<std::path::PathBuf, MixError> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.{}-{n}.part", std::process::id()));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(_) => return Ok(tmp),
+            Ok(_) => return Ok(PartFile { path: tmp, committed: false }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -332,7 +388,7 @@ pub fn encode_flac_24bit_streaming(
     let tmp = reserve_part_file(path)?;
     let tmp_c = {
         use std::os::unix::ffi::OsStrExt;
-        std::ffi::CString::new(tmp.as_os_str().as_bytes()).map_err(|e| fail("path", e.to_string()))?
+        std::ffi::CString::new(tmp.path.as_os_str().as_bytes()).map_err(|e| fail("path", e.to_string()))?
     };
 
     // SAFETY: a fresh encoder, owned by `encoder` from here on.
@@ -373,7 +429,6 @@ pub fn encode_flac_24bit_streaming(
     // SAFETY: `tmp_c` is a valid C string for the call; no progress callback.
     let status = unsafe { f::FLAC__stream_encoder_init_file(enc, tmp_c.as_ptr(), None, std::ptr::null_mut()) };
     if status != f::FLAC__STREAM_ENCODER_INIT_STATUS_OK {
-        let _ = std::fs::remove_file(&tmp);
         return Err(fail("init", format!("{} (status {status})", encoder.state())));
     }
 
@@ -412,16 +467,8 @@ pub fn encode_flac_24bit_streaming(
     let finished = unsafe { f::FLAC__stream_encoder_finish(enc) } != 0;
     let finish_error = (!finished).then(|| fail("finish", encoder.state()));
     drop(encoder);
-    match result.and(finish_error.map_or(Ok(()), Err)) {
-        Ok(()) => {
-            std::fs::rename(&tmp, path)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    result.and(finish_error.map_or(Ok(()), Err))?;
+    tmp.commit(path)
 }
 
 /// Incremental frame-by-frame FLAC reader for bounded-memory streaming.
@@ -599,6 +646,78 @@ mod tests {
             Err(MixError::DspProcess("boom".into()))
         });
         assert!(failed.is_err() && !dir.join("failed.flac").exists());
+    }
+
+    /// Zeroes STREAMINFO's total-samples field ("length unknown") in a FLAC file.
+    fn forget_length(path: &Path) {
+        let mut raw = std::fs::read(path).unwrap();
+        // "fLaC", a 4-byte block header, then STREAMINFO: the 36-bit count starts in the low
+        // nibble of its byte 13.
+        raw[8 + 13] &= 0xf0;
+        raw[8 + 14..8 + 18].fill(0);
+        std::fs::write(path, raw).unwrap();
+    }
+
+    /// The expansion and memory caps apply to frames actually decoded, so a header that hides
+    /// the length (`SEC-5`) can't make a small file fill memory.
+    #[test]
+    fn decode_caps_apply_to_frames_decoded_not_only_the_header() {
+        let dir = tempfile::Builder::new().prefix("djmix-bomb-").tempdir().unwrap();
+        let path = dir.path().join("quiet.flac");
+        let n = 44_100 * 20;
+        let silence = vec![0.0_f64; n];
+        encode_flac_24bit(&path, 44_100, &silence, &silence).unwrap();
+        forget_length(&path);
+        assert_eq!(read_flac_info(&path).unwrap().total_samples, None);
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!((n as u64 * 6) / file_len > 100, "silence compresses far: {file_len} bytes");
+
+        // Unknown length still decodes in full under the real limits (it is small).
+        assert_eq!(decode_flac_stereo(&path).unwrap().left.len(), n);
+
+        // With the "large" threshold below this file's decoded size, the ratio cap trips while
+        // decoding, though the header declared nothing.
+        let ratio = DecodeLimits { large_raw_bytes: 1 << 20, ..DecodeLimits::DEFAULT };
+        let err = decode_flac_stereo_inner(&path, None, |v| v as f32, ratio).unwrap_err();
+        assert!(err.to_string().contains("far more audio"), "{err}");
+
+        // And the memory cap, on what the output would occupy.
+        let memory = DecodeLimits { max_output_bytes: 8 * 44_100, ..DecodeLimits::DEFAULT };
+        assert!(decode_flac_stereo_inner(&path, None, |v| v as f32, memory).is_err());
+        assert!(decode_flac_stereo_inner(&path, None, |v| v as f32, DecodeLimits::DEFAULT).is_ok());
+
+        // An understated length is caught the same way.
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[8 + 17] = 100;
+        std::fs::write(&path, raw).unwrap();
+        assert_eq!(read_flac_info(&path).unwrap().total_samples, Some(100));
+        assert!(decode_flac_stereo_inner(&path, None, |v| v, ratio).is_err());
+    }
+
+    #[test]
+    fn a_failed_encode_leaves_no_part_file() {
+        let dir = tempfile::Builder::new().prefix("djmix-part-").tempdir().unwrap();
+        let parts = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part"))
+                .count()
+        };
+        // Mismatched channels fail mid-encode, after the .part file was made.
+        let failed = encode_flac_24bit_streaming(&dir.path().join("bad.flac"), 44_100, Some(16), |l, r| {
+            l.extend_from_slice(&[0.0; 16]);
+            r.extend_from_slice(&[0.0; 8]);
+            Ok(false)
+        });
+        assert!(failed.is_err());
+        assert_eq!(parts(), 0, "the .part file was left behind");
+        assert!(!dir.path().join("bad.flac").exists());
+
+        // Every early return drops the reservation, which deletes it.
+        let reserved = reserve_part_file(&dir.path().join("x.flac")).unwrap();
+        assert_eq!(parts(), 1);
+        drop(reserved);
+        assert_eq!(parts(), 0);
     }
 
     #[test]
