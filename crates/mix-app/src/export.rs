@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use mix_engine::{EngineService, RenderOptions};
 use mix_stems::StemCache;
-use mix_types::CompiledMix;
+use mix_types::{CompiledMix, Ctx};
 
 /// Whether `a` and `b` name the same existing file, however each is spelled.
 pub fn is_same_file(a: &Path, b: &Path) -> bool {
@@ -37,12 +37,14 @@ pub fn resolve_export_base(
         script_path.and_then(Path::parent).filter(|p| !p.as_os_str().is_empty() && !p.starts_with(workspace_dir))
     {
         return Ok(Some(
-            mix_types::fsx::create_dir_within(script_parent, &["exports", safe_name]).map_err(|e| e.to_string())?,
+            mix_types::fsx::create_dir_within(script_parent, &["exports", safe_name])
+                .ctx(format!("creating exports/{safe_name} in {}", script_parent.display()))?,
         ));
     }
     if let Some(set_dir) = setlist_dir.filter(|p| !p.as_os_str().is_empty()) {
         return Ok(Some(
-            mix_types::fsx::create_dir_within(set_dir, &["exports", safe_name]).map_err(|e| e.to_string())?,
+            mix_types::fsx::create_dir_within(set_dir, &["exports", safe_name])
+                .ctx(format!("creating exports/{safe_name} in {}", set_dir.display()))?,
         ));
     }
     Ok(None)
@@ -88,23 +90,15 @@ pub fn export_compiled_mix(
     cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, String> {
     let flac_name = format!("{safe_name}.flac");
-    mix_engine::render_mix_to_flac(
-        mix,
-        start_sec,
-        end_sec,
-        opts,
-        stem_cache,
-        &dir.join(&flac_name),
-        on_progress,
-        cancel,
-    )
-    .map_err(|e| e.to_string())?;
+    let flac_path = dir.join(&flac_name);
+    mix_engine::render_mix_to_flac(mix, start_sec, end_sec, opts, stem_cache, &flac_path, on_progress, cancel)
+        .ctx(format!("rendering {}", flac_path.display()))?;
     if export_metadata_files {
         let cue_path = dir.join(format!("{safe_name}.cue"));
         let json_path = dir.join(format!("{safe_name} tracklist.json"));
         let txt_path = dir.join(format!("{safe_name} tracklist.txt"));
         mix_engine::export_metadata(mix, &flac_name, Some(&cue_path), Some(&json_path), Some(&txt_path))
-            .map_err(|e| e.to_string())?;
+            .ctx(format!("writing metadata in {}", dir.display()))?;
     }
     Ok(dir.to_path_buf())
 }
@@ -124,20 +118,21 @@ pub fn export_engine_script(
     cue: Option<&Path>,
     on_progress: Option<&mut dyn FnMut(f64)>,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(export_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(export_dir).ctx(format!("creating {}", export_dir.display()))?;
     let copied_mix = export_dir.join(format!("{bundle_name}.mix"));
     copy_unless_same(script, &copied_mix)?;
     match (from, to) {
         (Some(s), Some(e)) => {
-            svc.render_range(s, e, out_flac, opts).map_err(|err| err.to_string())?;
+            svc.render_range(s, e, out_flac, opts).ctx(format!("rendering {}", out_flac.display()))?;
         }
         _ => {
-            svc.render_full(out_flac, opts, on_progress).map_err(|err| err.to_string())?;
+            svc.render_full(out_flac, opts, on_progress).ctx(format!("rendering {}", out_flac.display()))?;
         }
     }
     if let Some(cue_path) = cue {
         let audio_name = out_flac.file_name().and_then(|s| s.to_str()).unwrap_or("mix.flac");
-        svc.export_metadata(audio_name, Some(cue_path), None, None).map_err(|err| err.to_string())?;
+        svc.export_metadata(audio_name, Some(cue_path), None, None)
+            .ctx(format!("writing CUE {}", cue_path.display()))?;
     }
     Ok(copied_mix)
 }

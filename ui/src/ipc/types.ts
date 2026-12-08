@@ -279,6 +279,13 @@ export interface LibraryEntry {
   stem_files?: Partial<Record<StemKind, string>> | null;
 }
 
+export interface LibraryProgress {
+  path: string;
+  stem_progress: number | null;
+  stem_stage: string | null;
+  stem_provider: string | null;
+}
+
 export interface LibrarySnapshot {
   tracks: LibraryEntry[];
   total: number;

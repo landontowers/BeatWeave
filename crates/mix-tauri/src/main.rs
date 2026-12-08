@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mix_analysis::{PeakBucket, fingerprint_file};
-use mix_app::{AppPaths, LibraryEvents, LibraryImported, LibraryOrganized, LibraryService};
+use mix_app::{AppPaths, LibraryEvents, LibraryImported, LibraryOrganized, LibraryProgress, LibraryService};
 use mix_dsl::song_edit::{self, SongPart};
 use mix_dsl::{AstPatch, DslError};
 use mix_engine::{EngineService, PreviewTransport, ProjectSnapshot, RenderOptions, TransportHandle};
@@ -50,6 +50,10 @@ struct TauriLibraryEvents {
 impl LibraryEvents for TauriLibraryEvents {
     fn library_updated(&self, snapshot: &LibrarySnapshot) {
         let _ = self.app.emit("library-updated", snapshot);
+    }
+
+    fn library_progress(&self, progress: &LibraryProgress) {
+        let _ = self.app.emit("library-progress", progress);
     }
 
     fn stems_ready(&self) {

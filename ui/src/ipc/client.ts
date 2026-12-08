@@ -10,6 +10,7 @@ import type {
   LibrarySnapshot,
   LibraryImported,
   LibraryOrganized,
+  LibraryProgress,
   OrganizeAction,
   PeakTexels,
   PlaybackCursor,
@@ -426,5 +427,9 @@ export const backendIpc = {
 
   onLibraryUpdated(cb: (snap: LibrarySnapshot) => void): Promise<UnlistenFn> {
     return listen<LibrarySnapshot>('library-updated', (e) => cb(e.payload));
+  },
+
+  onLibraryProgress(cb: (progress: LibraryProgress) => void): Promise<UnlistenFn> {
+    return listen<LibraryProgress>('library-progress', (e) => cb(e.payload));
   },
 };

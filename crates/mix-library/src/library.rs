@@ -620,8 +620,7 @@ impl LibraryIndex {
 
     pub fn snapshot(&self) -> LibrarySnapshot {
         let mut tracks: Vec<LibraryEntry> = self.entries.values().cloned().collect();
-        tracks
-            .sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()).then(a.path.cmp(&b.path)));
+        tracks.sort_by_cached_key(|e| (e.title.to_ascii_lowercase(), e.path.clone()));
 
         let mut pending = 0usize;
         let mut ready = 0usize;

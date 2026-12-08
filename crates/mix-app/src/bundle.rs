@@ -802,8 +802,10 @@ pub fn import_bundle_impl(
     }
 
     // 7. Write `.set` into `<dest>/<folder>/` and open it cleanly.
+    use mix_types::Ctx;
     let setlist_path = bundle_dir.join(format!("{safe_base}.set"));
-    mix_types::write_replace(&setlist_path, set.to_text()).map_err(|e| e.to_string())?;
+    mix_types::write_replace(&setlist_path, set.to_text()).ctx(format!("writing {}", setlist_path.display()))?;
+    v2.invalidate_caches();
     let view = open_path(v2, app, setlist_path.clone())?;
 
     Ok(BundleImported {

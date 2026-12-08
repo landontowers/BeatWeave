@@ -12,9 +12,19 @@ use mix_stems::{StemCache, StemEngine, StemSplitProgress};
 use mix_types::Relock;
 use serde::Serialize;
 
+/// Lightweight per-track progress delta emitted during stem separation (`PERF-12`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryProgress {
+    pub path: String,
+    pub stem_progress: Option<f32>,
+    pub stem_stage: Option<String>,
+    pub stem_provider: Option<String>,
+}
+
 /// UI / host event sink for [`LibraryService`] updates.
 pub trait LibraryEvents: Send + Sync {
     fn library_updated(&self, snapshot: &LibrarySnapshot);
+    fn library_progress(&self, _progress: &LibraryProgress) {}
     fn stems_ready(&self);
 }
 
@@ -104,6 +114,12 @@ impl LibraryService {
     fn emit_snapshot(&self, snap: &LibrarySnapshot) {
         if let Some(events) = self.events.relock().as_ref().cloned() {
             events.library_updated(snap);
+        }
+    }
+
+    fn emit_progress(&self, progress: &LibraryProgress) {
+        if let Some(events) = self.events.relock().as_ref().cloned() {
+            events.library_progress(progress);
         }
     }
 
@@ -218,13 +234,18 @@ impl LibraryService {
                             };
                             let should_emit = frac.is_some_and(|v| v >= 0.94) || last_emit.elapsed().as_millis() >= 200;
                             {
+                                let progress_payload = should_emit.then(|| LibraryProgress {
+                                    path: path.clone(),
+                                    stem_progress: frac,
+                                    stem_stage: Some(stage.clone()),
+                                    stem_provider: prov.map(|p| p.label().to_string()),
+                                });
                                 let mut guard = stem_worker.index.relock();
                                 guard.update_stem_progress(&path, frac, stage, prov);
-                                if should_emit {
+                                drop(guard);
+                                if let Some(progress_payload) = progress_payload {
                                     last_emit = Instant::now();
-                                    let snap = guard.snapshot();
-                                    drop(guard);
-                                    stem_worker.emit_snapshot(&snap);
+                                    stem_worker.emit_progress(&progress_payload);
                                 }
                             }
                         })

@@ -24,3 +24,25 @@ pub enum MixError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
+
+/// Attaches a lower-case action/path context (`"<what>: <error>"`) when converting errors for UI/CLI display.
+pub trait Ctx<T> {
+    fn ctx(self, what: impl std::fmt::Display) -> Result<T, String>;
+}
+
+impl<T, E: std::fmt::Display> Ctx<T> for Result<T, E> {
+    fn ctx(self, what: impl std::fmt::Display) -> Result<T, String> {
+        self.map_err(|e| format!("{what}: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctx_formats_context_and_cause() {
+        let res: Result<(), std::io::Error> = Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert_eq!(res.ctx("reading /tmp/a.set").unwrap_err(), "reading /tmp/a.set: missing");
+    }
+}

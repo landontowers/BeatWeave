@@ -8,7 +8,7 @@ pub mod tempo;
 
 pub use automation::{AutomationTrack, CurveType, Keyframe, TimelineTime};
 pub use effect::{BeatTime, EffectRampLeg, EffectStmt};
-pub use error::MixError;
+pub use error::{Ctx, MixError};
 pub use fsx::write_replace;
 pub use ir::{
     AstOrigin, BeatGrid, BusId, CompiledMix, DeckId, EqBand, FX_SETTINGS, FilterMode, FilterParam, FxDefaults,

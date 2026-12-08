@@ -44,6 +44,7 @@ class LibraryStore {
     song_folders: {},
   });
   private unlisten: (() => void) | null = null;
+  private unlistenProgress: (() => void) | null = null;
   private callbacks: LibraryCallbacks = {};
   private chosen = $state<LibrarySelection>(loadJson<LibrarySelection>(SELECTION_KEY, { kind: 'all' }));
   /** Folders shown open in the tree. */
@@ -66,6 +67,20 @@ class LibraryStore {
           this.callbacks.onUpdated?.(snap);
         });
       }
+      if (!this.unlistenProgress) {
+        this.unlistenProgress = await backendIpc.onLibraryProgress((p) => {
+          const idx = this.snapshot.tracks.findIndex((t) => t.path === p.path);
+          if (idx === -1) return;
+          const nextTracks = this.snapshot.tracks.slice();
+          nextTracks[idx] = {
+            ...nextTracks[idx],
+            stem_progress: p.stem_progress,
+            stem_stage: p.stem_stage,
+            stem_provider: p.stem_provider,
+          };
+          this.snapshot = { ...this.snapshot, tracks: nextTracks };
+        });
+      }
       this.snapshot = await backendIpc.getLibrary();
       if (this.snapshot.error) {
         this.error = this.snapshot.error;
@@ -79,6 +94,8 @@ class LibraryStore {
   disposeListener() {
     this.unlisten?.();
     this.unlisten = null;
+    this.unlistenProgress?.();
+    this.unlistenProgress = null;
   }
 
   async importPaths(paths: string[], folder: string | null = null) {

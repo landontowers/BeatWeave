@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use mix_types::Relock;
+use mix_types::{Ctx, Relock};
 
 use crate::LibrarySongs;
 use mix_library::LibraryEntry;
@@ -59,9 +59,17 @@ pub trait AppAccess {
 pub struct V2State {
     data_dir: PathBuf,
     session: Mutex<Session>,
+    /// Cached transition store and grid overrides (`PERF-14`), invalidated on writes or mtime change.
+    caches: Mutex<SetCaches>,
     /// Held by every change to a setlist or the transitions, from reading the files to writing
     /// them back, so two changes at once can't read the same file and lose one of the edits.
     edits: Mutex<()>,
+}
+
+#[derive(Default)]
+struct SetCaches {
+    store: Option<(Option<std::time::SystemTime>, TransitionStore)>,
+    grids: Option<(Option<std::time::SystemTime>, GridOverrides)>,
 }
 
 #[derive(Default)]
@@ -96,7 +104,18 @@ impl V2State {
     }
 
     pub fn with_dir(data_dir: PathBuf) -> Self {
-        V2State { data_dir, session: Mutex::new(Session::default()), edits: Mutex::new(()) }
+        V2State {
+            data_dir,
+            session: Mutex::new(Session::default()),
+            caches: Mutex::new(SetCaches::default()),
+            edits: Mutex::new(()),
+        }
+    }
+
+    pub fn invalidate_caches(&self) {
+        let mut c = self.caches.relock();
+        c.store = None;
+        c.grids = None;
     }
 
     /// One change at a time (see `edits`). A panic in an earlier change leaves nothing half
@@ -114,11 +133,35 @@ impl V2State {
     }
 
     pub fn store(&self) -> Result<TransitionStore, String> {
-        TransitionStore::open(self.transitions_dir()).map_err(|e| e.to_string())
+        let dir = self.transitions_dir();
+        let mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+        {
+            let caches = self.caches.relock();
+            if let Some((cached_mtime, store)) = &caches.store
+                && *cached_mtime == mtime
+            {
+                return Ok(store.clone());
+            }
+        }
+        let store = TransitionStore::open(&dir).ctx(format!("opening transitions in {}", dir.display()))?;
+        self.caches.relock().store = Some((mtime, store.clone()));
+        Ok(store)
     }
 
     pub fn grids(&self) -> Result<GridOverrides, String> {
-        GridOverrides::open(self.data_dir.join("song_grids.txt")).map_err(|e| e.to_string())
+        let path = self.data_dir.join("song_grids.txt");
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        {
+            let caches = self.caches.relock();
+            if let Some((cached_mtime, grids)) = &caches.grids
+                && *cached_mtime == mtime
+            {
+                return Ok(grids.clone());
+            }
+        }
+        let grids = GridOverrides::open(&path).ctx(format!("opening {}", path.display()))?;
+        self.caches.relock().grids = Some((mtime, grids.clone()));
+        Ok(grids)
     }
 
     pub fn workspace_dir(&self) -> PathBuf {
@@ -315,7 +358,7 @@ pub fn read_setlist(path: &Path) -> Result<Setlist, String> {
 }
 
 pub fn write_setlist(path: &Path, set: &Setlist) -> Result<(), String> {
-    mix_types::write_replace(path, set.to_text()).map_err(|e| e.to_string())
+    mix_types::write_replace(path, set.to_text()).ctx(format!("writing {}", path.display()))
 }
 
 /// Everything a view or an edit needs, loaded fresh.
@@ -341,8 +384,17 @@ impl Loaded {
 }
 
 fn build_view(v2: &V2State, loaded: &Loaded, path: &Path) -> Result<SetlistView, String> {
+    build_view_with(v2, loaded, path, None)
+}
+
+fn build_view_with(
+    v2: &V2State,
+    loaded: &Loaded,
+    path: &Path,
+    precompiled: Option<Result<CompiledSet, SetError>>,
+) -> Result<SetlistView, String> {
     let session = v2.session.relock();
-    let compiled = loaded.compile();
+    let compiled = precompiled.unwrap_or_else(|| loaded.compile());
     let (compiled, error) = match compiled {
         Ok(c) => (Some(c), None),
         Err(e) => (None, Some(e.to_string())),
@@ -457,11 +509,16 @@ fn live_before(v2: &V2State, app: &dyn AppAccess, path: &Path, loaded: &Loaded) 
     Some(Live { playing, set: loaded.set.clone(), compiled })
 }
 
-/// Checks a change against the playhead; returns the new mix to play.
-fn live_check(live: &Live, set: &Setlist, store: &TransitionStore, songs: &WithGrids<'_>) -> Result<String, String> {
+/// Checks a change against the playhead; returns the compiled setlist.
+fn live_check(
+    live: &Live,
+    set: &Setlist,
+    store: &TransitionStore,
+    songs: &WithGrids<'_>,
+) -> Result<CompiledSet, String> {
     let compiled = compile_setlist(set, store, songs).map_err(|e| e.to_string())?;
     check_live_edit(&live.set, &live.compiled, set, &compiled, live.playing.beat, live.playing.bpm)?;
-    Ok(compiled.script)
+    Ok(compiled)
 }
 
 pub fn compile_set_file(
@@ -540,6 +597,7 @@ pub fn setlist_import_impl(
     let mut grids = v2.grids()?;
     let into = crate::ImportInto { store: &mut store, grids: &mut grids, replace_grids: false };
     let done = crate::import_mix_file(Path::new(&mix_path), None, &mut lib.songs, &cache, &locator, into)?;
+    v2.invalidate_caches();
     let path = PathBuf::from(setlist_path);
     write_setlist(&path, &done.setlist)?;
     let view = open_path(v2, app, path)?;
@@ -664,14 +722,17 @@ pub fn setlist_edit_impl(v2: &V2State, app: &dyn AppAccess, edit: SetlistEdit) -
     let edited = std::mem::replace(&mut loaded.set, before_set);
     let live = live_before(v2, app, &path, &loaded);
     loaded.set = edited;
-    if let Some(live) = &live
+    let compiled = if let Some(live) = &live
         && loaded.set.to_text() != before
     {
-        let script = live_check(live, &loaded.set, &loaded.store, &loaded.songs())?;
-        app.publish(&live.playing, &script)?;
-    }
+        let compiled = live_check(live, &loaded.set, &loaded.store, &loaded.songs())?;
+        app.publish(&live.playing, &compiled.script)?;
+        Some(Ok(compiled))
+    } else {
+        None
+    };
     commit(v2, &path, before, &loaded)?;
-    build_view(v2, &loaded, &path)
+    build_view_with(v2, &loaded, &path, compiled)
 }
 
 #[derive(Debug, Serialize)]
@@ -736,6 +797,7 @@ pub fn setlist_fold_renders_impl(v2: &V2State, app: &dyn AppAccess) -> Result<Re
             !loaded.lib.names.contains_key(h) || is_rendered(&p.to_string_lossy())
         })
         .map_err(|e| e.to_string())?;
+        v2.invalidate_caches();
         notes.extend(clip_notes);
         if !reused {
             notes.push(format!("saved “{name}” with {clip_count} clip(s)"));
@@ -750,6 +812,7 @@ pub fn setlist_fold_renders_impl(v2: &V2State, app: &dyn AppAccess) -> Result<Re
         loaded.set.set_joint(uid, JointChoice::Transition(id)).map_err(|e| e.to_string())?;
     }
     commit(v2, &path, before, &loaded)?;
+    v2.invalidate_caches();
     let view = build_view(v2, &loaded, &path)?;
     Ok(RendersFolded { view, notes })
 }
@@ -780,10 +843,13 @@ pub fn setlist_export_impl(
     let safe = mix_engine::safe_file_name(&name, &mix_engine::safe_file_name(&loaded.set.name, "setlist"));
     let dir = mix_types::fsx::create_dir_within(path.parent().unwrap_or(Path::new(".")), &["exports", &safe])
         .map_err(|e| e.to_string())?;
+    v2.invalidate_caches();
 
     // The generated mix, compiled and rendered in memory with no temp script written to disk.
-    let mut engine = mix_engine::EngineService::new(app.cache_dir()).map_err(|e| e.to_string())?;
-    let snapshot = engine.load_text(&compiled.script, Some(&v2.workspace_dir())).map_err(|e| e.to_string())?;
+    let mut engine =
+        mix_engine::EngineService::new(app.cache_dir()).ctx(format!("opening cache {}", app.cache_dir().display()))?;
+    let snapshot =
+        engine.load_text(&compiled.script, Some(&v2.workspace_dir())).ctx("loading setlist script for export")?;
     if !snapshot.missing_tracks.is_empty() {
         let names: Vec<String> = snapshot.missing_tracks.iter().map(|m| m.path.clone()).collect();
         return Err(format!("these files can't be found, so the export would have silence: {}", names.join(", ")));
@@ -825,6 +891,7 @@ pub fn setlist_export_impl(
             &dir.join(&txt_file),
         )
         .map_err(|e| e.to_string())?;
+        v2.invalidate_caches();
         files.push(cue_file);
         files.push(txt_file);
     }
@@ -834,18 +901,21 @@ pub fn setlist_export_impl(
 fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<SetlistView, String> {
     let _one = v2.one_change();
     let path = current_path(v2)?;
-    let current = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let current = std::fs::read_to_string(&path).ctx(format!("reading {}", path.display()))?;
     let next = {
         let s = v2.session.relock();
         if undo { s.undo.last().cloned() } else { s.redo.last().cloned() }
     };
     let Some(text) = next else { return open_path(v2, app, path) };
     let mut loaded = Loaded::open(v2, app, &path)?;
-    if let Some(live) = live_before(v2, app, &path, &loaded) {
-        let set = Setlist::parse(&text).map_err(|e| e.to_string())?;
-        let script = live_check(&live, &set, &loaded.store, &loaded.songs())?;
-        app.publish(&live.playing, &script)?;
-    }
+    let precompiled = if let Some(live) = live_before(v2, app, &path, &loaded) {
+        let set = Setlist::parse(&text).ctx(format!("parsing {}", path.display()))?;
+        let compiled = live_check(&live, &set, &loaded.store, &loaded.songs())?;
+        app.publish(&live.playing, &compiled.script)?;
+        Some(Ok(compiled))
+    } else {
+        None
+    };
     {
         let mut s = v2.session.relock();
         if undo {
@@ -856,9 +926,9 @@ fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<Setlist
             s.undo.push(current);
         }
     }
-    mix_types::write_replace(&path, &text).map_err(|e| e.to_string())?;
+    mix_types::write_replace(&path, &text).ctx(format!("writing {}", path.display()))?;
     loaded.set = read_setlist(&path)?;
-    build_view(v2, &loaded, &path)
+    build_view_with(v2, &loaded, &path, precompiled)
 }
 
 pub fn setlist_undo_impl(v2: &V2State, app: &dyn AppAccess) -> Result<SetlistView, String> {
@@ -874,9 +944,9 @@ pub fn setlist_preview_impl(v2: &V2State, app: &dyn AppAccess) -> Result<String,
     let path = current_path(v2)?;
     let loaded = Loaded::open(v2, app, &path)?;
     let compiled = loaded.compile().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(v2.workspace_dir()).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(v2.workspace_dir()).ctx(format!("creating {}", v2.workspace_dir().display()))?;
     let out = preview_path(v2, &path);
-    mix_types::write_replace(&out, compiled.script).map_err(|e| e.to_string())?;
+    mix_types::write_replace(&out, compiled.script).ctx(format!("writing {}", out.display()))?;
     Ok(out.to_string_lossy().into_owned())
 }
 
@@ -894,10 +964,11 @@ pub fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usize) -> 
     let original = if j.kind == JointKind::Saved { j.transition.clone() } else { j.transition.blank() };
     let script = transition_workspace_with(&loaded.set, &compiled, joint, &original, &loaded.songs(), &media)
         .map_err(|e| e.to_string())?;
+    v2.invalidate_caches();
     let dir = v2.workspace_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).ctx(format!("creating {}", dir.display()))?;
     let workspace = dir.join("transition.mix");
-    mix_types::write_replace(&workspace, script).map_err(|e| e.to_string())?;
+    mix_types::write_replace(&workspace, script).ctx(format!("writing {}", workspace.display()))?;
     v2.session.relock().editing = Some(Editing {
         setlist: path,
         from_uid: j.from_uid,
@@ -919,11 +990,12 @@ pub fn transition_save_impl(
     let _one = v2.one_change();
     let editing = v2.session.relock().editing.clone().ok_or("no transition is being edited")?;
     let mut loaded = Loaded::open(v2, app, &editing.setlist)?;
-    let src = std::fs::read_to_string(&editing.workspace).map_err(|e| e.to_string())?;
+    let src = std::fs::read_to_string(&editing.workspace).ctx(format!("reading {}", editing.workspace.display()))?;
     let edited = with_clip_files(&loaded.store, &editing.workspace, |files| {
         read_workspace(&src, &editing.original, &loaded.set.fx, &loaded.songs(), files)
     })
     .map_err(|e| e.to_string())?;
+    v2.invalidate_caches();
     // Clips that are not library songs (rendered files, files from elsewhere) are copied into
     // the transitions' media folder, so the transition never depends on the working folder.
     // Only the library's own entries count: its lookup also finds any file analysed once, such
@@ -963,6 +1035,7 @@ pub fn transition_save_impl(
         }
     }
     .map_err(|e| e.to_string())?;
+    v2.invalidate_caches();
 
     // The joint plays what was saved: through the pair's default when it is that, else pinned.
     let before = loaded.set.to_text();
@@ -1089,10 +1162,12 @@ fn change_store_live(
     if let Some(live) = live_before(v2, app, path, &loaded) {
         let mut trial = TransitionStore::in_memory(loaded.store.all().to_vec());
         change(&mut trial).map_err(|e| e.to_string())?;
-        let script = live_check(&live, &loaded.set, &trial, &loaded.songs())?;
-        app.publish(&live.playing, &script)?;
+        let compiled = live_check(&live, &loaded.set, &trial, &loaded.songs())?;
+        app.publish(&live.playing, &compiled.script)?;
     }
-    change(&mut loaded.store).map_err(|e| e.to_string())
+    change(&mut loaded.store).map_err(|e| e.to_string())?;
+    v2.invalidate_caches();
+    Ok(())
 }
 
 pub fn transition_rename_impl(
@@ -1106,6 +1181,7 @@ pub fn transition_rename_impl(
     let mut t = store.get(&id).cloned().ok_or("no such transition")?;
     t.name = name.trim().to_string();
     store.save(t).map_err(|e| e.to_string())?;
+    v2.invalidate_caches();
     let path = current_path(v2)?;
     open_path(v2, app, path)
 }
