@@ -1321,6 +1321,27 @@ mod tests {
     use crate::parser::parse_script;
 
     #[test]
+    fn long_operator_chains_fail_cleanly_on_a_small_stack() {
+        // SEC-2: the app compiles on tokio worker threads with 2 MiB stacks.
+        let result = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let chain = format!("set {{ initial_bpm = 1{} }}", "+1".repeat(100_000));
+                let long = compile_src(&chain).map(|_| ());
+                let mixed = format!("set {{ initial_bpm = 2{} }}", "*1-0".repeat(50_000));
+                let mixed = compile_src(&mixed).map(|_| ());
+                let ok = format!("set {{ initial_bpm = 100{} }}", "+1".repeat(20));
+                (long, mixed, compile_src(&ok).map(|m| m.initial_bpm))
+            })
+            .unwrap()
+            .join()
+            .expect("no stack overflow");
+        assert!(matches!(result.0, Err(DslError::Parse { .. })), "{:?}", result.0);
+        assert!(matches!(result.1, Err(DslError::Parse { .. })), "{:?}", result.1);
+        assert_eq!(result.2, Ok(120.0));
+    }
+
+    #[test]
     fn compiles_templates_presets_tempo_ramps_and_automations() {
         let src = r#"
             set { sample_rate = 48000 initial_bpm = 124.0 }

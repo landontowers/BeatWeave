@@ -4,7 +4,7 @@ use crate::lexer::{Span, Token, TokenKind, tokenize};
 
 pub fn parse_script(src: &str) -> Result<MixScript, DslError> {
     let tokens = tokenize(src)?;
-    let mut p = Parser { src, tokens, pos: 0, next_id: 1, depth: 0 };
+    let mut p = Parser { src, tokens, pos: 0, next_id: 1, depth: 0, in_expr: false, operators: 0 };
     p.parse_mix_script()
 }
 
@@ -24,10 +24,18 @@ struct Parser<'a> {
     /// How deeply expressions and blocks nest here: capped, so a crafted file fails to parse
     /// instead of overflowing the stack (which aborts the app).
     depth: u32,
+    /// Whether an expression is being parsed (so a parenthesized one counts towards it).
+    in_expr: bool,
+    /// Binary operators in the expression being parsed. `1 + 1 + ...` is parsed in a loop, but
+    /// it builds a tree as deep as it is long, and evaluating or dropping that tree recurses.
+    operators: u32,
 }
 
 /// Nesting deeper than this (parentheses, signs, `at` blocks) is refused.
 const MAX_NESTING: u32 = 64;
+/// One expression may hold at most this many binary operators: with [`MAX_NESTING`] signs and
+/// parentheses its tree stays shallow enough to evaluate and drop on a small thread stack.
+const MAX_OPERATORS: u32 = 128;
 
 impl Parser<'_> {
     /// Runs `f` one level deeper, refusing to go past [`MAX_NESTING`].
@@ -519,8 +527,34 @@ impl Parser<'_> {
     }
 
     fn parse_expr(&mut self) -> Result<Spanned<Expr>, DslError> {
+        if self.in_expr {
+            return self.parse_sum();
+        }
+        self.in_expr = true;
+        self.operators = 0;
+        let result = self.parse_sum();
+        self.in_expr = false;
+        result
+    }
+
+    /// Counts one binary operator against [`MAX_OPERATORS`].
+    fn count_operator(&mut self) -> Result<(), DslError> {
+        self.operators += 1;
+        if self.operators > MAX_OPERATORS {
+            let span = self.peek().span;
+            return Err(DslError::Parse {
+                start: span.start,
+                end: span.end,
+                msg: format!("an expression may have at most {MAX_OPERATORS} operators"),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_sum(&mut self) -> Result<Spanned<Expr>, DslError> {
         let mut lhs = self.parse_term()?;
         while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            self.count_operator()?;
             let op = match self.bump().kind {
                 TokenKind::Plus => BinOp::Add,
                 TokenKind::Minus => BinOp::Sub,
@@ -536,6 +570,7 @@ impl Parser<'_> {
     fn parse_term(&mut self) -> Result<Spanned<Expr>, DslError> {
         let mut lhs = self.parse_unary()?;
         while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash) {
+            self.count_operator()?;
             let op = match self.bump().kind {
                 TokenKind::Star => BinOp::Mul,
                 TokenKind::Slash => BinOp::Div,
