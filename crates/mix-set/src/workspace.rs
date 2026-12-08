@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use mix_dsl::ast::TopItem;
 use mix_dsl::song_edit::{SongMove, delete_statements, move_songs};
 use mix_dsl::{compile_script, parse_script};
-use mix_types::TrackPlacement;
+use mix_types::{StemKind, TrackPlacement};
 
 use crate::SetError;
 use crate::compile::{ClipAudio, CompiledSet, SongSource, clip_decks, clip_play, clip_source, lane_effect, track_id};
@@ -23,7 +23,7 @@ use crate::grids::GridOverride;
 use crate::import::{FoundSong, clip_from_placement, import_with_clips, is_rendered};
 use crate::setlist::Setlist;
 use crate::text::{self, fmt_beats, quote};
-use crate::transition::{Clip, Keep, Side, TempoCurve, Transition};
+use crate::transition::{Clip, Keep, Lane, Side, TempoCurve, Transition};
 
 /// How the working file's clips find their audio.
 pub struct ClipFiles<'a> {
@@ -566,6 +566,7 @@ pub fn read_workspace(
                 || setlist_fx.iter().find(|(sk, _)| sk == k).is_none_or(|(_, sv)| !same_setting(sv, v))
         })
         .collect();
+    take_stem_lanes(&mut t, original);
     // A kept copy is named by its fingerprint: keep the name the clip was saved under.
     for c in &mut t.clips {
         if let Some(was) = original.clips.iter().find(|o| o.hash == c.hash) {
@@ -585,6 +586,40 @@ pub fn read_workspace(
         }
     }
     Ok(EditedTransition { transition: t, grids: imported.grids, notes: imported.notes, moved, clip_files, tempos })
+}
+
+/// Moves the song effects that set a stem's level (`set stem.vocals ...`, as the working file
+/// writes a stem lane's `fader`, or the `vocals` alias) back into stem lanes, so the lanes
+/// survive the editor: read as plain effects, they would lose their place in the stem rows.
+/// Lanes keep the order `original` had them in; new ones follow.
+fn take_stem_lanes(t: &mut Transition, original: &Transition) {
+    let stem_of = |stmt: &str| -> Option<(StemKind, String)> {
+        let mut words = stmt.splitn(3, char::is_whitespace);
+        let (verb, param, rest) = (words.next()?, words.next()?, words.next()?);
+        if !matches!(verb, "set" | "ramp" | "point") {
+            return None;
+        }
+        let name = param.strip_prefix("stem.").unwrap_or(param);
+        let stem = StemKind::ALL.into_iter().find(|s| s.as_str() == name)?;
+        Some((stem, format!("{verb} fader {rest}")))
+    };
+    let mut lanes: Vec<Lane> = Vec::new();
+    for side in [Side::From, Side::To] {
+        let effects = if side == Side::From { &mut t.from_effects } else { &mut t.to_effects };
+        effects.retain(|e| match stem_of(e) {
+            Some((stem, fader)) => {
+                match lanes.iter_mut().find(|l| l.side == side && l.stem == stem) {
+                    Some(l) => l.effects.push(fader),
+                    None => lanes.push(Lane { side, stem, effects: vec![fader] }),
+                }
+                false
+            }
+            None => true,
+        });
+    }
+    let rank = |l: &Lane| original.stems.iter().position(|o| o.side == l.side && o.stem == l.stem);
+    lanes.sort_by_key(|l| rank(l).unwrap_or(usize::MAX));
+    t.stems.extend(lanes);
 }
 
 /// Whether two effect settings' values are the same: as numbers when both are (`1` and `1.0`
@@ -638,8 +673,8 @@ mod tests {
 
     fn round_trip(files: &ClipFiles) {
         let songs = library();
+        // With its stem lane: it comes back as a lane, not as a `stem.vocals` effect.
         let mut saved = sample("tr_ab", "a", "b");
-        saved.stems.clear();
         saved.entry = -2.0;
         saved.from.downbeat_sec = 0.5;
         saved.to.downbeat_sec = 0.5;
@@ -928,6 +963,18 @@ mod tests {
     fn every_kind_of_transition_survives_the_editor_matrix() {
         use crate::transition::{TempoChange, TempoCurve};
 
+        /// What else a case's transition or setlist has.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Extra {
+            None,
+            /// The sample's stem lane (CORE-14).
+            Stems,
+            /// The setlist's `fx` has the transition's own `riser_style = 1` (CORE-12).
+            SetlistFxSame,
+            /// A `#` comment inside a multi-line effect in the working file (CORE-5).
+            CommentInEffect,
+        }
+
         #[derive(Clone, Debug)]
         struct Case {
             label: &'static str,
@@ -936,7 +983,7 @@ mod tests {
             entry: f64,
             master_bpm: Option<f64>,
             tempo: TempoChange,
-            with_stems: bool,
+            extra: Extra,
         }
 
         let cases = [
@@ -947,7 +994,7 @@ mod tests {
                 entry: 0.0,
                 master_bpm: None,
                 tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
-                with_stems: false,
+                extra: Extra::None,
             },
             Case {
                 label: "differing_bpms",
@@ -956,7 +1003,7 @@ mod tests {
                 entry: 0.0,
                 master_bpm: None,
                 tempo: TempoChange { start: 4.0, end: 12.0, curve: TempoCurve::SCurve },
-                with_stems: false,
+                extra: Extra::None,
             },
             Case {
                 label: "tempo_cut",
@@ -965,7 +1012,7 @@ mod tests {
                 entry: -4.0,
                 master_bpm: None,
                 tempo: TempoChange { start: 8.0, end: 8.0, curve: TempoCurve::SCurve },
-                with_stems: false,
+                extra: Extra::None,
             },
             Case {
                 label: "linear_ramp_same_bpm",
@@ -974,7 +1021,7 @@ mod tests {
                 entry: 0.0,
                 master_bpm: None,
                 tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::Linear },
-                with_stems: false,
+                extra: Extra::None,
             },
             Case {
                 label: "master_bpm_and_offset",
@@ -983,7 +1030,7 @@ mod tests {
                 entry: -6.0,
                 master_bpm: Some(126.0),
                 tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
-                with_stems: false,
+                extra: Extra::None,
             },
             Case {
                 label: "with_stems",
@@ -992,7 +1039,25 @@ mod tests {
                 entry: 0.0,
                 master_bpm: None,
                 tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
-                with_stems: true,
+                extra: Extra::Stems,
+            },
+            Case {
+                label: "fx_same_as_setlist",
+                bpm: (120.0, 124.0),
+                downbeat: 0.5,
+                entry: 0.0,
+                master_bpm: None,
+                tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
+                extra: Extra::SetlistFxSame,
+            },
+            Case {
+                label: "comment_in_effect",
+                bpm: (120.0, 120.0),
+                downbeat: 0.5,
+                entry: 0.0,
+                master_bpm: None,
+                tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
+                extra: Extra::CommentInEffect,
             },
         ];
 
@@ -1011,7 +1076,7 @@ mod tests {
                 saved.to.downbeat_sec = case.downbeat;
                 saved.entry = case.entry;
                 saved.tempo = case.tempo.clone();
-                if !case.with_stems {
+                if case.extra != Extra::Stems {
                     saved.stems.clear();
                 }
 
@@ -1019,10 +1084,19 @@ mod tests {
                 set.master_bpm = case.master_bpm;
                 set.insert(0, "a", "a.flac");
                 set.insert(1, "b", "b.flac");
+                if case.extra == Extra::SetlistFxSame {
+                    set.fx.push(("riser_style".into(), "1".into()));
+                }
 
                 let store = TransitionStore::in_memory(vec![saved.clone()]);
                 let compiled_before = compile_setlist(&set, &store, &songs).unwrap();
-                let src = transition_workspace(&set, &compiled_before, 0, &songs, files.media).unwrap();
+                let mut src = transition_workspace(&set, &compiled_before, 0, &songs, files.media).unwrap();
+                if case.extra == Extra::CommentInEffect {
+                    let commented =
+                        src.replace("    ramp fader from 100%", "    ramp fader # fade A out\n      from 100%");
+                    assert_ne!(commented, src, "{}: no ramp to comment", case.label);
+                    src = commented;
+                }
                 let back = read_workspace(&src, &saved, &set.fx, &songs, files).unwrap();
                 assert!(
                     Transition::parse(&back.transition.to_text()).is_ok(),
@@ -1030,8 +1104,7 @@ mod tests {
                     case.label
                 );
 
-                // Compare compiled automations & placements rather than text so CORE-14 stem
-                // normalization (`stem to vocals` -> `set stem.vocals`) stays verified.
+                // The compiled set plays the same, and the transition reads back the same.
                 let store_after = TransitionStore::in_memory(vec![back.transition.clone()]);
                 let compiled_after = compile_setlist(&set, &store_after, &songs).unwrap();
                 let mix_before =
@@ -1042,15 +1115,13 @@ mod tests {
                         .unwrap();
                 assert_eq!(mix_before.placements.len(), mix_after.placements.len(), "{}", case.label);
                 assert_eq!(mix_before.automations.len(), mix_after.automations.len(), "{}", case.label);
-                if !case.with_stems {
-                    assert!(
-                        back.transition.same_as(&saved),
-                        "{}: round-trip drift:\n{}\n---\n{}",
-                        case.label,
-                        back.transition.to_text(),
-                        saved.to_text()
-                    );
-                }
+                assert!(
+                    back.transition.same_as(&saved),
+                    "{}: round-trip drift:\n{}\n---\n{}",
+                    case.label,
+                    back.transition.to_text(),
+                    saved.to_text()
+                );
             }
         });
     }
