@@ -1,0 +1,18 @@
+[package]
+name = "mix-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mix-types = { path = "../mix-types" }
+mix-analysis = { path = "../mix-analysis" }
+mix-stems = { path = "../mix-stems" }
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

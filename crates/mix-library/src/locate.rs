@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use mix_analysis::fingerprint_file;
 use serde::Deserialize;
 
+/// Thread-safe callback resolving a missing track path and optional content hash.
+pub type ResolverFn = std::sync::Arc<dyn Fn(&Path, Option<&str>) -> Option<PathBuf> + Send + Sync>;
+
 /// The files the app's library knows, read from its saved index.
 #[derive(Debug, Default)]
 pub struct TrackLocator {
@@ -31,14 +34,25 @@ impl TrackLocator {
     /// Reads the library index at `cache_dir/library/index.json` and uses `cache_dir/stems` for
     /// stems. A missing or unreadable index means an empty library.
     pub fn from_cache_dir(cache_dir: &Path) -> Self {
-        let files = std::fs::read(cache_dir.join("library").join("index.json"))
+        Self::from_index_and_stems(&cache_dir.join("library").join("index.json"), cache_dir.join("stems"))
+    }
+
+    /// Reads the library index at `index_path` and uses `stems_root` for stems.
+    pub fn from_index_and_stems(index_path: &Path, stems_root: PathBuf) -> Self {
+        let files = std::fs::read(index_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<IndexEntry>>(&bytes).ok())
             .unwrap_or_default()
             .into_iter()
             .map(|e| (PathBuf::from(e.path), e.content_hash))
             .collect();
-        Self { files, stems_root: Some(cache_dir.join("stems")) }
+        Self { files, stems_root: Some(stems_root) }
+    }
+
+    /// Turns this locator into a closure suitable for `mix_engine::EngineService::set_locator`.
+    pub fn into_resolver(self) -> ResolverFn {
+        let loc = std::sync::Arc::new(self);
+        std::sync::Arc::new(move |wanted, hash| loc.locate(wanted, hash))
     }
 
     pub fn new(files: Vec<(PathBuf, Option<String>)>, stems_root: Option<PathBuf>) -> Self {

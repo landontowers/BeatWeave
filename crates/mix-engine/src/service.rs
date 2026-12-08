@@ -8,7 +8,6 @@ use mix_stems::StemCache;
 use mix_types::{CompiledMix, MixError, Relock, TrackAsset};
 use serde::{Deserialize, Serialize};
 
-use crate::locate::TrackLocator;
 use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
 use crate::renderer::{
@@ -58,6 +57,9 @@ pub struct MissingTrack {
 /// How far ahead of the playhead live playback decodes songs in the background.
 pub const PREFETCH_LOOKAHEAD_SEC: f64 = 90.0;
 
+/// Callback locating a missing audio file `(wanted_path, content_hash) -> Option<PathBuf>`.
+pub type TrackLocatorFn = Arc<dyn Fn(&Path, Option<&str>) -> Option<PathBuf> + Send + Sync>;
+
 /// Transport-agnostic backend service API used by `mix-cli` and the future Tauri GUI.
 pub struct EngineService {
     cache: AnalysisCache,
@@ -72,7 +74,7 @@ pub struct EngineService {
     generation: u64,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
     live_stems: Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>,
-    cache_dir: PathBuf,
+    locator: Option<TrackLocatorFn>,
     missing_tracks: Vec<MissingTrack>,
     relocated_tracks: Vec<String>,
     on_stem_failure: Option<StemFailureHook>,
@@ -80,6 +82,10 @@ pub struct EngineService {
 
 impl EngineService {
     pub fn new(cache_dir: PathBuf) -> Result<Self, MixError> {
+        Self::with_locator(cache_dir, None)
+    }
+
+    pub fn with_locator(cache_dir: PathBuf, locator: Option<TrackLocatorFn>) -> Result<Self, MixError> {
         let stem_cache = StemCache::new(cache_dir.clone()).map_err(|e| MixError::DspInit(e.to_string()))?;
         Ok(Self {
             cache: AnalysisCache::new(cache_dir.clone())?,
@@ -94,7 +100,7 @@ impl EngineService {
             generation: 0,
             live_mix: Arc::new(std::sync::RwLock::new((0, CompiledMix::default()))),
             live_stems: Arc::new(std::sync::RwLock::new((0, HashMap::new()))),
-            cache_dir,
+            locator,
             missing_tracks: Vec::new(),
             relocated_tracks: Vec::new(),
             on_stem_failure: None,
@@ -106,6 +112,10 @@ impl EngineService {
     /// possible, never on an audio thread.
     pub fn set_stem_failure_hook(&mut self, hook: StemFailureHook) {
         self.on_stem_failure = Some(hook);
+    }
+
+    pub fn set_locator(&mut self, locator: Option<TrackLocatorFn>) {
+        self.locator = locator;
     }
 
     /// Clears all cached track analysis entries (beatmarkers, BPM, peaks, metadata).
@@ -473,14 +483,13 @@ impl EngineService {
 
         // Pre-analyze each track's file: at its path, or else wherever the library has it.
         let mut assets: HashMap<String, TrackAsset> = HashMap::new();
-        let mut locator: Option<TrackLocator> = None;
         let mut missing_tracks = Vec::new();
         let mut relocated_tracks = Vec::new();
         let base_dir = base_dir.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
 
         for item in &ast.items {
             if let mix_dsl::ast::TopItem::Track(t) = &item.node {
-                let resolved = match resolve_track(t, &base_dir, &mut locator, &self.cache_dir) {
+                let resolved = match resolve_track(t, &base_dir, self.locator.as_deref()) {
                     Resolved::Here(path) => Some(path),
                     Resolved::Moved(path) => {
                         relocated_tracks.push(t.id.clone());
@@ -555,13 +564,11 @@ enum Resolved {
     Missing,
 }
 
-/// Finds track `t` of a script in `base_dir`: at its path, or else wherever the library has it.
-fn resolve_track(
-    t: &mix_dsl::ast::TrackDecl,
-    base_dir: &Path,
-    locator: &mut Option<TrackLocator>,
-    cache_dir: &Path,
-) -> Resolved {
+/// Finds track `t` of a script in `base_dir`: at its path, or else via `locator`.
+fn resolve_track<F>(t: &mix_dsl::ast::TrackDecl, base_dir: &Path, locator: Option<&F>) -> Resolved
+where
+    F: Fn(&Path, Option<&str>) -> Option<PathBuf> + ?Sized,
+{
     let candidate = Path::new(&t.path);
     let resolved = if candidate.is_absolute() { candidate.to_path_buf() } else { base_dir.join(candidate) };
     if resolved.is_file() {
@@ -571,26 +578,32 @@ fn resolve_track(
         mix_dsl::ast::Expr::StringLit(h) => Some(h.as_str()),
         _ => None,
     });
-    match locator.get_or_insert_with(|| TrackLocator::from_cache_dir(cache_dir)).locate(&resolved, hash) {
+    match locator.and_then(|locate| locate(&resolved, hash)) {
         Some(found) => Resolved::Moved(found),
         None => Resolved::Missing,
     }
 }
 
+type LocatorFnPtr = fn(&Path, Option<&str>) -> Option<PathBuf>;
+
 /// Analyses the songs of script `text` (in `script_path`) that have no analysis yet, so that
 /// loading or compiling it afterwards only reads the cache.
-///
-/// Analysing a song takes seconds, so run this *before* taking the engine's lock: a compile does
-/// the same analysis itself, but holding the lock (playback, the timeline and every edit wait).
-/// Does nothing for a script that does not parse; the compile reports that.
 pub fn warm_analysis(cache_dir: &Path, script_path: Option<&Path>, text: &str) {
+    let none: Option<&LocatorFnPtr> = None;
+    warm_analysis_with(cache_dir, none, script_path, text);
+}
+
+/// Like [`warm_analysis`], using `locator` to find relocated library songs before compiling.
+pub fn warm_analysis_with<F>(cache_dir: &Path, locator: Option<&F>, script_path: Option<&Path>, text: &str)
+where
+    F: Fn(&Path, Option<&str>) -> Option<PathBuf> + ?Sized,
+{
     let Ok(ast) = parse_script(text) else { return };
     let Ok(cache) = AnalysisCache::new(cache_dir.to_path_buf()) else { return };
     let base_dir = script_path.and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    let mut locator = None;
     for item in &ast.items {
         if let mix_dsl::ast::TopItem::Track(t) = &item.node
-            && let Resolved::Here(path) | Resolved::Moved(path) = resolve_track(t, &base_dir, &mut locator, cache_dir)
+            && let Resolved::Here(path) | Resolved::Moved(path) = resolve_track(t, &base_dir, locator)
         {
             let _ = cache.load_or_analyze_meta(t.id.clone(), &path);
         }

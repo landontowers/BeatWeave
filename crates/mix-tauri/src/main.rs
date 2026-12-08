@@ -2,23 +2,19 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
 
 use mix_analysis::{PeakBucket, fingerprint_file};
+use mix_app::{AppPaths, LibraryEvents, LibraryImported, LibraryOrganized, LibraryService};
 use mix_dsl::song_edit::{self, SongPart};
 use mix_dsl::{AstPatch, DslError};
-use mix_engine::{
-    EngineService, ImportReport, LibraryIndex, LibrarySnapshot, OrganizeAction, PreviewTransport, ProjectSnapshot,
-    RenderOptions, TransportHandle,
-};
-use mix_stems::{StemCache, StemEngine, StemSplitProgress};
+use mix_engine::{EngineService, PreviewTransport, ProjectSnapshot, RenderOptions, TransportHandle};
+use mix_library::{LibrarySnapshot, OrganizeAction, default_cache_dir};
+use mix_stems::StemCache;
 use mix_types::{CompiledMix, Relock, StemKind, TrackPlacement};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
-mod bundle;
 mod v2;
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -46,323 +42,20 @@ async fn spawn_command<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(move || catch_command(work)).await.map_err(|e| e.to_string())?
 }
 
-struct LibraryWorker {
-    cache_dir: PathBuf,
-    index: Mutex<LibraryIndex>,
-    persist_gen: Mutex<u64>,
-    wake: Condvar,
-    stem_wake: Condvar,
-    app: Mutex<Option<tauri::AppHandle>>,
-    engine: Mutex<Option<Arc<Mutex<EngineService>>>>,
+struct TauriLibraryEvents {
+    app: tauri::AppHandle,
+    engine: Arc<Mutex<EngineService>>,
 }
 
-impl LibraryWorker {
-    fn new(cache_dir: PathBuf, index_path: PathBuf) -> Result<Arc<Self>, String> {
-        let cache = mix_analysis::AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
-        let stem_cache = StemCache::new(cache_dir.clone()).ok();
-        let index =
-            LibraryIndex::load_or_new_with_stems(index_path, &cache, stem_cache.as_ref()).with_deferred_writes();
-        Ok(Arc::new(Self {
-            cache_dir,
-            index: Mutex::new(index),
-            persist_gen: Mutex::new(0),
-            wake: Condvar::new(),
-            stem_wake: Condvar::new(),
-            app: Mutex::new(None),
-            engine: Mutex::new(None),
-        }))
+impl LibraryEvents for TauriLibraryEvents {
+    fn library_updated(&self, snapshot: &LibrarySnapshot) {
+        let _ = self.app.emit("library-updated", snapshot);
     }
 
-    /// Writes serialized `index.json` / `organization.json` bytes outside `self.index` so
-    /// readers never block on disk I/O, while serialising writers by generation.
-    fn flush_writes(&self, pending: mix_engine::PendingLibraryWrite) {
-        if pending.is_empty() {
-            return;
-        }
-        let mut last_gen = self.persist_gen.relock();
-        if pending.generation <= *last_gen {
-            return;
-        }
-        *last_gen = pending.generation;
-        let err = pending.flush().err();
-        let snap_after = if let Some(ref msg) = err {
-            eprintln!("library persistence error: {msg}");
-            let mut guard = self.index.relock();
-            guard.set_persist_error(err);
-            Some(guard.snapshot())
-        } else {
-            self.index.relock().set_persist_error(None);
-            None
-        };
-        if let Some(snap) = snap_after {
-            self.emit_snapshot(&snap);
-        }
-    }
-
-    fn attach_engine(&self, engine: Arc<Mutex<EngineService>>) {
-        *self.engine.relock() = Some(engine);
-    }
-
-    /// Marks a song's stems failed when playback finds its stem cache unreadable (`AUD-20`).
-    fn stem_failure_hook(self: &Arc<Self>) -> mix_engine::StemFailureHook {
-        let worker = Arc::downgrade(self);
-        Arc::new(move |path: &Path, err: &str| {
-            let Some(worker) = worker.upgrade() else { return };
-            let (snap, pending) = {
-                let mut guard = worker.index.relock();
-                guard.mark_stem_failed(&path.to_string_lossy(), format!("stem cache unreadable: {err}"));
-                (guard.snapshot(), guard.take_pending_writes())
-            };
-            worker.flush_writes(pending);
-            worker.emit_snapshot(&snap);
-        })
-    }
-
-    /// Lets the engine pick up stems that just became ready.
-    fn refresh_engine_stems(&self) {
-        let engine = self.engine.relock().clone();
-        if let Some(engine) = engine
-            && let Err(e) = engine.relock().refresh_stems()
-        {
+    fn stems_ready(&self) {
+        if let Err(e) = self.engine.relock().refresh_stems() {
             eprintln!("warning: refreshing stems failed: {e}");
         }
-    }
-
-    fn emit_snapshot(&self, snap: &LibrarySnapshot) {
-        if let Some(app) = self.app.relock().as_ref() {
-            let _ = app.emit("library-updated", snap);
-        }
-    }
-
-    /// Tells the UI the engine's project changed without it asking (a playing setlist edited).
-    fn emit_project(&self, snap: &ProjectSnapshot) {
-        if let Some(app) = self.app.relock().as_ref() {
-            let _ = app.emit("project-updated", snap);
-        }
-    }
-
-    fn start(self: &Arc<Self>, app_handle: tauri::AppHandle) -> Result<(), String> {
-        *self.app.relock() = Some(app_handle);
-        // Each analysis is single-threaded, so several run side by side. Half the cores, at most
-        // four: an analysis peaks near 2 GB of memory, and playback needs CPU headroom.
-        let analyzers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
-        for n in 0..analyzers {
-            let worker = Arc::clone(self);
-            std::thread::Builder::new()
-                .name(format!("mix-library-analyzer-{n}"))
-                .spawn(move || {
-                    let Ok(cache) = mix_analysis::AnalysisCache::new(worker.cache_dir.clone()) else {
-                        return;
-                    };
-                    loop {
-                        let (path, active_snap) = {
-                            let mut guard = worker.index.relock();
-                            let next = loop {
-                                if let Some(p) = guard.next_pending() {
-                                    break p;
-                                }
-                                guard = worker.wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
-                            };
-                            (next, guard.snapshot())
-                        };
-                        worker.emit_snapshot(&active_snap);
-
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cache.load_or_analyze("library".into(), Path::new(&path))
-                        }));
-                        let (done_snap, pending) = {
-                            let mut guard = worker.index.relock();
-                            match result {
-                                Ok(Ok(analyzed)) => guard.mark_ready(&path, &analyzed),
-                                Ok(Err(e)) => guard.mark_failed(&path, e.to_string()),
-                                Err(_) => guard.mark_failed(&path, "Track analysis panicked".into()),
-                            }
-                            (guard.snapshot(), guard.take_pending_writes())
-                        };
-                        worker.flush_writes(pending);
-                        worker.emit_snapshot(&done_snap);
-                    }
-                })
-                .map_err(|e| format!("failed to spawn library analyzer thread {n}: {e}"))?;
-        }
-
-        let stem_worker = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("mix-stem-splitter".into())
-            .spawn(move || {
-                let Ok(stem_cache) = StemCache::new(stem_worker.cache_dir.clone()) else {
-                    return;
-                };
-                let stem_engine = StemEngine::new(stem_worker.cache_dir.clone());
-                loop {
-                    let (path, hash, start_snap) = {
-                        let mut guard = stem_worker.index.relock();
-                        let next = loop {
-                            if let Some(pair) = guard.next_stem_pending() {
-                                break pair;
-                            }
-                            guard =
-                                stem_worker.stem_wake.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
-                        };
-                        (next.0, next.1, guard.snapshot())
-                    };
-                    stem_worker.emit_snapshot(&start_snap);
-
-                    let mut last_emit = Instant::now();
-                    // A panic in the GPU stack must fail this one job, not stop the splitter.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        stem_cache.split_and_cache(&stem_engine, Path::new(&path), &hash, |prog| {
-                            let (frac, stage, prov) = match prog {
-                                StemSplitProgress::DownloadingModel { downloaded_bytes, total_bytes } => {
-                                    let p = total_bytes
-                                        .filter(|&t| t > 0)
-                                        .map(|t| (downloaded_bytes as f32 / t as f32) * 0.2);
-                                    let mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
-                                    (p, format!("Downloading HTDemucs ({mb:.0} MB)…"), None)
-                                }
-                                StemSplitProgress::LoadingModel { provider } => {
-                                    (Some(0.05), format!("Loading {}…", provider.label()), Some(provider))
-                                }
-                                StemSplitProgress::WarmingShaders { provider } => (
-                                    Some(0.1),
-                                    format!("Compiling {} shaders (first run)…", provider.label()),
-                                    Some(provider),
-                                ),
-                                StemSplitProgress::Separating { completed_chunks, total_chunks, provider } => {
-                                    let p = 0.1 + 0.8 * (completed_chunks as f32 / total_chunks.max(1) as f32);
-                                    (
-                                        Some(p),
-                                        format!(
-                                            "Separating {}/{} ({})",
-                                            completed_chunks,
-                                            total_chunks,
-                                            provider.label()
-                                        ),
-                                        Some(provider),
-                                    )
-                                }
-                                StemSplitProgress::EncodingStems => {
-                                    (Some(0.95), "Encoding 24-bit stem FLACs…".into(), None)
-                                }
-                            };
-                            let should_emit = frac.is_some_and(|v| v >= 0.94) || last_emit.elapsed().as_millis() >= 200;
-                            {
-                                let mut guard = stem_worker.index.relock();
-                                guard.update_stem_progress(&path, frac, stage, prov);
-                                if should_emit {
-                                    last_emit = Instant::now();
-                                    let snap = guard.snapshot();
-                                    drop(guard);
-                                    stem_worker.emit_snapshot(&snap);
-                                }
-                            }
-                        })
-                    }));
-                    let result = match result {
-                        Ok(r) => r.map_err(|e| e.to_string()),
-                        Err(_) => Err("Stem split panicked".to_string()),
-                    };
-
-                    let (done_snap, pending) = {
-                        let mut guard = stem_worker.index.relock();
-                        match &result {
-                            Ok(cached) => guard.mark_stem_ready(&path, cached),
-                            Err(e) => guard.mark_stem_failed(&path, e.clone()),
-                        }
-                        (guard.snapshot(), guard.take_pending_writes())
-                    };
-                    stem_worker.flush_writes(pending);
-                    if result.is_ok() {
-                        stem_worker.refresh_engine_stems();
-                    }
-                    stem_worker.emit_snapshot(&done_snap);
-                }
-            })
-            .map_err(|e| format!("failed to spawn stem splitter thread: {e}"))?;
-        Ok(())
-    }
-
-    fn snapshot(&self) -> Result<LibrarySnapshot, String> {
-        let guard = self.index.relock();
-        Ok(guard.snapshot())
-    }
-
-    fn import_paths(&self, inputs: &[PathBuf], folder: Option<&str>) -> Result<LibraryImported, String> {
-        let cache = mix_analysis::AnalysisCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
-        // Walk, fingerprint and read the files without the lock: a big folder takes a while, and
-        // the library, the analysers and the setlist commands all wait on the lock.
-        let skip = self.index.relock().imported_paths();
-        let scan = mix_engine::ImportScan::read(&cache, inputs, &skip);
-        let stem_cache = StemCache::new(self.cache_dir.clone()).ok();
-        let (report, snap, pending) = {
-            let mut guard = self.index.relock();
-            let report = guard.merge_import(scan, folder);
-            if let Some(sc) = &stem_cache {
-                guard.sync_stem_cache(sc);
-            }
-            (report, guard.snapshot(), guard.take_pending_writes())
-        };
-        self.flush_writes(pending);
-        if report.queued > 0 {
-            self.wake.notify_all();
-        }
-        self.emit_snapshot(&snap);
-        Ok(LibraryImported { snapshot: snap, report })
-    }
-
-    fn organize(&self, action: OrganizeAction) -> Result<LibraryOrganized, String> {
-        let (id, snap, pending) = {
-            let mut guard = self.index.relock();
-            let id = guard.organize(action)?;
-            (id, guard.snapshot(), guard.take_pending_writes())
-        };
-        self.flush_writes(pending);
-        self.emit_snapshot(&snap);
-        Ok(LibraryOrganized { snapshot: snap, id })
-    }
-
-    fn remove_track(&self, path: &str) -> Result<LibrarySnapshot, String> {
-        let (snap, pending) = {
-            let mut guard = self.index.relock();
-            guard.remove_track(path);
-            (guard.snapshot(), guard.take_pending_writes())
-        };
-        self.flush_writes(pending);
-        self.emit_snapshot(&snap);
-        Ok(snap)
-    }
-
-    fn refresh_after_cache_clear(&self) {
-        if let Ok(cache) = mix_analysis::AnalysisCache::new(self.cache_dir.clone()) {
-            let (queued, snap, pending) = {
-                let mut guard = self.index.relock();
-                let queued = guard.refresh_cache_status(&cache);
-                (queued, guard.snapshot(), guard.take_pending_writes())
-            };
-            self.flush_writes(pending);
-            if queued > 0 {
-                self.wake.notify_all();
-            }
-            self.emit_snapshot(&snap);
-        }
-    }
-
-    fn request_stem_split(&self, path: &str) -> Result<LibrarySnapshot, String> {
-        let cache = mix_analysis::AnalysisCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
-        let stem_cache = StemCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
-        let (entry, snap, pending) = {
-            let mut guard = self.index.relock();
-            let entry = guard.request_stem_split(Path::new(path), &cache, &stem_cache)?;
-            (entry, guard.snapshot(), guard.take_pending_writes())
-        };
-        self.flush_writes(pending);
-        if entry.stem_status == mix_engine::StemStatus::Ready {
-            self.refresh_engine_stems();
-        } else {
-            self.stem_wake.notify_all();
-        }
-        self.emit_snapshot(&snap);
-        Ok(snap)
     }
 }
 
@@ -373,9 +66,19 @@ struct AppState {
     transport_handle: Arc<Mutex<Option<TransportHandle>>>,
     transport_lifecycle: Arc<Mutex<()>>,
     playback_offset_sec: Arc<Mutex<f64>>,
-    library: Arc<LibraryWorker>,
+    library: Arc<LibraryService>,
+    app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     /// Set by `cancel_export` to stop the export that is rendering.
     export_cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AppState {
+    /// Tells the UI the engine's project changed without it asking (a playing setlist edited).
+    fn emit_project(&self, snap: &ProjectSnapshot) {
+        if let Some(app) = self.app_handle.relock().as_ref() {
+            let _ = app.emit("project-updated", snap);
+        }
+    }
 }
 
 fn default_block_size() -> usize {
@@ -426,7 +129,7 @@ async fn open_project(
     path: String,
 ) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
+    let cache_dir = state.library.cache_dir().clone();
     let doc_kind = v2.doc_kind_for(Path::new(&path));
     spawn_command(move || {
         let p = PathBuf::from(&path);
@@ -577,7 +280,7 @@ async fn add_song_to_deck(
     downbeat_override: Option<f64>,
 ) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
+    let cache_dir = state.library.cache_dir().clone();
     spawn_command(move || {
         let cache = mix_analysis::AnalysisCache::new(cache_dir).map_err(|e| e.to_string())?;
         let analyzed = cache.load_or_analyze_meta("tmp".into(), Path::new(&flac_path)).map_err(|e| e.to_string())?;
@@ -676,7 +379,7 @@ async fn insert_song_after(
     downbeat_override: Option<f64>,
 ) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
+    let cache_dir = state.library.cache_dir().clone();
     spawn_command(move || {
         let (song, mut eng) = prepare_new_song(&engine, &cache_dir, &flac_path, bpm_override, downbeat_override)?;
         let updated =
@@ -698,7 +401,7 @@ async fn replace_song(
     downbeat_override: Option<f64>,
 ) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
+    let cache_dir = state.library.cache_dir().clone();
     spawn_command(move || {
         let (song, mut eng) = prepare_new_song(&engine, &cache_dir, &flac_path, bpm_override, downbeat_override)?;
         let updated =
@@ -807,7 +510,7 @@ fn ensure_workspace_stem_extract_allowed(doc_kind: mix_engine::DocKind, deck: &s
 #[tauri::command]
 async fn extract_stems_to_decks(state: State<'_, AppState>, placement_id: u64) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
+    let cache_dir = state.library.cache_dir().clone();
     spawn_command(move || {
         let snap = engine.relock().snapshot().map_err(|e| e.to_string())?;
         let p = snap
@@ -1248,7 +951,7 @@ const BOUNCE_TAIL_BEATS: f64 = 16.0;
 #[tauri::command]
 async fn bounce_placements(state: State<'_, AppState>, placement_ids: Vec<u64>) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
+    let cache_dir = state.library.cache_dir().clone();
     spawn_command(move || {
         // Rendering takes a while: work from a snapshot so playback and the UI are not held up.
         let snap = engine.relock().snapshot().map_err(|e| e.to_string())?;
@@ -1507,19 +1210,6 @@ fn get_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
     catch_command(|| state.library.snapshot())
 }
 
-#[derive(Debug, Serialize)]
-struct LibraryImported {
-    snapshot: LibrarySnapshot,
-    report: ImportReport,
-}
-
-#[derive(Debug, Serialize)]
-struct LibraryOrganized {
-    snapshot: LibrarySnapshot,
-    /// The folder or crate made, if the change made one.
-    id: Option<String>,
-}
-
 /// Imports files and folders into library folder `folder` (the top level when `None`).
 #[tauri::command]
 async fn import_library_paths(
@@ -1549,7 +1239,7 @@ fn remove_library_track(state: State<'_, AppState>, path: String) -> Result<Libr
 #[tauri::command]
 async fn update_script_text(state: State<'_, AppState>, text: String, save: bool) -> Result<ProjectSnapshot, String> {
     let engine = Arc::clone(&state.engine);
-    let cache_dir = state.library.cache_dir.clone();
+    let cache_dir = state.library.cache_dir().clone();
     spawn_command(move || {
         let script_path = engine.relock().script_path().map(Path::to_path_buf);
         mix_engine::warm_analysis(&cache_dir, script_path.as_deref(), &text);
@@ -1737,27 +1427,6 @@ fn get_cursor(state: State<'_, AppState>) -> Result<PlaybackCursorDto, String> {
     })
 }
 
-fn resolve_export_base(
-    setlist_dir: Option<&Path>,
-    workspace_dir: &Path,
-    script_path: Option<&Path>,
-    safe_name: &str,
-) -> Result<Option<PathBuf>, String> {
-    if let Some(script_parent) =
-        script_path.and_then(Path::parent).filter(|p| !p.as_os_str().is_empty() && !p.starts_with(workspace_dir))
-    {
-        return Ok(Some(
-            mix_types::fsx::create_dir_within(script_parent, &["exports", safe_name]).map_err(|e| e.to_string())?,
-        ));
-    }
-    if let Some(set_dir) = setlist_dir.filter(|p| !p.as_os_str().is_empty()) {
-        return Ok(Some(
-            mix_types::fsx::create_dir_within(set_dir, &["exports", safe_name]).map_err(|e| e.to_string())?,
-        ));
-    }
-    Ok(None)
-}
-
 fn resolve_export_dir(
     app: &tauri::AppHandle,
     v2: &v2::V2State,
@@ -1765,7 +1434,7 @@ fn resolve_export_dir(
     safe_name: &str,
 ) -> Result<PathBuf, String> {
     if let Some(dir) =
-        resolve_export_base(v2.current_setlist_dir().as_deref(), &v2.workspace_dir(), script_path, safe_name)?
+        mix_app::resolve_export_base(v2.current_setlist_dir().as_deref(), &v2.workspace_dir(), script_path, safe_name)?
     {
         return Ok(dir);
     }
@@ -1810,7 +1479,6 @@ async fn render_bundle(
     let cancel = Arc::clone(&state.export_cancel);
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
     spawn_command(move || {
-        let flac_name = format!("{safe_name}.flac");
         let (start, end) = match (from_sec, to_sec) {
             (Some(s), Some(e)) => (s, Some(e)),
             _ => (0.0, None),
@@ -1822,26 +1490,19 @@ async fn render_bundle(
                 let _ = app.emit("render-progress", f);
             }
         };
-        mix_engine::render_mix_to_flac(
+        let out_dir = mix_app::export_compiled_mix(
             &mix,
+            Some(&stem_cache),
+            &dir,
+            &safe_name,
             start,
             end,
             &opts,
-            Some(&stem_cache),
-            &dir.join(&flac_name),
+            export_cue,
             Some(&mut progress),
             Some(&cancel),
-        )
-        .map_err(|e| e.to_string())?;
-        if export_cue {
-            // The CUE sheet and the tracklists the export dialog offers.
-            let cue_path = dir.join(format!("{safe_name}.cue"));
-            let json_path = dir.join(format!("{safe_name} tracklist.json"));
-            let txt_path = dir.join(format!("{safe_name} tracklist.txt"));
-            mix_engine::metadata::export_metadata(&mix, &flac_name, Some(&cue_path), Some(&json_path), Some(&txt_path))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(dir.display().to_string())
+        )?;
+        Ok(out_dir.display().to_string())
     })
     .await
 }
@@ -1852,17 +1513,12 @@ fn cancel_export(state: State<'_, AppState>) {
     state.export_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-use mix_engine::default_cache_dir;
-
-/// Opens the engine and library in the usual folders. If they cannot be opened (a full disk, a
-/// folder without permission), falls back to a temporary folder so the app still starts, and
-/// returns a warning to show once the window is up.
-fn open_engine_and_library() -> (EngineService, Arc<LibraryWorker>, Option<String>) {
-    let cache_dir = default_cache_dir();
-    let index_path = mix_engine::library_index_path(&mix_set::default_data_dir(), &cache_dir);
-    let opened = EngineService::new(cache_dir.clone())
+fn open_engine_and_library() -> (EngineService, Arc<LibraryService>, Option<String>) {
+    let paths = AppPaths::resolve();
+    let opened = paths
+        .open_engine()
         .map_err(|e| e.to_string())
-        .and_then(|engine| Ok((engine, LibraryWorker::new(cache_dir.clone(), index_path)?)));
+        .and_then(|engine| Ok((engine, LibraryService::new(paths.cache_dir.clone(), paths.index_path())?)));
     match opened {
         Ok((engine, library)) => (engine, library, None),
         Err(e) => {
@@ -1871,7 +1527,7 @@ fn open_engine_and_library() -> (EngineService, Arc<LibraryWorker>, Option<Strin
                 "DjMixScripter could not open its cache in {}: {e}\n\nIt is using a temporary \
                  folder instead, so analyses, stems and the library made in this session will \
                  not be kept.",
-                cache_dir.display()
+                paths.cache_dir.display()
             );
             eprintln!("{warning}");
             let engine = EngineService::new(temp.clone()).unwrap_or_else(|e| {
@@ -1879,7 +1535,7 @@ fn open_engine_and_library() -> (EngineService, Arc<LibraryWorker>, Option<Strin
                 std::process::exit(1)
             });
             let library =
-                LibraryWorker::new(temp.clone(), temp.join("library").join("index.json")).unwrap_or_else(|e| {
+                LibraryService::new(temp.clone(), temp.join("library").join("index.json")).unwrap_or_else(|e| {
                     eprintln!("cannot start: the temporary library in {} failed too: {e}", temp.display());
                     std::process::exit(1)
                 });
@@ -1893,13 +1549,19 @@ fn main() {
     engine.set_stem_failure_hook(library.stem_failure_hook());
     let live_mix = engine.live_mix_handle();
     let engine_arc = Arc::new(Mutex::new(engine));
-    library.attach_engine(Arc::clone(&engine_arc));
+    let app_handle = Arc::new(Mutex::new(None));
     let lib_for_setup = Arc::clone(&library);
+    let engine_for_events = Arc::clone(&engine_arc);
+    let app_handle_for_setup = Arc::clone(&app_handle);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            *app_handle_for_setup.relock() = Some(app.handle().clone());
             lib_for_setup
-                .start(app.handle().clone())
+                .start(Arc::new(TauriLibraryEvents {
+                    app: app.handle().clone(),
+                    engine: Arc::clone(&engine_for_events),
+                }))
                 .map_err(|e| Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error>)?;
             if let Some(warning) = startup_warning {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -1915,6 +1577,7 @@ fn main() {
             transport_lifecycle: Arc::new(Mutex::new(())),
             playback_offset_sec: Arc::new(Mutex::new(0.0)),
             library,
+            app_handle,
             export_cancel: Arc::default(),
         })
         .manage(v2::V2State::new())
@@ -2206,8 +1869,7 @@ mod tests {
         let actions = fixture["organizeActions"].as_array().expect("organizeActions array");
         assert_eq!(actions.len(), 10);
         for raw in actions {
-            let _action: mix_engine::OrganizeAction =
-                serde_json::from_value(raw.clone()).expect("OrganizeAction deserializes");
+            let _action: OrganizeAction = serde_json::from_value(raw.clone()).expect("OrganizeAction deserializes");
         }
 
         let _opts: RenderOptionsDto =
@@ -2235,31 +1897,6 @@ mod tests {
         assert_eq!(sorted_keys(&view["joints"][0]["variants"][0]), fixture_keys(&fixture, "transition"));
         assert_eq!(sorted_keys(&view["editing"]), fixture_keys(&fixture, "editing"));
         assert_eq!(sorted_keys(&view["live_rules"]), fixture_keys(&fixture, "live_rules"));
-    }
-
-    #[test]
-    fn resolve_export_base_prefers_setlist_dir_for_workspace_scripts() {
-        let tmp = tempfile::Builder::new().prefix("djmix-export-base-").tempdir().unwrap();
-        let data_ws = tmp.path().join("data").join("workspace");
-        let set_dir = tmp.path().join("sets");
-        let standalone_dir = tmp.path().join("standalone");
-        std::fs::create_dir_all(&data_ws).unwrap();
-        std::fs::create_dir_all(&set_dir).unwrap();
-        std::fs::create_dir_all(&standalone_dir).unwrap();
-
-        // Workspace scripts export beside the open setlist, never into app-data workspace/.
-        let ws_script = data_ws.join("transition.mix");
-        let got = resolve_export_base(Some(&set_dir), &data_ws, Some(&ws_script), "friday").unwrap();
-        assert_eq!(got, Some(set_dir.join("exports").join("friday")));
-
-        // Standalone scripts export beside themselves.
-        let standalone_script = standalone_dir.join("club.mix");
-        let got = resolve_export_base(Some(&set_dir), &data_ws, Some(&standalone_script), "club").unwrap();
-        assert_eq!(got, Some(standalone_dir.join("exports").join("club")));
-
-        // Workspace script with no open setlist falls back to the OS user exports dir (`None`).
-        let got = resolve_export_base(None, &data_ws, Some(&ws_script), "scratch").unwrap();
-        assert_eq!(got, None);
     }
 
     #[test]

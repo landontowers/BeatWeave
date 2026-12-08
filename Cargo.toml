@@ -7,7 +7,9 @@ members = [
     "crates/mix-stems",
     "crates/mix-dsl",
     "crates/mix-set",
+    "crates/mix-library",
     "crates/mix-engine",
+    "crates/mix-app",
     "crates/mix-cli",
     "crates/mix-tauri",
 ]

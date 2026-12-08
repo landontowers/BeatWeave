@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::v2::{AppAccess, Loaded, SetlistView, V2State, current_path, open_path};
+use crate::setlist::{AppAccess, Loaded, SetlistView, V2State, current_path, open_path};
 
 const BUNDLE_VERSION: u32 = 1;
 const MANIFEST_NAME: &str = "manifest.json";
@@ -197,7 +197,7 @@ fn is_usable_hash(hash: &str) -> bool {
     !hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-pub(crate) fn export_bundle_impl(
+pub fn export_bundle_impl(
     v2: &V2State,
     app: &dyn AppAccess,
     dest_path: String,
@@ -500,7 +500,7 @@ fn unique_dest_folder(dest_dir: &Path, base: &str) -> Result<String, String> {
     Err(format!("too many `{base}` folders already exist in {}", dest_dir.display()))
 }
 
-pub(crate) fn import_bundle_impl(
+pub fn import_bundle_impl(
     v2: &V2State,
     app: &dyn AppAccess,
     bundle_path: String,
@@ -544,7 +544,7 @@ pub(crate) fn import_bundle_impl(
     let existing_ready: HashSet<String> = app
         .entries()?
         .into_iter()
-        .filter(|e| e.status == mix_engine::LibraryTrackStatus::Ready)
+        .filter(|e| e.status == mix_library::LibraryTrackStatus::Ready)
         .filter_map(|e| e.content_hash)
         .collect();
 
@@ -832,7 +832,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         v2: V2State,
-        entries: Mutex<Vec<mix_engine::LibraryEntry>>,
+        entries: Mutex<Vec<mix_library::LibraryEntry>>,
         cache: PathBuf,
     }
 
@@ -852,7 +852,7 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             let hash = fingerprint_file(&path).unwrap();
             seed_analysis(&self.cache, &path, bpm, frames, 44_100);
-            let entry: mix_engine::LibraryEntry = serde_json::from_value(serde_json::json!({
+            let entry: mix_library::LibraryEntry = serde_json::from_value(serde_json::json!({
                 "path": path.to_string_lossy(),
                 "title": name.trim_end_matches(".flac"),
                 "artist": "Test Artist",
@@ -873,7 +873,7 @@ mod tests {
     }
 
     impl AppAccess for Machine {
-        fn entries(&self) -> Result<Vec<mix_engine::LibraryEntry>, String> {
+        fn entries(&self) -> Result<Vec<mix_library::LibraryEntry>, String> {
             Ok(self.entries.lock().unwrap().clone())
         }
 
@@ -1055,7 +1055,7 @@ mod tests {
         ];
         let set_a_path = a.root.join("Saturday Club.set");
         mix_types::write_replace(&set_a_path, set_a.to_text()).unwrap();
-        crate::v2::setlist_open_impl(&a.v2, &a, set_a_path.to_string_lossy().into_owned()).unwrap();
+        crate::setlist::setlist_open_impl(&a.v2, &a, set_a_path.to_string_lossy().into_owned()).unwrap();
 
         let loaded_a = Loaded::open(&a.v2, &a, &set_a_path).unwrap();
         let compiled_a = mix_set::compile_setlist(&loaded_a.set, &loaded_a.store, &loaded_a.songs()).unwrap();
@@ -1242,7 +1242,7 @@ mod tests {
         ];
         let set_path = a.root.join("Real Audio Set.set");
         mix_types::write_replace(&set_path, set_a.to_text()).unwrap();
-        crate::v2::setlist_open_impl(&a.v2, &a, set_path.to_string_lossy().into_owned()).unwrap();
+        crate::setlist::setlist_open_impl(&a.v2, &a, set_path.to_string_lossy().into_owned()).unwrap();
 
         let bundle = a.root.join("real.djmix.zip");
         export_bundle_impl(&a.v2, &a, bundle.to_string_lossy().into_owned(), false).unwrap();

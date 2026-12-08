@@ -13,11 +13,12 @@ mix-types = { path = "../mix-types" }
 mix-analysis = { path = "../mix-analysis" }
 mix-stems = { path = "../mix-stems" }
 mix-dsl = { path = "../mix-dsl" }
+mix-library = { path = "../mix-library" }
 mix-engine = { path = "../mix-engine" }
 mix-set = { path = "../mix-set" }
+mix-app = { path = "../mix-app" }
 serde.workspace = true
 serde_json.workspace = true
-zip.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["rt-multi-thread"] }

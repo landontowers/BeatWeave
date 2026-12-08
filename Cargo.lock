@@ -4155,13 +4155,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "mix-app"
+version = "0.1.0"
+dependencies = [
+ "mix-analysis",
+ "mix-dsl",
+ "mix-engine",
+ "mix-library",
+ "mix-set",
+ "mix-stems",
+ "mix-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "mix-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "mix-analysis",
+ "mix-app",
  "mix-dsl",
  "mix-engine",
+ "mix-library",
  "mix-set",
  "mix-types",
  "serde_json",
@@ -4193,13 +4212,25 @@ dependencies = [
 name = "mix-engine"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "cpal",
- "image",
  "mix-analysis",
  "mix-dsl",
  "mix-dsp",
  "mix-set",
+ "mix-stems",
+ "mix-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "mix-library"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "mix-analysis",
  "mix-stems",
  "mix-types",
  "serde",
@@ -4241,8 +4272,10 @@ name = "mix-tauri"
 version = "0.1.0"
 dependencies = [
  "mix-analysis",
+ "mix-app",
  "mix-dsl",
  "mix-engine",
+ "mix-library",
  "mix-set",
  "mix-stems",
  "mix-types",
@@ -4253,7 +4286,6 @@ dependencies = [
  "tauri-plugin-dialog",
  "tempfile",
  "tokio",
- "zip",
 ]
 
 [[package]]

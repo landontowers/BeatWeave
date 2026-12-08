@@ -5,10 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use mix_analysis::{AnalysisCache, CachedAnalysisMeta, fingerprint_file};
+use mix_library::{LibraryEntry, TrackLocator};
 use mix_set::{SongInfo, SongSource};
 use mix_types::MixError;
-
-use crate::library::LibraryEntry;
 
 /// Songs by fingerprint, from the library index, the analysis cache, and files added directly.
 #[derive(Debug, Clone, Default)]
@@ -32,7 +31,7 @@ fn info_from_meta(meta: &CachedAnalysisMeta) -> Option<SongInfo> {
 impl LibrarySongs {
     /// Reads the library index at `index` (without changing it), and finds songs in the analysis
     /// cache under `cache_dir` too. Entries that are not analysed, or whose file is gone, are
-    /// left out. See [`crate::library_index_path`].
+    /// left out. See [`mix_library::library_index_path`].
     pub fn load(index: &Path, cache_dir: &Path) -> Self {
         let entries = std::fs::read(index)
             .ok()
@@ -128,7 +127,7 @@ pub fn import_mix_file(
     name: Option<&str>,
     library: &mut LibrarySongs,
     cache: &AnalysisCache,
-    locator: &crate::TrackLocator,
+    locator: &TrackLocator,
     into: ImportInto<'_>,
 ) -> Result<MixImport, String> {
     let ImportInto { store, grids, replace_grids } = into;
