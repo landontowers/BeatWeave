@@ -158,6 +158,10 @@ function resetStores() {
   transportStore.isPaused = false;
   transportStore.setInOutRange(null, null);
   transportStore.setLoopEnabled(false);
+  // The store's private record of the open transition and its kept undo history.
+  const internals = setlistStore as unknown as { openedTransition: unknown; editorHistory: unknown };
+  internals.openedTransition = null;
+  internals.editorHistory = null;
 }
 
 describe('setlistStore', () => {
@@ -224,6 +228,100 @@ describe('setlistStore', () => {
     expect(projectStore.snapshot?.script_text).toBe('edited v2');
     expect(projectStore.undoStack).toEqual(['initial script']);
     expect(projectStore.redoStack).toEqual([]);
+  });
+
+  test('switching setlists or opening a transition there settles the open transition first (UI-5)', async () => {
+    resetStores();
+    const editing = {
+      setlist: '/sets/a.set',
+      from_uid: 1,
+      to_uid: 2,
+      kind: 'auto' as const,
+      name: 'Auto',
+      id: 't1',
+      workspace: '/ws/tr.mix',
+    };
+    const calls: string[] = [];
+    let answer = 'Cancel';
+    let backendEditing: typeof editing | null = null;
+    let wsText = 'ws v1';
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      calls.push(cmd);
+      // Like the backend: a view shows the transition open only in its own setlist.
+      const view = (path: string) =>
+        makeSetlist({ path, editing: backendEditing?.setlist === path ? backendEditing : null });
+      if (cmd === 'plugin:dialog|message') return answer;
+      if (cmd === 'setlist_open') return view(String(a.path));
+      if (cmd === 'setlist_new') return view(String(a.path));
+      if (cmd === 'setlist_current') return view('/sets/a.set');
+      if (cmd === 'transition_edit') {
+        backendEditing = editing;
+        wsText = 'ws v1';
+        return '/ws/tr.mix';
+      }
+      if (cmd === 'transition_save') {
+        backendEditing = null;
+        return { view: view('/sets/a.set'), notes: [] };
+      }
+      if (cmd === 'transition_cancel') {
+        backendEditing = null;
+        return null;
+      }
+      if (cmd === 'open_project') return makeSnapshot(String(a.path), wsText);
+      if (cmd === 'update_script_text') {
+        wsText = String(a.text);
+        return makeSnapshot('/ws/tr.mix', wsText);
+      }
+      return null;
+    });
+
+    await setlistStore.open('/sets/a.set');
+    await setlistStore.editTransition(0);
+    expect(setlistStore.view).toBe('transition');
+    await projectStore.updateScript('ws v2', true);
+    expect(setlistStore.transitionDirty).toBe(true);
+
+    // Cancel: setlist A stays open, the edit with it.
+    answer = 'Cancel';
+    calls.length = 0;
+    await setlistStore.open('/sets/b.set');
+    expect(calls).not.toContain('setlist_open');
+    expect(setlistStore.setlist?.path).toBe('/sets/a.set');
+    await setlistStore.create('/sets/c.set');
+    expect(calls).not.toContain('setlist_new');
+
+    // Save: the transition is saved into A before B opens.
+    answer = 'Save';
+    calls.length = 0;
+    await setlistStore.open('/sets/b.set');
+    expect(calls.indexOf('transition_save')).toBeGreaterThanOrEqual(0);
+    expect(calls.indexOf('transition_save')).toBeLessThan(calls.indexOf('setlist_open'));
+    expect(setlistStore.setlist?.path).toBe('/sets/b.set');
+    expect(setlistStore.transitionDirty).toBe(false);
+
+    // Back in A with an edited transition, opening B with Don't Save closes it unsaved.
+    await setlistStore.open('/sets/a.set');
+    await setlistStore.editTransition(0);
+    await projectStore.updateScript('ws v3', true);
+    answer = 'Don’t Save';
+    calls.length = 0;
+    await setlistStore.open('/sets/b.set');
+    expect(calls).toContain('transition_cancel');
+    expect(calls).not.toContain('transition_save');
+    expect(setlistStore.setlist?.path).toBe('/sets/b.set');
+
+    // The backend still has a transition open in A while B shows (its view hides it): an Edit
+    // in B must still ask, rather than overwrite the working file.
+    await setlistStore.open('/sets/a.set');
+    await setlistStore.editTransition(0);
+    await projectStore.updateScript('ws v4', true);
+    setlistStore.setlist = makeSetlist({ path: '/sets/b.set' });
+    answer = 'Cancel';
+    calls.length = 0;
+    await setlistStore.editTransition(0);
+    expect(calls).toContain('plugin:dialog|message');
+    expect(calls).not.toContain('transition_edit');
   });
 
   test('edits execute sequentially through the store queue so older calls never overwrite newer ones', async () => {

@@ -103,6 +103,12 @@ class SetlistStore {
           projectStore.redoStack = h.redo;
         }
         this.editorHistory = null;
+        // Opened before this page loaded: changes are counted from here on.
+        this.openedTransition ??= {
+          name: editing.name,
+          workspace: editing.workspace,
+          script: projectStore.snapshot?.script_text ?? '',
+        };
         this.loopOverlap();
         await transportStore.refreshLoop();
       }
@@ -207,12 +213,15 @@ class SetlistStore {
   }
 
   async create(path: string) {
+    if (!(await this.settleOpenTransition())) return;
     const name = path.split(/[\\/]/).pop()?.replace(/\.set$/i, '') ?? 'Setlist';
     const view = await this.run('Creating setlist', () => backendIpc.setlistNew(path, name));
     if (view) this.opened(view);
   }
 
   async open(path: string) {
+    // Another setlist: the transition open in this one is settled first (reopening this one keeps it).
+    if (path !== this.setlist?.path && !(await this.settleOpenTransition())) return;
     const view = await this.run('Opening setlist', () => backendIpc.setlistOpen(path));
     if (view) this.opened(view);
   }
@@ -227,6 +236,7 @@ class SetlistStore {
   }
 
   async importMix(mixPath: string, setlistPath: string) {
+    if (!(await this.settleOpenTransition())) return;
     const done = await this.run('Importing the mix (songs the library has not analysed are analysed now)', () =>
       backendIpc.setlistImport(mixPath, setlistPath),
     );
@@ -253,6 +263,7 @@ class SetlistStore {
   }
 
   async importBundle(bundlePath: string, destDir: string) {
+    if (!(await this.settleOpenTransition())) return;
     const done = await this.run(
       'Importing bundle (extracting audio, restoring transitions, and analysing new songs)',
       () => backendIpc.setlistImportBundle(bundlePath, destDir),
@@ -434,28 +445,35 @@ class SetlistStore {
     return j !== null && j + 1 < (this.setlist?.joints.length ?? 0);
   }
 
-  /** The working mix as the open transition was when opened, to tell whether it has changed. */
-  private openedScript: string | null = null;
+  /**
+   * The transition open in the editor and its working mix as it was when opened, to tell whether
+   * it has changed. Kept here, not read from the setlist shown: the backend keeps the transition
+   * open while another setlist is shown, and that setlist's view leaves it out.
+   */
+  private openedTransition: { name: string; workspace: string; script: string } | null = null;
 
-  /** Whether the open transition has changes that are not saved. */
+  /** Whether the open transition has changes that are not saved, whichever setlist is shown. */
   get transitionDirty(): boolean {
-    const editing = this.setlist?.editing;
-    if (!editing || this.openedScript === null) return false;
-    const now = this.editingInTimeline
-      ? projectStore.snapshot?.script_text
-      : this.editorHistory?.workspace === editing.workspace
-        ? this.editorHistory.script
-        : undefined;
-    return now !== undefined && now !== this.openedScript;
+    const o = this.openedTransition;
+    if (!o) return false;
+    const snap = projectStore.snapshot;
+    const now =
+      snap?.script_path === o.workspace
+        ? snap.script_text
+        : this.editorHistory?.workspace === o.workspace
+          ? this.editorHistory.script
+          : undefined;
+    return now !== undefined && now !== o.script;
   }
 
   /**
-   * Before another transition replaces the open one: asks what to do with its unsaved changes.
-   * Returns whether to go on (saved or dropped), or not (cancelled, or the save failed).
+   * Before another transition or another setlist replaces the open one: asks what to do with its
+   * unsaved changes. Returns whether to go on (saved or dropped), or not (cancelled, or the save
+   * failed).
    */
   private async settleOpenTransition(): Promise<boolean> {
     if (!this.transitionDirty) return true;
-    const name = this.setlist?.editing?.name || 'The open transition';
+    const name = this.openedTransition?.name || 'The open transition';
     const answer = await message(`${name} has changes that are not saved.`, {
       title: 'Save the transition?',
       kind: 'warning',
@@ -465,7 +483,8 @@ class SetlistStore {
     if (answer === 'Don’t Save' || answer === 'No') {
       await this.stopTransition();
       await this.run('Closing transition', () => backendIpc.transitionCancel());
-      this.openedScript = null;
+      this.openedTransition = null;
+      this.editorHistory = null;
       return true;
     }
     return false;
@@ -484,7 +503,11 @@ class SetlistStore {
     await this.refresh();
     if (transportStore.isPlaying || transportStore.isPaused) await transportStore.stop();
     await projectStore.openProject(path);
-    this.openedScript = projectStore.snapshot?.script_path === path ? projectStore.snapshot.script_text : null;
+    const snap = projectStore.snapshot;
+    this.openedTransition =
+      snap?.script_path === path
+        ? { name: this.setlist?.editing?.name ?? '', workspace: path, script: snap.script_text }
+        : null;
     this.editorHistory = null;
     this.loopOverlap();
     this.notes = [];
@@ -588,7 +611,7 @@ class SetlistStore {
     const wasPlayingIt = this.editingInTimeline;
     const saved = await this.run('Saving transition', () => backendIpc.transitionSave(variantName));
     if (!saved) return undefined;
-    this.openedScript = null;
+    this.openedTransition = null;
     await this.stopTransition(wasPlayingIt);
     this.setlist = saved.view;
     this.notes = saved.notes;
@@ -629,7 +652,7 @@ class SetlistStore {
       });
       if (answer !== 'Close Without Saving' && answer !== 'Ok') return;
     }
-    this.openedScript = null;
+    this.openedTransition = null;
     await this.stopTransition();
     await this.run('Closing transition', () => backendIpc.transitionCancel());
     await this.refresh();
