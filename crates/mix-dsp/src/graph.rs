@@ -384,12 +384,8 @@ impl FxBus {
             FxProcessor::Reverb(rev) => rev.process_wet(&mut self.accum_block),
             FxProcessor::Shimmer(shim) => shim.process_wet(&mut self.accum_block),
         }
-        let peak = self
-            .accum_block
-            .left
-            .iter()
-            .chain(&self.accum_block.right)
-            .fold(0.0_f64, |acc, &s| acc.max(s.abs()));
+        let peak =
+            self.accum_block.left.iter().chain(&self.accum_block.right).fold(0.0_f64, |acc, &s| acc.max(s.abs()));
         if peak > 1e-7 {
             self.silent_blocks = 0;
             master.accumulate_scaled(&self.accum_block, self.return_gain);
