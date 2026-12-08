@@ -165,7 +165,7 @@ impl WaveformPeaks {
             return None;
         }
         let mut buckets = Vec::with_capacity(count);
-        for chunk in bytes[22..].chunks_exact(20) {
+        for chunk in bytes[22..].as_chunks::<20>().0 {
             buckets.push(PeakBucket {
                 min: f32::from_le_bytes(chunk[0..4].try_into().ok()?),
                 max: f32::from_le_bytes(chunk[4..8].try_into().ok()?),

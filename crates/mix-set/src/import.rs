@@ -646,8 +646,6 @@ timeline {
 
     #[test]
     fn an_imported_mix_places_its_songs_and_tempo_where_the_mix_did() {
-        let tech_house = include_str!("../../../examples/TechHouseSpotifyMix.mix");
-        let first_mix = include_str!("../../../examples/first.mix");
         let combined = r#"
 track a "music/a.flac" { bpm = 124 downbeat = 0.5s }
 track r "combined/combined_a_b.flac" { bpm = 124 downbeat = 0s lufs = -14.00 }
@@ -667,8 +665,18 @@ timeline {
 }
 "#;
 
-        for (label, src) in [("MIX", MIX), ("COMBINED", combined), ("first.mix", first_mix), ("TechHouse", tech_house)]
-        {
+        let mut cases = vec![("MIX", MIX.to_string()), ("COMBINED", combined.to_string())];
+        // Real sets, where this machine has them: `examples/` is the user's own music and mixes,
+        // so it is not in the repository (and not in CI).
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        for (label, file) in [("first.mix", "first.mix"), ("TechHouse", "TechHouseSpotifyMix.mix")] {
+            match std::fs::read_to_string(examples.join(file)) {
+                Ok(src) => cases.push((label, src)),
+                Err(_) => eprintln!("skipping {file}: not in examples/ on this machine"),
+            }
+        }
+        for (label, src) in &cases {
+            let (label, src) = (*label, src.as_str());
             let v1 = mix_dsl::compile_script(&mix_dsl::parse_script(src).unwrap(), &HashMap::new()).unwrap();
             let mut finder = |path: &str, _hash: Option<&str>| -> Result<FoundSong, String> {
                 let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);

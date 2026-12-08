@@ -970,6 +970,8 @@ pub fn reveal_path(path: String) -> Result<(), String> {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
+            // Needed: the Linux block follows, compiled out here.
+            #[allow(clippy::needless_return)]
             return Ok(());
         }
         #[cfg(not(target_os = "macos"))]
