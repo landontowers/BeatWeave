@@ -208,7 +208,10 @@ fn unroll_template_in_source(src: &str, call_id: u64) -> Result<String, DslError
     };
     let mut subs: HashMap<String, String> = HashMap::new();
     for arg in &app.args {
-        subs.insert(arg.name.clone(), value_text(&arg.value, src[arg.value.span.start..arg.value.span.end].to_string()));
+        subs.insert(
+            arg.name.clone(),
+            value_text(&arg.value, src[arg.value.span.start..arg.value.span.end].to_string()),
+        );
     }
     // A default is read in the template's own scope, so it may name parameters given before it.
     for p in &tpl.params {

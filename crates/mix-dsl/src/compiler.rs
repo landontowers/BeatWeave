@@ -79,15 +79,9 @@ impl EvalContext {
     }
 }
 
-/// `expr`'s value, refused unless it is finite and within `lo..=hi`.
-fn eval_within(
-    expr: &Spanned<Expr>,
-    vars: &HashMap<String, Expr>,
-    lo: f64,
-    hi: f64,
-    what: &str,
-) -> Result<f64, DslError> {
-    let v = eval_number(expr, vars)?;
+/// `expr`'s value, refused unless it measures one of `accept` and is finite and within `lo..=hi`.
+fn eval_within(expr: &Spanned<Expr>, accept: &[Dim], lo: f64, hi: f64, what: &str) -> Result<f64, DslError> {
+    let v = eval_as(expr, &HashMap::new(), accept, what)?;
     if v.is_finite() && (lo..=hi).contains(&v) {
         Ok(v)
     } else {
@@ -123,18 +117,19 @@ pub fn compile_script(
                 for a in assigns {
                     match a.key.as_str() {
                         "sample_rate" => {
-                            mix.sample_rate = eval_within(&a.value, &HashMap::new(), 8_000.0, 384_000.0, "sample_rate")?
-                                .round() as u32;
+                            mix.sample_rate =
+                                eval_within(&a.value, &[Dim::Plain, Dim::Hz], 8_000.0, 384_000.0, "sample_rate")?
+                                    .round() as u32;
                         }
                         "target_lufs" => {
-                            mix.target_lufs = eval_within(&a.value, &HashMap::new(), -70.0, 0.0, "target_lufs")?;
+                            mix.target_lufs = eval_within(&a.value, &[Dim::Plain, Dim::Db], -70.0, 0.0, "target_lufs")?;
                         }
                         "true_peak_ceiling" => {
                             mix.true_peak_ceiling_db =
-                                eval_within(&a.value, &HashMap::new(), -24.0, 0.0, "true_peak_ceiling")?;
+                                eval_within(&a.value, &[Dim::Plain, Dim::Db], -24.0, 0.0, "true_peak_ceiling")?;
                         }
                         "initial_bpm" => {
-                            initial_bpm = eval_within(&a.value, &HashMap::new(), 20.0, 400.0, "initial_bpm")?;
+                            initial_bpm = eval_within(&a.value, &[Dim::Plain], 20.0, 400.0, "initial_bpm")?;
                         }
                         "tempo_mode" => {
                             if let Expr::Ident(m) = &a.value.node {
@@ -148,13 +143,16 @@ pub fn compile_script(
                             default_pitch_mode = eval_pitch_mode(&a.value)?;
                         }
                         "deck_count" => {
-                            let count = (eval_number(&a.value, &HashMap::new())?.round() as usize).clamp(1, 4);
+                            let count =
+                                (eval_number(&a.value, &HashMap::new(), "deck_count")?.round() as usize).clamp(1, 4);
                             let names = ["A", "B", "C", "D"];
                             mix.decks = names[..count].iter().map(|s| s.to_string()).collect();
                         }
                         other => {
                             if let Some(setting) = mix_types::find_fx_setting(other) {
-                                let mut v = eval_number(&a.value, &HashMap::new())?.clamp(setting.min, setting.max);
+                                let mut v = ParamUnit::of_fx_field(setting.field)
+                                    .eval(&a.value, &HashMap::new(), setting.key)?
+                                    .clamp(setting.min, setting.max);
                                 if setting.round {
                                     v = v.round();
                                 }
@@ -212,20 +210,24 @@ pub fn compile_script(
         for prop in &t.props {
             match prop.key.as_str() {
                 "bpm" => {
-                    let bpm = eval_within(&prop.value, &HashMap::new(), 20.0, 400.0, "a track's bpm")?;
+                    let bpm = eval_within(&prop.value, &[Dim::Plain], 20.0, 400.0, "a track's bpm")?;
                     if (bpm - asset.beatgrid.bpm).abs() > 1e-4 {
                         asset.beatgrid.custom_beats_sec = None;
                     }
                     asset.beatgrid.bpm = bpm;
                 }
                 "downbeat" => {
-                    asset.beatgrid.first_downbeat_sec = eval_seconds(&prop.value, &HashMap::new())?;
+                    // In seconds: a plain number is read as seconds too.
+                    asset.beatgrid.first_downbeat_sec =
+                        eval_as(&prop.value, &HashMap::new(), &[Dim::Plain, Dim::Seconds], "downbeat")?;
                 }
                 "gain_trim" => {
                     // Handled via DeckGain or stored; for now validate numeric dB
-                    let _ = eval_number(&prop.value, &HashMap::new())?;
+                    eval_as(&prop.value, &HashMap::new(), &[Dim::Plain, Dim::Db], "gain_trim")?;
                 }
-                "lufs" => asset.integrated_lufs = eval_number(&prop.value, &HashMap::new())?,
+                "lufs" => {
+                    asset.integrated_lufs = eval_as(&prop.value, &HashMap::new(), &[Dim::Plain, Dim::Db], "lufs")?;
+                }
                 // The file's content fingerprint, which the engine uses to find the file in the
                 // library when it is not at `path` (see `EngineService`).
                 "hash" => {
@@ -449,10 +451,10 @@ fn collect_tempo_ramps(
             }
             TimelineStmt::Ramp(r) if matches!(r.target, TargetExpr::Tempo) => {
                 let mut b0 = eval_time_beat(&r.from_at, ctx, &temp_tm)?;
-                let mut v0 = eval_number(&r.from_val, &ctx.vars)?;
+                let mut v0 = eval_number(&r.from_val, &ctx.vars, "tempo")?;
                 for leg in &r.legs {
                     let b1 = eval_time_beat(&leg.to_at, ctx, &temp_tm)?;
-                    let v1 = eval_number(&leg.to_val, &ctx.vars)?;
+                    let v1 = eval_number(&leg.to_val, &ctx.vars, "tempo")?;
                     if !v0.is_finite() || !v1.is_finite() || v0 <= 0.0 || v1 <= 0.0 {
                         return Err(compile_error(leg.to_val.span, "tempo BPM must be positive"));
                     }
@@ -474,7 +476,7 @@ fn collect_tempo_ramps(
                     Some(t) => eval_time_beat(t, ctx, &temp_tm)?,
                     None => ctx.anchor_beat,
                 };
-                let v = eval_number(&sp.value, &ctx.vars)?;
+                let v = eval_number(&sp.value, &ctx.vars, "tempo")?;
                 if !v.is_finite() || v <= 0.0 {
                     return Err(compile_error(sp.value.span, "tempo BPM must be positive"));
                 }
@@ -627,24 +629,28 @@ fn compile_stmt(
             for prop in &play.props {
                 match prop.key.as_str() {
                     "cue_in" => {
-                        cue_in_beat = eval_expr_as_beats(&prop.value, &ctx.vars)?;
+                        // Beats on the track's own grid: seconds would need the track's
+                        // tempo, which may differ from the mix's, so they are refused.
+                        cue_in_beat = eval_as(&prop.value, &ctx.vars, &[Dim::Plain, Dim::Beats], "cue_in")?;
                         if !(cue_in_beat.is_finite() && cue_in_beat.abs() <= MAX_BEATS) {
                             return Err(compile_error(prop.value.span, "cue_in is out of range"));
                         }
                     }
                     "duration" => {
-                        duration_beats = eval_expr_as_beats(&prop.value, &ctx.vars)?;
+                        duration_beats = eval_as(&prop.value, &ctx.vars, &[Dim::Plain, Dim::Beats], "duration")?;
                         if !(duration_beats.is_finite() && duration_beats.abs() <= MAX_BEATS) {
                             return Err(compile_error(prop.value.span, "duration is out of range"));
                         }
                     }
                     "target_bpm" => {
-                        let bpm = eval_number(&prop.value, &ctx.vars)?.clamp(40.0, 240.0);
+                        let bpm = eval_number(&prop.value, &ctx.vars, "target_bpm")?.clamp(40.0, 240.0);
                         target_bpm = Some(bpm);
                     }
                     "pitch_mode" => pitch_mode = eval_pitch_mode(&prop.value)?,
                     "sync_mode" => sync_mode = eval_sync_mode(&prop.value)?,
-                    "gain_trim" => gain_trim_db = eval_number(&prop.value, &ctx.vars)?,
+                    "gain_trim" => {
+                        gain_trim_db = eval_as(&prop.value, &ctx.vars, &[Dim::Plain, Dim::Db], "gain_trim")?;
+                    }
                     "key" => match &prop.value.node {
                         Expr::StringLit(s) if !s.trim().is_empty() => key = Some(s.clone()),
                         Expr::StringLit(_) => {
@@ -706,12 +712,11 @@ fn compile_stmt(
             if matches!(ramp.target, TargetExpr::Tempo) {
                 reject_global_target_in_song(&ramp.target, ctx, stmt.span)?;
                 let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
-                let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
+                let v0 = eval_number(&ramp.from_val, &ctx.vars, "tempo")?;
                 let track = auto_map
                     .entry(ParamTarget::MasterTempoBpm)
                     .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, v0));
-                let first_curve =
-                    curve_type(ramp.legs.first().and_then(|l| l.curve.as_ref()))?;
+                let first_curve = curve_type(ramp.legs.first().and_then(|l| l.curve.as_ref()))?;
                 track.keyframes.push(Keyframe {
                     time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
                     value: v0,
@@ -722,7 +727,7 @@ fn compile_stmt(
                 });
                 for (i, leg) in ramp.legs.iter().enumerate() {
                     let b = eval_time_beat(&leg.to_at, ctx, &mix.tempo_map)?;
-                    let v = eval_number(&leg.to_val, &ctx.vars)?;
+                    let v = eval_number(&leg.to_val, &ctx.vars, "tempo")?;
                     let next_curve = ramp
                         .legs
                         .get(i + 1)
@@ -752,7 +757,7 @@ fn compile_stmt(
                 }
             };
             let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
-            let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
+            let v0 = eval_param_value(&target, &ramp.from_val, &ctx.vars)?;
             let first_curve = parse_leg_curve(ramp.legs.first().and_then(|l| l.curve.as_ref()))?;
 
             let mut compiled_kfs = Vec::with_capacity(ramp.legs.len() + 1);
@@ -766,7 +771,7 @@ fn compile_stmt(
             });
             for (i, leg) in ramp.legs.iter().enumerate() {
                 let b = eval_time_beat(&leg.to_at, ctx, &mix.tempo_map)?;
-                let v = eval_number(&leg.to_val, &ctx.vars)?;
+                let v = eval_param_value(&target, &leg.to_val, &ctx.vars)?;
                 let next_curve = ramp
                     .legs
                     .get(i + 1)
@@ -949,26 +954,28 @@ fn bind_template_args(
     if parent_ctx.templates.len() >= MAX_TEMPLATE_DEPTH {
         return Err(compile_error(span, format!("templates apply templates more than {MAX_TEMPLATE_DEPTH} deep")));
     }
-    // Arguments mean what they mean where the template is applied: resolved in the caller's
-    // scope before the template's own names exist (so `apply t(bars = bars)` passes the caller's
-    // `bars`, and can't refer to itself).
-    let mut args = Vec::with_capacity(app.args.len());
+    // Parameters are bound to values, never to expressions: each is evaluated once, here, so a
+    // name means what it meant where it was written and can never refer to itself.
+    //
+    // An argument is read where the template is applied, in the caller's scope (so
+    // `apply t(bars = bars)` passes the caller's `bars`).
+    let mut vars: HashMap<String, Expr> = HashMap::new();
     for arg in &app.args {
-        let value = match &arg.value.node {
-            Expr::Number(..) | Expr::StringLit(_) => arg.value.node.clone(),
-            // A name: the caller's value for it, or the name itself (a deck, a curve, a mode).
-            Expr::Ident(name) => parent_ctx.vars.get(name).cloned().unwrap_or_else(|| arg.value.node.clone()),
-            _ => Expr::Number(eval_number(&arg.value, &parent_ctx.vars)?, Unit::None),
-        };
-        args.push((arg.name.clone(), value));
+        let value = bind_value(&arg.value, &[&parent_ctx.vars])?;
+        vars.insert(arg.name.clone(), value);
     }
-    let mut vars = parent_ctx.vars.clone();
+    // A default is read in the template's own scope: the parameters bound so far, and only then
+    // the caller's names (so `template mid(len = bars)` applied from a template with `bars = 8`
+    // gets 8, and an inner template's own `bars` default can't change it).
     for p in &tpl.params {
-        if let Some(def) = &p.default {
-            vars.insert(p.name.clone(), def.node.clone());
+        if let Some(def) = &p.default
+            && !vars.contains_key(&p.name)
+        {
+            let value = bind_value(def, &[&vars, &parent_ctx.vars])?;
+            vars.insert(p.name.clone(), value);
         }
     }
-    vars.extend(args);
+    // The body sees only the template's parameters: the caller's other names don't leak in.
     let mut templates = parent_ctx.templates.clone();
     templates.push(app.template_name.clone());
     Ok(EvalContext {
@@ -979,6 +986,23 @@ fn bind_template_args(
         templates,
         budget: parent_ctx.budget.clone(),
     })
+}
+
+/// A template parameter's value: a number with its unit, a string, or a bare name (a deck, a
+/// curve, a mode) that no scope in `scopes` (searched in order) binds.
+fn bind_value(expr: &Spanned<Expr>, scopes: &[&HashMap<String, Expr>]) -> Result<Expr, DslError> {
+    match &expr.node {
+        Expr::StringLit(_) => Ok(expr.node.clone()),
+        Expr::Ident(name) => Ok(scopes.iter().find_map(|s| s.get(name)).cloned().unwrap_or_else(|| expr.node.clone())),
+        _ => {
+            let scope = scopes.iter().rev().fold(HashMap::new(), |mut acc, s| {
+                acc.extend(s.iter().map(|(k, v)| (k.clone(), v.clone())));
+                acc
+            });
+            let q = eval_qty(expr, &scope)?;
+            Ok(Expr::Number(q.v, q.dim.unit()))
+        }
+    }
 }
 
 /// Song effects act on the song's own deck, so they cannot name a deck, a bus, the
@@ -1093,77 +1117,234 @@ fn deck_param(deck_name: String, path: &[String], span: Span) -> Result<ParamTar
 fn eval_time_beat(te: &Spanned<TimeExpr>, ctx: &EvalContext, tempo_map: &TempoMap) -> Result<f64, DslError> {
     // Inside a song, `bar X.Y` and `Nb` are on the song's own beat grid.
     let zero = ctx.song.as_ref().map_or(0.0, |s| s.zero_beat);
+    let in_song_seconds =
+        || compile_error(te.span, "inside a song, times are on the song's beat grid: use `Nb`, `bar X.Y` or `+Nb`");
     match &te.node {
         TimeExpr::BarBeat(bar, beat) => Ok(zero + (bar - 1.0) * 4.0 + (beat - 1.0)),
-        TimeExpr::RelativeBeats(expr) => Ok(ctx.anchor_beat + eval_number(expr, &ctx.vars)?),
-        TimeExpr::AbsoluteBeats(expr) => Ok(zero + eval_number(expr, &ctx.vars)?),
-        TimeExpr::Seconds(_) if ctx.song.is_some() => Err(compile_error(
-            te.span,
-            "inside a song, times are on the song's beat grid: use `Nb`, `bar X.Y` or `+Nb`",
-        )),
+        TimeExpr::RelativeBeats(expr) => match eval_time(expr, &ctx.vars)? {
+            Qty { v, dim: Dim::Plain | Dim::Beats } => Ok(ctx.anchor_beat + v),
+            // `+10s`: ten seconds after the anchor, through the tempo map.
+            Qty { v, .. } if ctx.song.is_none() => {
+                Ok(tempo_map.seconds_to_beat(tempo_map.beat_to_seconds(ctx.anchor_beat) + v))
+            }
+            _ => Err(in_song_seconds()),
+        },
+        TimeExpr::AbsoluteBeats(expr) => match eval_time(expr, &ctx.vars)? {
+            Qty { v, dim: Dim::Plain | Dim::Beats } => Ok(zero + v),
+            Qty { v, .. } if ctx.song.is_none() => Ok(tempo_map.seconds_to_beat(v)),
+            _ => Err(in_song_seconds()),
+        },
+        TimeExpr::Seconds(_) if ctx.song.is_some() => Err(in_song_seconds()),
         TimeExpr::Seconds(sec) => Ok(tempo_map.seconds_to_beat(*sec)),
     }
 }
 
-fn eval_expr_as_beats(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
-    match &expr.node {
-        Expr::Number(n, Unit::Beats | Unit::None) => Ok(*n),
-        _ => eval_number(expr, vars),
+/// A time's value: beats (or a plain number, read as beats) or seconds.
+fn eval_time(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<Qty, DslError> {
+    let q = eval_qty(expr, vars)?;
+    match q.dim {
+        Dim::Plain | Dim::Beats | Dim::Seconds => Ok(q),
+        other => Err(compile_error(
+            expr.span,
+            format!("a time is in beats (`16b`) or seconds (`10s`), not {}", other.describe()),
+        )),
     }
 }
 
-fn eval_seconds(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
-    eval_number(expr, vars)
+/// What a value measures, once its unit is applied: `50%` is the plain number 0.5 and `2kHz`
+/// is 2000 hertz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dim {
+    Plain,
+    Beats,
+    Seconds,
+    Db,
+    Hz,
 }
 
-pub(crate) fn eval_number(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<f64, DslError> {
-    eval_raw_expr(&expr.node, expr.span, vars, 0)
+impl Dim {
+    fn describe(self) -> &'static str {
+        match self {
+            Dim::Plain => "a plain number",
+            Dim::Beats => "beats (`16b`)",
+            Dim::Seconds => "seconds (`10s`)",
+            Dim::Db => "decibels (`-6dB`)",
+            Dim::Hz => "hertz (`800Hz`)",
+        }
+    }
+
+    /// The unit that writes a value of this kind back as an [`Expr::Number`].
+    fn unit(self) -> Unit {
+        match self {
+            Dim::Plain => Unit::None,
+            Dim::Beats => Unit::Beats,
+            Dim::Seconds => Unit::Seconds,
+            Dim::Db => Unit::Db,
+            Dim::Hz => Unit::Hz,
+        }
+    }
 }
 
-fn eval_raw_expr(expr: &Expr, span: Span, vars: &HashMap<String, Expr>, depth: u32) -> Result<f64, DslError> {
+/// A value and what it measures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Qty {
+    v: f64,
+    dim: Dim,
+}
+
+/// `expr`'s value, refused unless it measures one of `accept`. `what` names the value in the
+/// error (`"cue_in"`).
+fn eval_as(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>, accept: &[Dim], what: &str) -> Result<f64, DslError> {
+    let q = eval_qty(expr, vars)?;
+    if accept.contains(&q.dim) {
+        return Ok(q.v);
+    }
+    let wanted: Vec<&str> = accept.iter().map(|d| d.describe()).collect();
+    Err(compile_error(expr.span, format!("{what} takes {}, not {}", wanted.join(" or "), q.dim.describe())))
+}
+
+/// A plain number (a BPM, a count, a level): any unit is refused.
+fn eval_number(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>, what: &str) -> Result<f64, DslError> {
+    eval_as(expr, vars, &[Dim::Plain], what)
+}
+
+fn eval_qty(expr: &Spanned<Expr>, vars: &HashMap<String, Expr>) -> Result<Qty, DslError> {
+    eval_raw_qty(&expr.node, expr.span, vars, 0)
+}
+
+fn eval_raw_qty(expr: &Expr, span: Span, vars: &HashMap<String, Expr>, depth: u32) -> Result<Qty, DslError> {
     if depth > MAX_EVAL_DEPTH {
-        return Err(compile_error(span, "a value refers to itself (or nests too deeply)"));
+        return Err(compile_error(span, "this value nests too deeply"));
     }
     match expr {
-        Expr::Number(n, unit) => Ok(match unit {
-            Unit::Percent => n * 0.01,
-            Unit::Khz => n * 1000.0,
-            _ => *n,
-        }),
-        Expr::Ident(name) => {
-            if let Some(bound) = vars.get(name) {
-                eval_raw_expr(bound, span, vars, depth + 1)
-            } else {
-                Err(DslError::Compile {
-                    start: span.start,
-                    end: span.end,
-                    msg: format!("unbound numeric identifier '{name}'"),
-                })
-            }
+        Expr::Number(n, unit) => Ok(number_qty(*n, unit)),
+        // Template parameters are bound to values (see `bind_template_args`), never to other
+        // expressions, so a name is looked up once and never refers to itself.
+        Expr::Ident(name) => match vars.get(name) {
+            Some(Expr::Number(n, unit)) => Ok(number_qty(*n, unit)),
+            Some(Expr::Ident(bound)) => Err(compile_error(span, format!("'{name}' is `{bound}`, not a number"))),
+            Some(_) => Err(compile_error(span, format!("'{name}' is not a number"))),
+            None => Err(compile_error(span, format!("unbound numeric identifier '{name}'"))),
+        },
+        Expr::Neg(inner) => {
+            let q = eval_raw_qty(&inner.node, inner.span, vars, depth + 1)?;
+            Ok(Qty { v: -q.v, dim: q.dim })
         }
-        Expr::Neg(inner) => Ok(-eval_raw_expr(&inner.node, inner.span, vars, depth + 1)?),
         Expr::Binary(l, op, r) => {
-            let lv = eval_raw_expr(&l.node, l.span, vars, depth + 1)?;
-            let rv = eval_raw_expr(&r.node, r.span, vars, depth + 1)?;
+            let a = eval_raw_qty(&l.node, l.span, vars, depth + 1)?;
+            let b = eval_raw_qty(&r.node, r.span, vars, depth + 1)?;
+            let mismatch = |verb: &str| {
+                compile_error(span, format!("cannot {verb} {} and {}", a.dim.describe(), b.dim.describe()))
+            };
+            // A plain number takes the other side's unit (`bars*0.5b`, `1 + 3*4b`).
+            let joined = |verb: &str| match (a.dim, b.dim) {
+                (x, y) if x == y => Ok(x),
+                (Dim::Plain, y) => Ok(y),
+                (x, Dim::Plain) => Ok(x),
+                _ => Err(mismatch(verb)),
+            };
             Ok(match op {
-                BinOp::Add => lv + rv,
-                BinOp::Sub => lv - rv,
-                BinOp::Mul => lv * rv,
+                BinOp::Add => Qty { v: a.v + b.v, dim: joined("add")? },
+                BinOp::Sub => Qty { v: a.v - b.v, dim: joined("subtract")? },
+                BinOp::Mul => match (a.dim, b.dim) {
+                    (Dim::Plain, dim) | (dim, Dim::Plain) => Qty { v: a.v * b.v, dim },
+                    _ => return Err(mismatch("multiply")),
+                },
                 BinOp::Div => {
-                    if rv.abs() < 1e-12 {
-                        return Err(DslError::Compile {
-                            start: span.start,
-                            end: span.end,
-                            msg: "division by zero".into(),
-                        });
+                    let dim = match (a.dim, b.dim) {
+                        (x, Dim::Plain) => x,
+                        (x, y) if x == y => Dim::Plain,
+                        _ => return Err(mismatch("divide")),
+                    };
+                    if b.v.abs() < 1e-12 {
+                        return Err(compile_error(span, "division by zero"));
                     }
-                    lv / rv
+                    Qty { v: a.v / b.v, dim }
                 }
             })
         }
-        Expr::StringLit(_) => {
-            Err(DslError::Compile { start: span.start, end: span.end, msg: "expected number, got string".into() })
+        Expr::StringLit(_) => Err(compile_error(span, "expected number, got string")),
+    }
+}
+
+/// A literal's value: percentages become fractions and kilohertz hertz.
+fn number_qty(n: f64, unit: &Unit) -> Qty {
+    match unit {
+        Unit::None => Qty { v: n, dim: Dim::Plain },
+        Unit::Percent => Qty { v: n * 0.01, dim: Dim::Plain },
+        Unit::Beats => Qty { v: n, dim: Dim::Beats },
+        Unit::Seconds => Qty { v: n, dim: Dim::Seconds },
+        Unit::Db => Qty { v: n, dim: Dim::Db },
+        Unit::Hz => Qty { v: n, dim: Dim::Hz },
+        Unit::Khz => Qty { v: n * 1000.0, dim: Dim::Hz },
+    }
+}
+
+/// What a parameter's value measures, for checking and converting the units written for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamUnit {
+    /// A plain number: a mix amount, a feedback, a BPM, semitones.
+    Plain,
+    /// A linear gain (fader, EQ band, stem, send): `-6dB` is converted to about 0.5.
+    Gain,
+    /// Decibels (the deck's gain trim).
+    Db,
+    /// Beats (echo time, gate rate).
+    Beats,
+    /// Hertz (filter cutoff, modulation rates).
+    Hz,
+}
+
+impl ParamUnit {
+    fn accepts(self) -> &'static [Dim] {
+        match self {
+            ParamUnit::Plain => &[Dim::Plain],
+            ParamUnit::Gain | ParamUnit::Db => &[Dim::Plain, Dim::Db],
+            ParamUnit::Beats => &[Dim::Plain, Dim::Beats],
+            ParamUnit::Hz => &[Dim::Plain, Dim::Hz],
         }
+    }
+
+    /// An effect setting's unit, from the field it is stored in (`gate_rate_beats`).
+    fn of_fx_field(field: &str) -> Self {
+        if field.ends_with("_beats") {
+            ParamUnit::Beats
+        } else if field.ends_with("_hz") {
+            ParamUnit::Hz
+        } else {
+            ParamUnit::Plain
+        }
+    }
+
+    fn of(target: &ParamTarget) -> Self {
+        match target {
+            ParamTarget::DeckGain { .. } => ParamUnit::Db,
+            ParamTarget::DeckFader { .. }
+            | ParamTarget::DeckEq { .. }
+            | ParamTarget::DeckStem { .. }
+            | ParamTarget::DeckSend { .. } => ParamUnit::Gain,
+            ParamTarget::DeckFilter { param: FilterParam::CutoffHz, .. } => ParamUnit::Hz,
+            ParamTarget::DeckInsertFx { fx_id, param, .. } => {
+                let name = format!("{fx_id}.{param}");
+                mix_types::FX_SETTINGS
+                    .iter()
+                    .find(|s| s.param == Some(name.as_str()))
+                    .map_or(ParamUnit::Plain, |s| ParamUnit::of_fx_field(s.field))
+            }
+            ParamTarget::BusParam { bus, param } if bus == "echo" && matches!(param.as_str(), "time" | "beats") => {
+                ParamUnit::Beats
+            }
+            _ => ParamUnit::Plain,
+        }
+    }
+
+    /// `expr`'s value for a parameter of this unit.
+    fn eval(self, expr: &Spanned<Expr>, vars: &HashMap<String, Expr>, what: &str) -> Result<f64, DslError> {
+        let q = eval_qty(expr, vars)?;
+        if self == ParamUnit::Gain && q.dim == Dim::Db {
+            return Ok(10f64.powf(q.v / 20.0));
+        }
+        eval_as(expr, vars, self.accepts(), what)
     }
 }
 
@@ -1211,7 +1392,7 @@ fn eval_param_value(target: &ParamTarget, expr: &Spanned<Expr>, vars: &HashMap<S
         };
         return Ok(mode as u8 as f64);
     }
-    eval_number(expr, vars)
+    ParamUnit::of(target).eval(expr, vars, "this parameter")
 }
 
 /// A ramp leg's `curve ...`, linear when it has none.
@@ -1224,10 +1405,8 @@ fn parse_curve_type(raw: &str, span: Span) -> Result<CurveType, DslError> {
     if let Some((base, rest)) = raw.split_once('(')
         && let Some(arg) = rest.strip_suffix(')')
     {
-        let tension = arg
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| compile_error(span, format!("invalid curve tension in '{raw}'")))?;
+        let tension =
+            arg.trim().parse::<f64>().map_err(|_| compile_error(span, format!("invalid curve tension in '{raw}'")))?;
         if !tension.is_finite() || tension <= 0.0 {
             return Err(compile_error(span, format!("curve tension must be positive in '{raw}'")));
         }
@@ -1284,6 +1463,81 @@ mod tests {
         let fader = mix.automations.iter().find(|a| matches!(a.target, ParamTarget::DeckFader { .. })).unwrap();
         let last = fader.keyframes.last().unwrap();
         assert!((last.time.beat - 16.0).abs() < 1e-9, "ends at {}", last.time.beat);
+    }
+
+    #[test]
+    fn parameters_are_values_bound_where_they_are_written() {
+        // CORE-9: mid's default `bars` is outer's 8 when mid is bound; inner's own `bars = 4`
+        // default must not change what `len` already is.
+        let src = "template inner(len, bars = 4) { ramp deck[A].fader from 0% at +0b to 100% at +len*1b }\n\
+                   template mid(len = bars) { apply inner(len = len) }\n\
+                   template outer(bars) { apply mid() }\n\
+                   timeline { apply outer(bars = 8) }";
+        let mix = compile_src(src).unwrap();
+        let fader = mix.automations.iter().find(|a| matches!(a.target, ParamTarget::DeckFader { .. })).unwrap();
+        assert!((fader.keyframes.last().unwrap().time.beat - 8.0).abs() < 1e-9);
+
+        // A default may use the parameters before it.
+        let src = "template t(bars, len = bars * 2) { set deck[A].fader = 0% at +len*1b }\n\
+                   timeline { apply t(bars = 3) }";
+        assert!((compile_src(src).unwrap().automations[0].keyframes[0].time.beat - 6.0).abs() < 1e-9);
+
+        // The caller's names don't leak into a template's body.
+        let src = "template inner() { set deck[A].fader = 0% at +bars*1b }\n\
+                   template outer(bars) { apply inner() }\n\
+                   timeline { apply outer(bars = 8) }";
+        let err = compile_src(src).unwrap_err();
+        assert!(err.to_string().contains("bars"), "{err}");
+    }
+
+    /// The keyframe beats and values of the first automation track.
+    fn first_points(src: &str) -> Vec<(f64, f64)> {
+        let mix = compile_src(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        mix.automations[0].keyframes.iter().map(|k| (k.time.beat, k.value)).collect()
+    }
+
+    #[test]
+    fn units_are_checked_and_converted_not_ignored() {
+        // CORE-8: seconds after an anchor go through the tempo map (120 BPM: 10 s is 20 beats).
+        let pts = first_points("set { initial_bpm = 120 }\ntimeline { at 64b { set deck[A].fader = 0% at +10s } }");
+        assert!((pts[0].0 - 84.0).abs() < 1e-9, "{pts:?}");
+        let pts = first_points("set { initial_bpm = 120 }\ntimeline { set deck[A].fader = 0% at (10s + 5s) }");
+        assert!((pts[0].0 - 30.0).abs() < 1e-9, "{pts:?}");
+        // A fader is a linear gain: -6 dB is about half.
+        let pts = first_points("timeline { set deck[A].fader = -6dB at 0b }");
+        assert!((pts[0].1 - 10f64.powf(-6.0 / 20.0)).abs() < 1e-12, "{pts:?}");
+        // The deck gain is in decibels already.
+        let pts = first_points("timeline { set deck[A].gain = -6dB at 0b }");
+        assert!((pts[0].1 + 6.0).abs() < 1e-12, "{pts:?}");
+        let pts = first_points("timeline { set deck[A].filter.cutoff = 2kHz at 0b }");
+        assert!((pts[0].1 - 2000.0).abs() < 1e-9, "{pts:?}");
+
+        let track = "track a \"a.flac\" { bpm = 120 }\n";
+        for (body, culprit) in [
+            ("timeline { play a on deck A at 0b { cue_in = 30s } }", "30s"),
+            ("timeline { play a on deck A at 0b { duration = 1:30 } }", "1:30"),
+            ("timeline { play a on deck A at 0b { duration = 64b set fader = 0% at +2s } }", "2s"),
+            ("timeline { set deck[A].fader = 50% + 2b at 0b }", "50% + 2b"),
+            ("timeline { set deck[A].fader = 2b * 2b at 0b }", "2b * 2b"),
+            ("timeline { set deck[A].fader = 0% at 4dB }", "4dB"),
+            ("timeline { set deck[A].pan = -6dB at 0b }", "-6dB"),
+            ("timeline { set deck[A].filter.cutoff = 10s at 0b }", "10s"),
+            ("timeline { ramp tempo from 120s at 0b to 124 at 4b }", "120s"),
+            ("set { initial_bpm = 120b }", "120b"),
+        ] {
+            let src = format!("{track}{body}");
+            let Err(DslError::Compile { start, end, msg }) = compile_src(&src) else {
+                panic!("accepted {body}");
+            };
+            assert_eq!(&src[start..end], culprit, "{msg}");
+        }
+        let downbeat = |d: &str| {
+            let src = format!("track a \"a.flac\" {{ bpm = 120 downbeat = {d} }}");
+            compile_src(&src).map(|m| m.tracks["a"].beatgrid.first_downbeat_sec)
+        };
+        assert_eq!(downbeat("0.5s"), Ok(0.5));
+        assert_eq!(downbeat("0.5"), Ok(0.5), "a plain number is seconds");
+        assert!(downbeat("1b").is_err());
     }
 
     #[test]
