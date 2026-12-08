@@ -395,15 +395,15 @@ Something will eventually be late: a slow disk, a huge file, or a drop made insi
 
 ### 6.3 Where library data lives
 
-The library index is currently under the cache directory
-(`~/.cache/djmixscripter/library/index.json`). A cache can be cleared, and transitions are
-authored work, so v2 stores transitions, song grid overrides and the library index in the user
-data directory:
+The library index, folders/crates (`organization.json`), transitions, and song grid overrides all
+live in the user data directory (migrated once from legacy cache paths):
 
 - macOS: `~/Library/Application Support/DjMixScripter`
 - Linux: `~/.local/share/djmixscripter`
 
-Analysis results, peaks and stems stay in the cache, since they can be regenerated.
+Analysis results, peaks and stems stay in the cache, since they can be regenerated. Portable
+`.djmix.zip` setlist transfer bundles package the `.set`, referenced songs, transitions, extra
+clips, grid overrides, and optional stems for moving sets across machines.
 
 ### 6.4 Deck pool
 
@@ -432,10 +432,9 @@ Joints never overlap in time (§3.4), so aux decks are reused from one transitio
 
 ## 8. Moving from v1
 
-- v1 `.mix` files keep opening in the v1 editor.
-- **Import to setlist:** a v1 set is converted by taking songs in order of start time. Each
-  overlap between consecutive songs becomes a transition: `exit`, `entry` and `length` come from
-  the overlap, and the effects inside it are rebased onto `t`.
+- **Import to setlist:** a v1 `.mix` set is converted into a `.set` setlist by taking songs in
+  order of start time. Each overlap between consecutive songs becomes a transition: `exit`,
+  `entry` and `length` come from the overlap, and the effects inside it are rebased onto `t`.
 - What has no v2 home is reported, not dropped silently:
   - effects in song bodies, which v2 does not support yet (§11);
   - three songs overlapping at once;

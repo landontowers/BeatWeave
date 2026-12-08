@@ -99,7 +99,7 @@ export const timelineTutorials = {
   'timeline.settings': {
     title: 'Project settings',
     what: 'Shows the sample rate, loudness and peak limit the mix renders with.',
-    how: 'Click the gear to see them. They are set in the .mix file: change them there in a text editor.',
+    how: 'Click the gear to see them. They come from the setlist header or script.',
     terms: ['sample-rate', 'lufs', 'true-peak'],
   },
   'timeline.clear-range': {

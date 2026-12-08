@@ -90,7 +90,7 @@ Luminance steps upward subtly from the deep waveform canvas (`#09090b`) to inter
 | `--wf-tick-beat` | `rgba(255, 255, 255, 0.09)` | Sub-beat & beat tick marks (`3px` top/bottom hairlines) |
 | `--wf-tick-bar` | `rgba(255, 255, 255, 0.18)` | Bar downbeat tick marks (`6px` top/bottom hairlines) |
 
-### 3.4 Complete 17-Parameter Automation Color & Mapping Registry
+### 3.4 Complete 31-Parameter Automation Color & Mapping Registry
 
 Note: `roll.active` is assigned rose-pink (`#fb7185`) rather than `#ef4444` so horizontal Beat Roll segments never visually collide with the vertical red playhead.
 

@@ -67,8 +67,9 @@ npm --prefix ui run build          # the desktop app embeds ui/dist; build it be
 cargo test --workspace
 
 cargo run --release -p mix-tauri    # desktop app (embeds ui/dist)
-cargo run --release -p mix-cli -- check examples/my_set.mix
-cargo run --release -p mix-cli -- render examples/my_set.mix   # -> exports/my_set/
+cargo run --release -p mix-cli -- set new my_set.set song1.flac song2.flac
+cargo run --release -p mix-cli -- set check my_set.set
+cargo run --release -p mix-cli -- set render my_set.set         # -> exports/my_set/
 
 # Hot-reload UI dev loop: the app loads the Vite server on localhost:1420 instead of ui/dist.
 # Without the default `custom-protocol` feature the window is white unless that server runs.
@@ -306,7 +307,8 @@ DjMixScripter integrates local 4-stem separation (**Vocals**, **Drums**, **Bass*
   ends at the playhead. The same range is the **In–Out Range** for exports.
 - **Exporting (`Ctrl/Cmd+E`):** Opens the **Render & Export** popover:
   - Choose **Full Mix** or **In–Out Range**, and toggle `.cue` sheet + `.json`/`.txt` tracklist generation.
-  - Renders a 24-bit FLAC mix to `<script_folder>/exports/<bundle_name>/` (or `~/Music/DjMixScripter/exports/<bundle_name>/` if the project folder isn't writable).
+  - Renders a 24-bit FLAC mix to `exports/<bundle_name>/` beside your open setlist or script (or `~/Music/DjMixScripter/exports/<bundle_name>/` for unsaved workspaces).
+- **Portable Setlist Bundles (`.djmix.zip`):** Export/import from the **Setlist** view packages the `.set` file, library songs, saved transitions & variants, extra clip audio, beat-grid overrides, and optional separated stems for moving a set between machines.
 
 ### 8. `.mix` DSL & CLI (`djmix`)
 

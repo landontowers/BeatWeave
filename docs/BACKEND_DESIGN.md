@@ -1,6 +1,6 @@
 # DJ Set Mixing Scripter — Backend Architecture & Design Document
 
-> **Status:** Proposed Design (Backend MVP Focus)  
+> **Status:** v1 Architecture Reference (superseded in part by [V2_DESIGN.md](V2_DESIGN.md); updated with `mix-library`, `mix-set`, `mix-stems`, and `mix-app`)  
 > **Scope:** Rust backend engine, custom DSL + bidirectional AST, DSP pipeline, FLAC I/O, beatgrid analysis, CLI, and transport-agnostic API for the future GUI.  
 > **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [GUI_DESIGN.md](GUI_DESIGN.md)
 
@@ -12,7 +12,7 @@
 2. **Release-Grade Studio Quality:** Internal `f64` DSP states and summing, zero-delay-feedback (ZDF) filters with per-sample parameter smoothing, `librubberband` R3 pitch-locked time-stretching, `rubato` vinyl-style pitch-warping, automatic EBU R128 loudness leveling, and lookahead true-peak limiting.
 3. **N-Deck / N-Bus Extensibility:** v1 exposes 2 decks (`A`, `B`) by default, but the mixer graph, DSL, and Timeline IR model decks and FX buses as dynamic named channels.
 4. **Bidirectional DSL ↔ GUI Truth:** The `.mix` DSL file is the persistent source of truth. It parses into a **span-preserving AST**, compiles into a **Timeline IR**, and supports targeted AST patching from GUI slider/keyframe edits without destroying comments, formatting, or templates.
-5. **Transport-Agnostic Backend API:** `mix-engine` exposes an async `EngineService` trait + event stream. `mix-cli` calls it directly; the future Tauri GUI (`mix-tauri`) wraps it in IPC commands.
+5. **Transport-Agnostic Backend API:** `mix-engine` exposes a synchronous `EngineService` struct and live `PreviewTransport`, while `mix-app` coordinates shared desktop/CLI workflows (`AppPaths`, `LibraryService`, setlist editing, `.djmix.zip` bundles, and export). `mix-cli` and `mix-tauri` both call into `mix-app`.
 
 ---
 
@@ -22,13 +22,17 @@
 DjMixScripter/
 ├── Cargo.toml                  # Workspace manifest (GPLv3)
 ├── crates/
-│   ├── mix-types/              # Pure data types: Timeline IR, DTOs, errors, IPC structs
-│   ├── mix-analysis/           # FLAC decoding, beatgrid/downbeat/key analysis, waveform peaks, cache
+│   ├── mix-types/              # Pure data types: Timeline IR, TempoMap, DTOs, errors, IPC structs
+│   ├── mix-analysis/           # FLAC decoding (claxon), beatgrid/downbeat/key analysis, peaks, cache
 │   ├── mix-dsp/                # AudioGraph, 64-bit DSP nodes, RubberBand FFI, Rubato, LUFS, Limiter
+│   ├── mix-stems/              # HTDemucs 4-stem separation and content-addressed stem cache
 │   ├── mix-dsl/                # Lexer, span-preserving AST, template expander, IR compiler, AST patcher
-│   ├── mix-engine/             # TempoMap, streaming track loader, render/preview/export, EngineService
-│   ├── mix-cli/                # CLI binary (`djmix render|preview|analyze|check|export-meta`)
-│   └── mix-tauri/              # Desktop app host (see GUI_DESIGN.md)
+│   ├── mix-set/                # `.set` setlists, `.trans` transition store, grid overrides, v1 import
+│   ├── mix-library/            # Library index, folders/crates, album art, track relocation, data paths
+│   ├── mix-engine/             # Streaming track loader, render/preview/export, EngineService
+│   ├── mix-app/                # Shared app services: AppPaths, LibraryService, setlist/bundle/export
+│   ├── mix-cli/                # CLI binary (`djmix render|preview|analyze|check|export-meta|set`)
+│   └── mix-tauri/              # Thin Tauri v2 desktop host (see GUI_DESIGN.md)
 ├── ui/                         # Svelte 5 frontend for mix-tauri
 └── docs/
     ├── FEASIBILITY.md
@@ -431,8 +435,8 @@ Internal processing runs in fixed blocks (default `512` frames, `48_000 Hz`, ste
 - **Library queue (`mix-tauri`):** imported tracks are analyzed by several worker threads at once (half the cores, at most four: each analysis is single-threaded and peaks near 2 GB). A release build takes about 3 s per track on an M-series Mac; a debug build is about 20 times slower. Each finished track is saved immediately, so quitting mid-analysis loses only the tracks in progress: tracks saved as *Analyzing* are queued again on the next launch. Cache entries and `library/index.json` are written with `write_atomic` (temporary file, flushed, then renamed), so a quit or crash mid-write leaves the old file or the new one, never a truncated one; an index that still fails to load is moved aside to `index.json.unreadable` rather than overwritten.
 
 ### 7.2 Streaming FLAC Reader & Writer (`mix-engine`)
-- **Reader:** `symphonia` decodes only tracks active within `[cursor - 2s, cursor + 10s]` on a dedicated worker thread, keeping memory bounded (< 150 MB even for 3-hour sets).
-- **Writer:** `flacenc` (24-bit FLAC output by default, configurable compression level).
+- **Reader:** `claxon` decodes only tracks active around the playhead on a background prefetcher thread, keeping memory bounded.
+- **Writer:** `libFLAC` via `libflac-sys` (24-bit FLAC output by default).
 
 ### 7.3 Debugging, Previewing & Metadata Export
 - **Transition / Range Export:** `render_range(start, end, output_path)` renders any time window or named transition (with configurable pre-roll/post-roll, e.g., ±4 bars) to FLAC in seconds.
@@ -464,7 +468,7 @@ The backend exposes a clean async Rust API (`mix-engine::EngineService`) that `m
 
 1. **M1 — DSP & Tempo Core:** `mix-types` + `mix-dsp` (`RubberBand` FFI, `rubato`, LR4 isolator EQ, ZDF-SVF filter, `ebur128`, true-peak limiter) + `TempoMap` math.
    - *Verify:* Unit tests for `beat_to_sample` / `sample_to_beat` round-trips across ramps; null-test LR4 crossover unity sum; verify 0 dBTP ceiling on limiter.
-2. **M2 — Analysis & Streaming FLAC:** `mix-analysis` (`beat-this-rs`, `stratum-dsp`, cache) + streaming `symphonia` reader + `flacenc` writer.
+2. **M2 — Analysis & Streaming FLAC:** `mix-analysis` (`beat-this-rs`, `stratum-dsp`, cache) + streaming `claxon` reader + `libFLAC` writer.
    - *Verify:* Analyze test FLACs, render 2-track beatmatched blend with tempo ramp, verify with `--click-track`.
 3. **M3 — Custom DSL & Bidirectional AST:** `mix-dsl` parser, template/preset expander, IR compiler, and CST patcher.
    - *Verify:* Golden tests for DSL → IR compilation; round-trip tests ensuring `apply_ast_patch` preserves comments and formatting.
