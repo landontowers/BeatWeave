@@ -250,60 +250,90 @@ fn parse_effect(stmt: &str) -> Result<(MixScript, String, usize), SetError> {
     Ok((script, wrapped, PREFIX.len()))
 }
 
-/// The times in an effect statement: `(span in the statement, beats)`. Inside a lane, plain
-/// beats, `bar X.Y` and `+Nb`/`-Nb` all count from the lane's zero (`t = 0`), as inside a v1
-/// song block.
-fn effect_times(stmt: &str) -> Result<Vec<(Span, f64)>, SetError> {
+/// One time in an effect statement.
+#[derive(Debug, Clone, Copy)]
+struct EffectTime {
+    /// Where it is written in the statement (a leading `+` included).
+    span: Span,
+    /// When it is, in beats from the lane's zero.
+    beats: f64,
+    /// For a `+Nb`/`-Nb` inside an `at X { ... }` block, when `X` is (from the lane's zero):
+    /// such a time counts from `X`, not from the lane's zero.
+    anchor: Option<f64>,
+    /// Whether something happens then. An `at` block's own time only places its body.
+    point: bool,
+}
+
+/// The times in an effect statement. Inside a lane, plain beats, `bar X.Y` and `+Nb`/`-Nb`
+/// all count from the lane's zero (`t = 0`), as inside a v1 song block; only inside an
+/// `at X { ... }` block do `+Nb`/`-Nb` count from `X` instead.
+fn effect_times(stmt: &str) -> Result<Vec<EffectTime>, SetError> {
     let (script, _, prefix) = parse_effect(stmt)?;
     let play = first_play(&script).ok_or_else(|| SetError::Invalid(format!("effect `{stmt}`")))?;
     let mut out = Vec::new();
     for e in &play.effects {
-        collect_times(stmt, &e.node, prefix, &mut out)?;
+        collect_times(stmt, &e.node, prefix, None, &mut out)?;
     }
-    out.sort_by_key(|(s, _)| s.start);
+    out.sort_by_key(|t| t.span.start);
     Ok(out)
 }
 
-fn collect_times(stmt: &str, node: &TimelineStmt, prefix: usize, out: &mut Vec<(Span, f64)>) -> Result<(), SetError> {
-    let mut push = |t: &mix_dsl::ast::Spanned<TimeExpr>| -> Result<(), SetError> {
-        let beats = match &t.node {
-            TimeExpr::BarBeat(bar, beat) => (bar - 1.0) * 4.0 + (beat - 1.0),
-            TimeExpr::AbsoluteBeats(e) => match number(&e.node) {
-                Some((n, Unit::Beats | Unit::None)) => n,
-                _ => return Err(SetError::Invalid(format!("effect `{stmt}`: write times as plain beats, like `16b`"))),
-            },
-            TimeExpr::RelativeBeats(e) => match number(&e.node) {
-                Some((n, Unit::Beats | Unit::None)) => n,
-                _ => return Err(SetError::Invalid(format!("effect `{stmt}`: write times as plain beats, like `16b`"))),
-            },
+/// Collects the times of `node` into `out`. `anchor` is the enclosing `at` block's time, if
+/// any. An `at` block's body is collected with the block's time as its anchor, so a relative
+/// time there is read (and later rewritten) as relative to the block, which moves with it.
+fn collect_times(
+    stmt: &str,
+    node: &TimelineStmt,
+    prefix: usize,
+    anchor: Option<f64>,
+    out: &mut Vec<EffectTime>,
+) -> Result<(), SetError> {
+    let mut push = |t: &mix_dsl::ast::Spanned<TimeExpr>, point: bool| -> Result<f64, SetError> {
+        let beats = |e: &mix_dsl::ast::Spanned<Expr>| match number(&e.node) {
+            Some((n, Unit::Beats | Unit::None)) => Ok(n),
+            _ => Err(SetError::Invalid(format!("effect `{stmt}`: write times as plain beats, like `16b`"))),
+        };
+        let mut span = Span { start: t.span.start - prefix, end: t.span.end - prefix };
+        let (beats, anchor) = match &t.node {
+            TimeExpr::BarBeat(bar, beat) => ((bar - 1.0) * 4.0 + (beat - 1.0), None),
+            TimeExpr::AbsoluteBeats(e) => (beats(e)?, None),
+            TimeExpr::RelativeBeats(e) => {
+                // The parser leaves a leading `+` out of the span: take it in, so the time can
+                // be rewritten whole (as plain beats, or with its sign).
+                let before = stmt[..span.start].trim_end();
+                if before.ends_with('+') {
+                    span.start = before.len() - 1;
+                }
+                (anchor.unwrap_or(0.0) + beats(e)?, anchor)
+            }
             TimeExpr::Seconds(_) => {
                 return Err(SetError::Invalid(format!("effect `{stmt}`: times must be in beats, not seconds")));
             }
         };
-        out.push((Span { start: t.span.start - prefix, end: t.span.end - prefix }, beats));
-        Ok(())
+        out.push(EffectTime { span, beats, anchor, point });
+        Ok(beats)
     };
     match node {
         TimelineStmt::SetParam(sp) => {
             if let Some(t) = &sp.at {
-                push(t)?;
+                push(t, true)?;
             }
         }
         TimelineStmt::Ramp(r) => {
-            push(&r.from_at)?;
+            push(&r.from_at, true)?;
             for leg in &r.legs {
-                push(&leg.to_at)?;
+                push(&leg.to_at, true)?;
             }
         }
         TimelineStmt::UsePreset(u) => {
             if let Some(t) = &u.at {
-                push(t)?;
+                push(t, true)?;
             }
         }
         TimelineStmt::At(block) => {
-            push(&block.at)?;
+            let at = push(&block.at, false)?;
             for s in &block.body {
-                collect_times(stmt, &s.node, prefix, out)?;
+                collect_times(stmt, &s.node, prefix, Some(at), out)?;
             }
         }
         TimelineStmt::Play(_) | TimelineStmt::ApplyTemplate(_) => {
@@ -313,11 +343,12 @@ fn collect_times(stmt: &str, node: &TimelineStmt, prefix: usize, out: &mut Vec<(
     Ok(())
 }
 
-/// The earliest and latest time in an effect statement.
+/// The earliest and latest time anything happens in an effect statement (from the lane's
+/// zero; an `at` block's own time is not one).
 pub(crate) fn effect_range(stmt: &str) -> Result<Option<(f64, f64)>, SetError> {
-    let times = effect_times(stmt)?;
-    let lo = times.iter().map(|(_, b)| *b).fold(f64::INFINITY, f64::min);
-    let hi = times.iter().map(|(_, b)| *b).fold(f64::NEG_INFINITY, f64::max);
+    let times: Vec<f64> = effect_times(stmt)?.into_iter().filter(|t| t.point).map(|t| t.beats).collect();
+    let lo = times.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     Ok(times.first().map(|_| (lo, hi)))
 }
 
@@ -326,11 +357,20 @@ pub(crate) fn shift_effect(stmt: &str, offset: f64) -> Result<String, SetError> 
     map_effect_times(stmt, |b| b + offset)
 }
 
-/// The statement with every time `b` replaced by `f(b)`, written as plain beats.
+/// The statement with every time `b` (from the lane's zero) replaced by `f(b)`, written as
+/// plain beats. A relative time inside an `at` block stays relative: it becomes the distance
+/// from the block's new time, `f(b) - f(anchor)`.
 pub(crate) fn map_effect_times(stmt: &str, f: impl Fn(f64) -> f64) -> Result<String, SetError> {
     let mut out = stmt.to_string();
-    for (span, beats) in effect_times(stmt)?.into_iter().rev() {
-        out.replace_range(span.start..span.end, &fmt_beats(f(beats)));
+    for t in effect_times(stmt)?.into_iter().rev() {
+        let text = match t.anchor {
+            None => fmt_beats(f(t.beats)),
+            Some(anchor) => {
+                let d = fmt_beats(f(t.beats) - f(anchor));
+                if d.starts_with('-') { d } else { format!("+{d}") }
+            }
+        };
+        out.replace_range(t.span.start..t.span.end, &text);
     }
     Ok(out)
 }
@@ -353,6 +393,20 @@ pub(crate) fn aim_effect_at_deck(stmt: &str, deck: &str) -> Result<String, SetEr
         _ => None,
     };
     match word(0) {
+        // An `at` block: each statement in its body is aimed.
+        Some("at") => {
+            let (script, _, prefix) = parse_effect(stmt)?;
+            let Some(TimelineStmt::At(block)) = first_play(&script).and_then(|p| p.effects.first()).map(|e| &e.node)
+            else {
+                return Err(SetError::Invalid(format!("effect `{stmt}`")));
+            };
+            let mut out = stmt.to_string();
+            for s in block.body.iter().rev() {
+                let (start, end) = (s.span.start - prefix, s.span.end - prefix);
+                out.replace_range(start..end, &aim_effect_at_deck(&stmt[start..end], deck)?);
+            }
+            Ok(out)
+        }
         Some("set" | "ramp" | "point") => match (word(1), tokens.get(1)) {
             (Some("deck" | "bus" | "crossfader" | "tempo"), _) => Ok(stmt.to_string()),
             (Some(_), Some(t)) => {
@@ -411,6 +465,25 @@ mod tests {
         );
         // A `#` inside quotes is text, not a comment, and the text keeps its spaces.
         assert_eq!(one_line("use preset \"a  # b\"\n  at 4b # why"), "use preset \"a  # b\" at 4b");
+    }
+
+    #[test]
+    fn relative_times_inside_an_at_block_count_from_the_block() {
+        // `+4b` inside `at 4b { }` is at 8: it moves with the block, not on its own.
+        let at = "at 4b { set fader = 0% at +4b }";
+        assert_eq!(effect_range(at).unwrap(), Some((8.0, 8.0)));
+        let shifted = shift_effect(at, 64.0).unwrap();
+        assert_eq!(shifted, "at 68b { set fader = 0% at +4b }");
+        assert_eq!(effect_range(&shifted).unwrap(), Some((72.0, 72.0)));
+        // Stretched to twice the length, the distance from the block doubles too.
+        assert_eq!(map_effect_times(at, |b| b * 2.0).unwrap(), "at 8b { set fader = 0% at +8b }");
+        assert_eq!(map_effect_times(at, |b| b - 12.0).unwrap(), "at -8b { set fader = 0% at +4b }");
+        assert_eq!(aim_effect_at_deck(at, "B").unwrap(), "at 4b { set deck[B].fader = 0% at +4b }");
+        // Plain beats inside the block still count from the lane's zero.
+        assert_eq!(effect_range("at 12b { set fader = 0% at 2b }").unwrap(), Some((2.0, 2.0)));
+        assert_eq!(effect_range("at 12b { ramp fader from 0% at +0b to 100% at +8b }").unwrap(), Some((12.0, 20.0)));
+        // Outside any `at` block, `+Nb` counts from the lane's zero and is written as plain beats.
+        assert_eq!(shift_effect("set fader = 0% at +4b", 64.0).unwrap(), "set fader = 0% at 68b");
     }
 
     #[test]

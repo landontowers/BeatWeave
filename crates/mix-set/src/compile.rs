@@ -682,6 +682,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn relative_lane_times_land_where_the_lane_says() {
+        // The lane is placed inside `at 64b { }`, where `+Nb` counts from 64: a lane's `+3b`
+        // is beat 67, and `+4b` inside the lane's own `at 2b { }` is beat 70.
+        let songs = library(256.0);
+        let mut t = sample("tr_ab", "a", "b");
+        t.from_effects.push("set fader = 50% at +3b".into());
+        t.from_effects.push("at 2b { set fader = 30% at +4b }".into());
+        assert!(t.problems().is_empty(), "{:?}", t.problems());
+        let compiled = compile_setlist(&setlist("ab"), &TransitionStore::in_memory(vec![t]), &songs).unwrap();
+        assert_eq!(compiled.joints[0].at_beat, 64.0);
+        let mix = compiles_in_v1(&compiled.script);
+        let fader = mix.automations.iter().find(|a| a.target == ParamTarget::DeckFader { deck: "A".into() }).unwrap();
+        let at = |value: f64| {
+            fader.keyframes.iter().filter(|k| (k.value - value).abs() < 1e-9).map(|k| k.time.beat).collect::<Vec<_>>()
+        };
+        assert_eq!(at(0.5), [67.0], "{}", compiled.script);
+        assert_eq!(at(0.3), [70.0], "{}", compiled.script);
+    }
+
+    #[test]
     fn transitions_that_do_not_fit_fall_back_to_auto() {
         let songs = library(256.0);
         // b→c starts at b's beat 8, inside the a→b transition (which ends at b's beat 16).
