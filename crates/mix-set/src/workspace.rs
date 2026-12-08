@@ -554,11 +554,17 @@ pub fn read_workspace(
     t.name = original.name.clone();
     t.revision = original.revision;
     t.is_default = original.is_default;
+    // A setting the transition had stays its own, even when the setlist happens to have the
+    // same value: in another setlist it must still apply. One it didn't have is its own only
+    // where it differs from the setlist's (it was inherited otherwise). A removed one is gone.
     t.fx = imported
         .setlist
         .fx
         .into_iter()
-        .filter(|(k, v)| setlist_fx.iter().find(|(sk, _)| sk == k).is_none_or(|(_, sv)| sv != v))
+        .filter(|(k, v)| {
+            original.fx.iter().any(|(ok, _)| ok == k)
+                || setlist_fx.iter().find(|(sk, _)| sk == k).is_none_or(|(_, sv)| !same_setting(sv, v))
+        })
         .collect();
     // A kept copy is named by its fingerprint: keep the name the clip was saved under.
     for c in &mut t.clips {
@@ -579,6 +585,15 @@ pub fn read_workspace(
         }
     }
     Ok(EditedTransition { transition: t, grids: imported.grids, notes: imported.notes, moved, clip_files, tempos })
+}
+
+/// Whether two effect settings' values are the same: as numbers when both are (`1` and `1.0`
+/// are), else as text.
+fn same_setting(a: &str, b: &str) -> bool {
+    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+        (Ok(x), Ok(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+        _ => a.trim() == b.trim(),
+    }
 }
 
 #[cfg(test)]
@@ -646,6 +661,20 @@ mod tests {
         assert!(back.grids.is_empty());
         assert!(back.transition.same_as(&saved), "{}\n---\n{}", back.transition.to_text(), saved.to_text());
         assert_eq!(back.transition.id, "tr_ab");
+
+        // The transition's own `riser_style = 1` stays its own in a setlist that also has 1,
+        // so it still applies in a setlist that doesn't.
+        let mut also = set.clone();
+        also.fx.push(("riser_style".into(), "1".into()));
+        let compiled_also = compile_setlist(&also, &store, &songs).unwrap();
+        let src_also = transition_workspace(&also, &compiled_also, 0, &songs, files.media).unwrap();
+        let back_also = read_workspace(&src_also, &saved, &also.fx, &songs, files).unwrap();
+        assert_eq!(back_also.transition.fx, saved.fx);
+        // An inherited setting written as the same number is still inherited.
+        let respelled = src.replace("echo_feedback = 0.4\n", "echo_feedback = 0.40\n");
+        assert_ne!(respelled, src);
+        let back_respelled = read_workspace(&respelled, &saved, &set.fx, &songs, files).unwrap();
+        assert_eq!(back_respelled.transition.fx, saved.fx);
 
         // Moving B two beats later in the editor shortens the transition by two beats.
         let moved = src.replace("on deck B at 32b", "on deck B at 34b");
