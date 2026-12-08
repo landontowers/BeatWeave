@@ -11,7 +11,7 @@ import type {
   LibraryImported,
   LibraryOrganized,
   OrganizeAction,
-  PeakBucket,
+  PeakTexels,
   PlaybackCursor,
   ProjectSnapshot,
   RenderOptions,
@@ -328,18 +328,20 @@ export const backendIpc = {
     return invoke('apply_ast_patch', { patch });
   },
 
-  getWaveformPeaks(
+  async getWaveformPeaks(
     trackId: string,
     startSample: number,
     endSample: number,
     buckets: number,
-  ): Promise<PeakBucket[]> {
-    return invoke('get_waveform_peaks', {
+  ): Promise<PeakTexels> {
+    // Raw bytes, 4 per bucket (see `PeakTexels`): an ArrayBuffer from Tauri, a plain array from a mock.
+    const raw = await invoke<ArrayBuffer | number[]>('get_waveform_peaks', {
       trackId,
       startSample,
       endSample,
       buckets,
     });
+    return raw instanceof ArrayBuffer ? new Uint8Array(raw) : Uint8Array.from(raw);
   },
 
   playRange(

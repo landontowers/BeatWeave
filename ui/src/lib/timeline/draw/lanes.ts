@@ -1,4 +1,4 @@
-import type { CompiledMix, Keyframe, LibraryEntry, PeakBucket } from '../../../ipc/types';
+import type { CompiledMix, Keyframe, LibraryEntry, PeakTexels } from '../../../ipc/types';
 import { curveShape, curveTypeForTension } from '../../curves.ts';
 import { collectCombinableSplitSeams } from '../../clipSplitSeam.ts';
 import type { EffectSelection } from '../../effectRange.ts';
@@ -7,6 +7,7 @@ import type { ManipSpec } from '../../manipSpecs.ts';
 import type { SyncedMoveResult } from '../../placementSelection.ts';
 import { buildSongColorMap, songColorByIndex } from '../../songColors.ts';
 import { formatDeckClipLabel } from '../../trackLabel.ts';
+import { PEAK_TEXEL, peakCount, peakValue } from '../../peakTexels.ts';
 import { beatToX, evalMixBpmAtBeat, valToY } from '../geometry.ts';
 import {
   CLIP_PAD_Y,
@@ -18,6 +19,9 @@ import {
   type PlacementDrag,
   type TrimDrag,
 } from '../gestures.ts';
+
+/** A track whose peaks have not arrived. */
+const EMPTY_PEAKS: PeakTexels = new Uint8Array(0);
 
 export interface LanesViewModel {
   width: number;
@@ -31,7 +35,7 @@ export interface LanesViewModel {
   totalBeats: number;
   beatMarkerStep: number;
   compiled: CompiledMix | null;
-  peaksByTrack: Record<string, PeakBucket[]>;
+  peaksByTrack: Record<string, PeakTexels>;
   libraryTracks: LibraryEntry[];
   specs: ManipSpec[];
   activeSingleSpec: ManipSpec | null;
@@ -187,9 +191,9 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
         }
         ctx.lineWidth = 1;
 
-        const peaks = vm.peaksByTrack[p.track_id] ?? [];
+        const peaks = vm.peaksByTrack[p.track_id] ?? EMPTY_PEAKS;
         const asset = snap.tracks[p.track_id];
-        if (!usingGpu && peaks.length > 0 && w > 0) {
+        if (!usingGpu && peakCount(peaks) > 0 && w > 0) {
           const totalTrackBeats =
             asset && asset.sample_rate > 0
               ? ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60
@@ -212,7 +216,7 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
           const barStep = 0.5;
           const startPx = Math.max(0, Math.floor((drawX0 - x0) / barStep) * barStep);
           const endPx = Math.min(w, Math.ceil((drawX1 - x0) / barStep) * barStep);
-          const nPeaks = peaks.length;
+          const nPeaks = peakCount(peaks);
 
           for (let px = startPx; px < endPx; px += barStep) {
             const frac0 = startFrac + (px / w) * (endFrac - startFrac);
@@ -224,10 +228,11 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
             let mhPeak = 0;
             let fallbackPeak = 0;
             for (let bi = b0; bi < b1; bi++) {
-              const bk = peaks[bi];
-              if (bk.low > lowPeak) lowPeak = bk.low;
-              if (bk.mid_high > mhPeak) mhPeak = bk.mid_high;
-              const env = Math.max(Math.abs(bk.max), Math.abs(bk.min));
+              const low = peakValue(peaks, bi, PEAK_TEXEL.low);
+              const midHigh = peakValue(peaks, bi, PEAK_TEXEL.midHigh);
+              if (low > lowPeak) lowPeak = low;
+              if (midHigh > mhPeak) mhPeak = midHigh;
+              const env = peakValue(peaks, bi, PEAK_TEXEL.envelope);
               if (env > fallbackPeak) fallbackPeak = env;
             }
 

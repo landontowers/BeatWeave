@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import { FLAC_FILTER, MIX_FILTER, SETLIST_FILTER } from '../src/lib/dialogFilters.ts';
@@ -74,7 +76,9 @@ import {
   selectPlacementsInBox,
   toggleSelectionId,
 } from '../src/lib/placementSelection.ts';
-import { encodePeakTexel, packedTextureDimensions } from '../src/lib/glWaveform.ts';
+import { encodePeakTexel, packedTextureDimensions, paddedTexels } from '../src/lib/glWaveform.ts';
+import { PEAK_TEXEL, peakCount, peakValue } from '../src/lib/peakTexels.ts';
+import type { PeakBucket } from '../src/ipc/types.ts';
 import { buildSongColorMap, songColorByIndex } from '../src/lib/songColors.ts';
 import {
   collectCombinableSplitSeams,
@@ -478,7 +482,20 @@ test('glWaveform packs oversized peak counts into tiled 2D RGBA8 textures accura
   assert.equal(Math.round((buf[4] / 255) * 200) / 100, 1.0);
   assert.equal(Math.round((buf[5] / 255) * 200) / 100, 0.5);
   assert.equal(Math.round((buf[6] / 255) * 200) / 100, 1.0);
-  assert.equal(buf[7], 255);
+  assert.equal(Math.round((buf[7] / 255) * 200) / 100, 0.4);
+
+  // The backend sends the same bytes (`peak_texels` in mix-tauri, checked against this fixture).
+  const fixture = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'ipc', 'contract.json'), 'utf8'));
+  const { buckets, bytes } = fixture.peakTexels;
+  const packed = new Uint8Array(buckets.length * PEAK_TEXEL.size);
+  buckets.forEach((b: PeakBucket, i: number) => encodePeakTexel(b, packed, i * PEAK_TEXEL.size));
+  assert.deepEqual(Array.from(packed), bytes);
+  assert.equal(peakCount(packed), 2);
+  assert.equal(peakValue(packed, 0, PEAK_TEXEL.low), (128 / 255) * 2);
+
+  // A texture with spare texels is zero-padded; one that fits exactly is used as it is.
+  assert.equal(paddedTexels(packed, 2, 1), packed);
+  assert.deepEqual(Array.from(paddedTexels(packed, 3, 1)), [...bytes, 0, 0, 0, 0]);
 });
 
 test('effectPlacement requires a covering song for deck effects and bounds drags to that song', () => {

@@ -416,6 +416,18 @@ test('every invoke command and argument key in client.ts matches Rust tauri comm
   }
 });
 
+test('waveform peaks travel as raw texel bytes, not JSON', () => {
+  const mainRs = readFileSync(MAIN_RS_PATH, 'utf8');
+  const clientTs = readFileSync(CLIENT_PATH, 'utf8');
+  const rustFn = mainRs.match(/fn get_waveform_peaks\([^)]*\)\s*->\s*([^{]+)\{/);
+  assert.ok(rustFn, 'get_waveform_peaks not found in main.rs');
+  assert.match(rustFn[1], /tauri::ipc::Response/);
+  const clientFn = clientTs.match(/getWaveformPeaks\([^)]*\):\s*Promise<([^>]+)>/);
+  assert.ok(clientFn, 'getWaveformPeaks not found in client.ts');
+  assert.equal(clientFn[1], 'PeakTexels');
+  assert.match(clientTs, /instanceof ArrayBuffer \? new Uint8Array\(raw\)/);
+});
+
 test('every listen event in client.ts is emitted by mix-tauri', () => {
   const mainRs = readFileSync(MAIN_RS_PATH, 'utf8');
   const v2Rs = readFileSync(V2_RS_PATH, 'utf8');

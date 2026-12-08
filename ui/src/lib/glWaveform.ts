@@ -1,11 +1,13 @@
 /**
  * GPU-accelerated WebGL2 dual-band stereo waveform renderer.
  *
- * Uploads each track's downsampled `PeakBucket[]` once into a tiled RGBA8 GPU texture and
- * renders every visible clip as a single textured quad whose fragment shader evaluates
- * pixel-column peaks (<250 Hz low-end orange + >=250 Hz mid/high cyan) directly on the GPU.
+ * Uploads each track's peak texels (`PeakTexels`, RGBA8 bytes from the backend) once into a
+ * tiled GPU texture and renders every visible clip as a single textured quad whose fragment
+ * shader evaluates pixel-column peaks (<250 Hz low-end orange + >=250 Hz mid/high cyan)
+ * directly on the GPU.
  */
-import type { PeakBucket } from '../ipc/types';
+import type { PeakBucket, PeakTexels } from '../ipc/types';
+import { PEAK_TEXEL, peakCount } from './peakTexels.ts';
 
 export interface GlClipDraw {
   trackId: string;
@@ -29,14 +31,26 @@ export function packedTextureDimensions(
   return { width, height };
 }
 
-/** Packs `[low, mid_high, max(|max|, |min|)]` normalized over `[0, 2.0]` into RGBA8 bytes. */
+/**
+ * Packs `[low, mid_high, max(|max|, |min|), rms]` normalized over `[0, 2.0]` into RGBA8 bytes,
+ * as the backend's `peak_texels` does (the shader reads only RGB). The reference for the format.
+ */
 export function encodePeakTexel(b: PeakBucket, out: Uint8Array, byteOffset: number): void {
   const toByte = (v: number) => Math.min(255, Math.max(0, Math.round((Math.max(0, v) * 0.5) * 255)));
   const fallback = Math.max(Math.abs(b.max), Math.abs(b.min));
   out[byteOffset] = toByte(b.low);
   out[byteOffset + 1] = toByte(b.mid_high);
   out[byteOffset + 2] = toByte(fallback);
-  out[byteOffset + 3] = 255;
+  out[byteOffset + 3] = toByte(b.rms);
+}
+
+/** `texels` padded with zeros to fill a `width` x `height` texture (as they are when they do). */
+export function paddedTexels(texels: Uint8Array, width: number, height: number): Uint8Array {
+  const size = width * height * PEAK_TEXEL.size;
+  if (texels.length === size) return texels;
+  const data = new Uint8Array(size);
+  data.set(texels.subarray(0, Math.min(texels.length, size)));
+  return data;
 }
 
 const VERT_SRC = `#version 300 es
@@ -140,7 +154,7 @@ void main() {
 `;
 
 interface TrackTextureEntry {
-  bucketsRef: PeakBucket[];
+  bucketsRef: PeakTexels;
   texture: WebGLTexture;
   texWidth: number;
   count: number;
@@ -246,7 +260,7 @@ export class WebGlWaveformRenderer {
     return new WebGlWaveformRenderer(gl, prog, fillProg);
   }
 
-  syncTracks(peaksByTrack: Record<string, PeakBucket[]>): void {
+  syncTracks(peaksByTrack: Record<string, PeakTexels>): void {
     const gl = this.gl;
     for (const [id, entry] of this.trackCache) {
       if (!(id in peaksByTrack)) {
@@ -259,16 +273,14 @@ export class WebGlWaveformRenderer {
       const prev = this.trackCache.get(id);
       if (prev && prev.bucketsRef === buckets) continue;
       if (prev) gl.deleteTexture(prev.texture);
-      if (buckets.length === 0) {
+      const count = peakCount(buckets);
+      if (count === 0) {
         this.trackCache.delete(id);
         continue;
       }
 
-      const { width, height } = packedTextureDimensions(buckets.length, this.maxTexSize);
-      const data = new Uint8Array(width * height * 4);
-      for (let i = 0; i < buckets.length; i++) {
-        encodePeakTexel(buckets[i], data, i * 4);
-      }
+      const { width, height } = packedTextureDimensions(count, this.maxTexSize);
+      const data = paddedTexels(buckets, width, height);
 
       const tex = gl.createTexture();
       if (!tex) continue;
@@ -284,7 +296,7 @@ export class WebGlWaveformRenderer {
         bucketsRef: buckets,
         texture: tex,
         texWidth: width,
-        count: buckets.length,
+        count,
       });
     }
   }
