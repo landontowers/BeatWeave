@@ -20,6 +20,9 @@ pub type DecodedAudio = DecodedFlacF32;
 pub type DecodedTrackStems = [Arc<DecodedAudio>; 4];
 pub type RenderedBlock<'a> = (&'a [f64], &'a [f64], usize);
 type LiveStemsHandle = Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>;
+/// Told `(song path, error)` when a song's cached stems can't be read, so the library can mark
+/// them failed. The song then plays its full mix. Called off the audio threads.
+pub type StemFailureHook = Arc<dyn Fn(&std::path::Path, &str) + Send + Sync>;
 
 fn empty_decoded(sample_rate: u32) -> Arc<DecodedAudio> {
     Arc::new(DecodedAudio {
@@ -741,6 +744,7 @@ pub struct MixPlaybackEngine {
     warnings: Vec<String>,
     /// When to next tell the prefetcher what is coming (0: on the next block).
     next_prefetch_sample: u64,
+    on_stem_failure: Option<StemFailureHook>,
 }
 
 impl MixPlaybackEngine {
@@ -798,6 +802,7 @@ impl MixPlaybackEngine {
             allow_missing_sources: false,
             warnings: Vec::new(),
             next_prefetch_sample: 0,
+            on_stem_failure: None,
         })
     }
 
@@ -817,10 +822,17 @@ impl MixPlaybackEngine {
         self
     }
 
+    /// Reports songs whose cached stems are unreadable. Call before `try_with_prefetch`.
+    pub fn with_stem_failure_hook(mut self, hook: Option<StemFailureHook>) -> Self {
+        self.on_stem_failure = hook;
+        self
+    }
+
     /// Decodes tracks that start within `lookahead_sec` of the playhead on a background thread.
     /// Call after `with_stem_cache`, so stems are decoded there too.
     pub fn try_with_prefetch(mut self, lookahead_sec: f64) -> Result<Self, MixError> {
-        self.prefetch = Some(Prefetcher::start(self.mix.sample_rate, self.stem_cache.clone())?);
+        self.prefetch =
+            Some(Prefetcher::start(self.mix.sample_rate, self.stem_cache.clone(), self.on_stem_failure.clone())?);
         self.prefetch_lookahead_sec = lookahead_sec.max(1.0);
         Ok(self)
     }
@@ -938,6 +950,28 @@ impl MixPlaybackEngine {
         }
     }
 
+    /// Keeps the stems a prefetch brought for `track_id`, or remembers it has none (unreadable
+    /// stems are reported and the song plays its full mix).
+    fn absorb_prefetched_stems(&mut self, track_id: &str, got: &mut crate::prefetch::Prefetched) {
+        if let Some(stems) = got.stems.take() {
+            self.stems_cache.insert(track_id.to_string(), stems);
+        } else if got.checked_stems {
+            self.no_stems.insert(track_id.to_string());
+        }
+        if let Some(err) = got.stem_error.take() {
+            self.record_missing_warning(format!("stems unavailable for '{track_id}' ({err}); using full mix"));
+        }
+    }
+
+    /// A stem decode failed on this thread: the song plays its full mix.
+    fn stem_decode_failed(&mut self, track_id: &str, path: &std::path::Path, e: &MixError) {
+        self.no_stems.insert(track_id.to_string());
+        if let Some(hook) = &self.on_stem_failure {
+            hook(path, &e.to_string());
+        }
+        self.record_missing_warning(format!("stems unavailable for '{track_id}' ({e}); using full mix"));
+    }
+
     fn record_missing_warning(&mut self, msg: String) {
         if !self.warnings.contains(&msg) {
             self.warnings.push(msg);
@@ -957,18 +991,16 @@ impl MixPlaybackEngine {
             if need_stems && !self.stems_cache.contains_key(track_id) && !src.left.is_empty() {
                 if self.nonblocking_prefetch {
                     if let Some(prefetch) = self.prefetch.as_ref() {
-                        if let Some(got) = prefetch.try_take(track_id) {
-                            if let Some(stems) = got.stems {
-                                self.stems_cache.insert(track_id.to_string(), stems);
-                            } else if got.checked_stems {
-                                self.no_stems.insert(track_id.to_string());
-                            }
+                        if let Some(mut got) = prefetch.try_take(track_id) {
+                            self.absorb_prefetched_stems(track_id, &mut got);
                         } else if let Some(asset) = self.mix.tracks.get(track_id) {
                             prefetch.want_now(track_id.to_string(), asset.path.clone(), true);
                         }
                     }
-                } else if let (Some(sc), Some(asset)) = (self.stem_cache.as_ref(), self.mix.tracks.get(track_id)) {
-                    match decode_track_stems(&asset.path, Some(src.left.len()), self.mix.sample_rate, sc) {
+                } else if let (Some(sc), Some(path)) =
+                    (self.stem_cache.as_ref(), self.mix.tracks.get(track_id).map(|a| a.path.clone()))
+                {
+                    match decode_track_stems(&path, Some(src.left.len()), self.mix.sample_rate, sc) {
                         Ok(Some(stems)) => {
                             self.stems_cache.insert(track_id.to_string(), stems);
                             self.evict_lru_if_needed(self.max_cached_tracks, Some(track_id));
@@ -976,28 +1008,18 @@ impl MixPlaybackEngine {
                         Ok(None) => {
                             self.no_stems.insert(track_id.to_string());
                         }
-                        Err(e) if self.allow_missing_sources => {
-                            self.no_stems.insert(track_id.to_string());
-                            self.record_missing_warning(format!(
-                                "stems unavailable for '{track_id}' ({e}); using full mix"
-                            ));
-                        }
-                        Err(e) => return Err(e),
+                        Err(e) => self.stem_decode_failed(track_id, &path, &e),
                     }
                 }
             }
             return Ok((src, self.stems_cache.get(track_id).cloned(), false));
         }
 
-        if let Some(got) = self.prefetch.as_ref().and_then(|p| p.try_take(track_id)) {
+        if let Some(mut got) = self.prefetch.as_ref().and_then(|p| p.try_take(track_id)) {
             self.evict_lru_if_needed(self.max_cached_tracks.saturating_sub(1), Some(track_id));
             self.decoded_cache.insert(track_id.to_string(), Arc::clone(&got.source));
             self.touch_lru(track_id);
-            if let Some(stems) = got.stems {
-                self.stems_cache.insert(track_id.to_string(), stems);
-            } else if got.checked_stems {
-                self.no_stems.insert(track_id.to_string());
-            }
+            self.absorb_prefetched_stems(track_id, &mut got);
             self.evict_lru_if_needed(self.max_cached_tracks, Some(track_id));
             return Ok((got.source, self.stems_cache.get(track_id).cloned(), false));
         }
@@ -1055,11 +1077,7 @@ impl MixPlaybackEngine {
                 Ok(None) => {
                     self.no_stems.insert(track_id.to_string());
                 }
-                Err(e) if self.allow_missing_sources => {
-                    self.no_stems.insert(track_id.to_string());
-                    self.record_missing_warning(format!("stems unavailable for '{track_id}' ({e}); using full mix"));
-                }
-                Err(e) => return Err(e),
+                Err(e) => self.stem_decode_failed(track_id, &asset_path, &e),
             }
         }
         self.evict_lru_if_needed(self.max_cached_tracks, Some(track_id));
@@ -1380,15 +1398,11 @@ impl MixPlaybackEngine {
                 && ap.pending_load
                 && let Some(prefetch) = self.prefetch.as_ref()
             {
-                if let Some(got) = prefetch.try_take(&p_track_id) {
+                if let Some(mut got) = prefetch.try_take(&p_track_id) {
                     self.evict_lru_if_needed(self.max_cached_tracks.saturating_sub(1), Some(&p_track_id));
                     self.decoded_cache.insert(p_track_id.clone(), Arc::clone(&got.source));
                     self.touch_lru(&p_track_id);
-                    if let Some(stems) = got.stems {
-                        self.stems_cache.insert(p_track_id.clone(), stems);
-                    } else if got.checked_stems {
-                        self.no_stems.insert(p_track_id.clone());
-                    }
+                    self.absorb_prefetched_stems(&p_track_id, &mut got);
                     self.evict_lru_if_needed(self.max_cached_tracks, Some(&p_track_id));
 
                     let ap = self.active.get_mut(&p_id).unwrap();
@@ -1428,14 +1442,11 @@ impl MixPlaybackEngine {
             {
                 if let Some(stems) = self.stems_cache.get(&p_track_id) {
                     ap.stems = Some(stems.clone());
-                } else if let Some(prefetch) = self.prefetch.as_ref()
-                    && let Some(got) = prefetch.try_take(&p_track_id)
-                {
-                    if let Some(stems) = got.stems {
-                        self.stems_cache.insert(p_track_id.clone(), stems.clone());
-                        ap.stems = Some(stems);
-                    } else if got.checked_stems {
-                        self.no_stems.insert(p_track_id.clone());
+                } else if let Some(mut got) = self.prefetch.as_ref().and_then(|p| p.try_take(&p_track_id)) {
+                    self.absorb_prefetched_stems(&p_track_id, &mut got);
+                    let stems = self.stems_cache.get(&p_track_id).cloned();
+                    if let Some(ap) = self.active.get_mut(&p_id) {
+                        ap.stems = stems;
                     }
                 }
             }
@@ -2995,6 +3006,80 @@ mod tests {
         assert!(peak > 0.03, "expected prefetched audio after load, got peak={peak}");
         let warnings = eng.drain_warnings();
         assert!(warnings.iter().any(|w| w.contains("missing")), "expected warning for missing track, got {warnings:?}");
+    }
+
+    /// Writes a stem cache entry for `song` whose four stem files are not FLAC (`AUD-20`).
+    fn plant_unreadable_stems(cache_root: &std::path::Path, song: &std::path::Path) -> StemCache {
+        let sc = StemCache::new(cache_root).unwrap();
+        let hash = fingerprint_file(song).unwrap();
+        let dir = sc.entry_dir(&hash).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = mix_stems::CachedStemMetadata {
+            content_hash: hash.clone(),
+            model: "test".into(),
+            provider: mix_stems::ExecutionProviderKind::CpuSimd,
+            sample_rate: 44_100,
+            frames: 1,
+            elapsed_ms: 0,
+        };
+        std::fs::write(dir.join("stems.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+        for stem in StemKind::ALL {
+            std::fs::write(dir.join(format!("{}.flac", stem.as_str())), b"not a flac").unwrap();
+        }
+        assert!(sc.get_cached(&hash).is_some());
+        sc
+    }
+
+    /// A song with stem lanes whose stem cache is unreadable plays its full mix (not silence),
+    /// with a warning and a report to the library (`AUD-20`).
+    #[test]
+    fn unreadable_stems_play_the_full_mix_and_are_reported() {
+        let (mut mix, dir) = tone_mix("bad_stems", 1, 8.0);
+        mix.placements = vec![place(1, "t0", "A", 0.0, 8.0)];
+        let mut lane =
+            mix_types::AutomationTrack::new(ParamTarget::DeckStem { deck: "A".into(), stem: StemKind::Vocals }, 1.0);
+        lane.keyframes.push(mix_types::Keyframe {
+            time: mix_types::TimelineTime { beat: 0.0, sample: 0 },
+            value: 0.0,
+            curve: mix_types::CurveType::Linear,
+            origin: None,
+            connect_prev: false,
+            connect_next: false,
+        });
+        mix.automations.push(lane);
+        let song = mix.tracks["t0"].path.clone();
+        let sc = plant_unreadable_stems(&dir.path().join("cache"), &song);
+
+        for nonblocking in [false, true] {
+            let reported: Arc<std::sync::Mutex<Vec<(std::path::PathBuf, String)>>> = Arc::default();
+            let sink = Arc::clone(&reported);
+            let hook: StemFailureHook = Arc::new(move |p: &std::path::Path, e: &str| {
+                sink.lock().unwrap().push((p.to_path_buf(), e.to_string()));
+            });
+            let mut eng = MixPlaybackEngine::new(mix.clone(), HashMap::new(), 0.0, None, RenderOptions::default())
+                .unwrap()
+                .with_stem_cache(sc.clone())
+                .with_stem_failure_hook(Some(hook))
+                .with_silent_missing_sources(true);
+            if nonblocking {
+                eng = eng.with_prefetch(30.0).with_nonblocking_prefetch(true);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !eng.is_prefetched("t0") {
+                    eng.update_prefetch();
+                    assert!(std::time::Instant::now() < deadline, "t0 was never prefetched");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            let mut peak = 0.0_f64;
+            while let Some((l, _, n)) = eng.next_block().unwrap() {
+                peak = l[..n].iter().fold(peak, |m, s| m.max(s.abs()));
+            }
+            assert!(peak > 0.05, "nonblocking={nonblocking}: the song went silent (peak {peak})");
+            let warnings = eng.drain_warnings();
+            assert!(warnings.iter().any(|w| w.contains("stems unavailable")), "{warnings:?}");
+            let reported = reported.lock().unwrap();
+            assert!(reported.iter().any(|(p, _)| *p == song), "not reported: {reported:?}");
+        }
     }
 
     #[test]

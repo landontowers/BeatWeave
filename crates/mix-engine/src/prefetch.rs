@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use mix_types::{MixError, Relock};
 
 use crate::renderer::{
-    DecodedAudio, DecodedTrackStems, decode_and_resample_track_cancellable, decode_track_stems_cancellable,
+    DecodedAudio, DecodedTrackStems, StemFailureHook, decode_and_resample_track_cancellable,
+    decode_track_stems_cancellable,
 };
 
 /// A decoded track and its stems (when separated stems are cached and needed).
@@ -21,6 +22,8 @@ pub(crate) struct Prefetched {
     pub source: Arc<DecodedAudio>,
     pub stems: Option<DecodedTrackStems>,
     pub checked_stems: bool,
+    /// Why the cached stems could not be read: the song then plays its full mix.
+    pub stem_error: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -54,12 +57,16 @@ pub struct Prefetcher {
 }
 
 impl Prefetcher {
-    pub fn start(sample_rate: u32, stem_cache: Option<mix_stems::StemCache>) -> Result<Self, MixError> {
+    pub fn start(
+        sample_rate: u32,
+        stem_cache: Option<mix_stems::StemCache>,
+        on_stem_failure: Option<StemFailureHook>,
+    ) -> Result<Self, MixError> {
         let shared = Arc::new(Shared { state: Mutex::new(State::default()), work: Condvar::new() });
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("djmix-prefetch".into())
-            .spawn(move || run(&worker, sample_rate, stem_cache.as_ref()))
+            .spawn(move || run(&worker, sample_rate, stem_cache.as_ref(), on_stem_failure.as_ref()))
             .map_err(|e| MixError::DspInit(format!("failed to spawn prefetch thread: {e}")))?;
         Ok(Prefetcher { shared })
     }
@@ -131,7 +138,12 @@ impl Drop for Prefetcher {
     }
 }
 
-fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&mix_stems::StemCache>) {
+fn run(
+    shared: &Shared,
+    sample_rate: u32,
+    stem_cache: Option<&mix_stems::StemCache>,
+    on_stem_failure: Option<&StemFailureHook>,
+) {
     loop {
         let (job, cancel) = {
             let mut s = shared.state.relock();
@@ -155,17 +167,25 @@ fn run(shared: &Shared, sample_rate: u32, stem_cache: Option<&mix_stems::StemCac
         let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             decode_and_resample_track_cancellable(&job.path, sample_rate, Some(&cancel)).and_then(|d| {
                 let len = d.left.len();
-                let stems = if job.need_stems {
-                    match stem_cache {
-                        Some(sc) => {
-                            decode_track_stems_cancellable(&job.path, Some(len), sample_rate, sc, Some(&cancel))?
+                let mut stem_error = None;
+                let stems = match stem_cache.filter(|_| job.need_stems) {
+                    Some(sc) => {
+                        match decode_track_stems_cancellable(&job.path, Some(len), sample_rate, sc, Some(&cancel)) {
+                            Ok(stems) => stems,
+                            Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                            // Unreadable stems must not silence the song: it plays its full mix.
+                            Err(e) => {
+                                if let Some(hook) = on_stem_failure {
+                                    hook(&job.path, &e.to_string());
+                                }
+                                stem_error = Some(e.to_string());
+                                None
+                            }
                         }
-                        None => None,
                     }
-                } else {
-                    None
+                    None => None,
                 };
-                Ok(Prefetched { source: Arc::new(d), stems, checked_stems: job.need_stems })
+                Ok(Prefetched { source: Arc::new(d), stems, checked_stems: job.need_stems, stem_error })
             })
         }))
         .unwrap_or_else(|_| Err(MixError::DspProcess(format!("decoding {} panicked", job.path.display()))));

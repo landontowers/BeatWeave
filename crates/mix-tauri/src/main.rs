@@ -103,6 +103,21 @@ impl LibraryWorker {
         *self.engine.relock() = Some(engine);
     }
 
+    /// Marks a song's stems failed when playback finds its stem cache unreadable (`AUD-20`).
+    fn stem_failure_hook(self: &Arc<Self>) -> mix_engine::StemFailureHook {
+        let worker = Arc::downgrade(self);
+        Arc::new(move |path: &Path, err: &str| {
+            let Some(worker) = worker.upgrade() else { return };
+            let (snap, pending) = {
+                let mut guard = worker.index.relock();
+                guard.mark_stem_failed(&path.to_string_lossy(), format!("stem cache unreadable: {err}"));
+                (guard.snapshot(), guard.take_pending_writes())
+            };
+            worker.flush_writes(pending);
+            worker.emit_snapshot(&snap);
+        })
+    }
+
     /// Lets the engine pick up stems that just became ready.
     fn refresh_engine_stems(&self) {
         let engine = self.engine.relock().clone();
@@ -1848,7 +1863,8 @@ fn open_engine_and_library() -> (EngineService, Arc<LibraryWorker>, Option<Strin
 }
 
 fn main() {
-    let (engine, library, startup_warning) = open_engine_and_library();
+    let (mut engine, library, startup_warning) = open_engine_and_library();
+    engine.set_stem_failure_hook(library.stem_failure_hook());
     let live_mix = engine.live_mix_handle();
     let engine_arc = Arc::new(Mutex::new(engine));
     library.attach_engine(Arc::clone(&engine_arc));

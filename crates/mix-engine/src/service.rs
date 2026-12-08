@@ -13,7 +13,8 @@ use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
 use crate::renderer::{
     DEFAULT_AUDIO_CACHE_BYTES, DEFAULT_MAX_CACHED_TRACKS, DecodedAudio, DecodedTrackStems, MixPlaybackEngine,
-    RenderOptions, ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded, render_mix_range_with_stems,
+    RenderOptions, StemFailureHook, ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded,
+    render_mix_range_with_stems,
 };
 
 /// What kind of document is currently loaded in [`EngineService`].
@@ -74,6 +75,7 @@ pub struct EngineService {
     cache_dir: PathBuf,
     missing_tracks: Vec<MissingTrack>,
     relocated_tracks: Vec<String>,
+    on_stem_failure: Option<StemFailureHook>,
 }
 
 impl EngineService {
@@ -95,7 +97,15 @@ impl EngineService {
             cache_dir,
             missing_tracks: Vec::new(),
             relocated_tracks: Vec::new(),
+            on_stem_failure: None,
         })
+    }
+
+    /// Reports songs whose cached stems turn out unreadable (they then play their full mix), so
+    /// the library can mark their stems failed. Called without the engine's lock held where
+    /// possible, never on an audio thread.
+    pub fn set_stem_failure_hook(&mut self, hook: StemFailureHook) {
+        self.on_stem_failure = Some(hook);
     }
 
     /// Clears all cached track analysis entries (beatmarkers, BPM, peaks, metadata).
@@ -337,6 +347,7 @@ impl EngineService {
             .with_live_mix(rev, Arc::clone(&self.live_mix))
             .with_stems(self.stems_decoded.clone())
             .with_stem_cache(self.stem_cache.clone())
+            .with_stem_failure_hook(self.on_stem_failure.clone())
             .try_with_prefetch(PREFETCH_LOOKAHEAD_SEC)?
             .with_nonblocking_prefetch(true)
             .with_silent_missing_sources(true)
