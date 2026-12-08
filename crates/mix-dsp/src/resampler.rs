@@ -75,12 +75,16 @@ impl VinylResampler {
 }
 
 /// Fixed-ratio stereo sample-rate converter for a stream of blocks, e.g. from a mix's sample rate
-/// to the audio device's. Each call converts one block of up to `chunk_size` frames; a shorter
-/// final block is zero-padded.
+/// to the audio device's. Input of any length is queued and converted in whole chunks of
+/// `chunk_size` frames; frames short of a chunk wait for the next call, so a short block (the
+/// last one before a loop wraps) never has silence inserted after it (`AUD-15`). Call
+/// [`Self::flush`] at the real end of the stream to convert what is left.
 pub struct StreamResampler {
     inner: SincFixedIn<f64>,
     chunk_size: usize,
-    input: [Vec<f64>; 2],
+    /// Input frames not yet converted (fewer than `chunk_size` between calls).
+    pending: [Vec<f64>; 2],
+    chunk_out: [Vec<f64>; 2],
     output: [Vec<f64>; 2],
 }
 
@@ -102,40 +106,65 @@ impl StreamResampler {
         Ok(Self {
             inner,
             chunk_size,
-            input: [vec![0.0; chunk_size], vec![0.0; chunk_size]],
-            output: [vec![0.0; out_max], vec![0.0; out_max]],
+            pending: [Vec::with_capacity(2 * chunk_size), Vec::with_capacity(2 * chunk_size)],
+            chunk_out: [vec![0.0; out_max], vec![0.0; out_max]],
+            output: [Vec::with_capacity(2 * out_max), Vec::with_capacity(2 * out_max)],
         })
     }
 
-    /// Maximum number of output frames one [`Self::process`] call can emit.
+    /// Maximum number of output frames one [`Self::process`] call of up to `chunk_size` input
+    /// frames (or one [`Self::flush`]) can emit.
     pub fn max_output_frames(&self) -> usize {
-        self.output[0].len()
+        self.chunk_out[0].len()
     }
 
-    /// Converts one block (handling short trailing chunks without zero-padding),
-    /// returning the resampled `(left, right)` frames.
+    /// Queues one block and converts every whole chunk queued, returning the resampled
+    /// `(left, right)` frames (none when less than a chunk is queued).
     pub fn process(&mut self, left: &[f64], right: &[f64]) -> Result<(&[f64], &[f64]), MixError> {
-        let n = left.len().min(right.len()).min(self.chunk_size);
-        if n == 0 {
-            return Ok((&self.output[0][..0], &self.output[1][..0]));
-        }
-        let written = if n < self.chunk_size {
+        let n = left.len().min(right.len());
+        self.output[0].clear();
+        self.output[1].clear();
+        self.pending[0].extend_from_slice(&left[..n]);
+        self.pending[1].extend_from_slice(&right[..n]);
+        let mut start = 0;
+        while self.pending[0].len() - start >= self.chunk_size {
+            let end = start + self.chunk_size;
             let (_, written) = self
                 .inner
-                .process_partial_into_buffer(Some(&[&left[..n], &right[..n]]), &mut self.output, None)
-                .map_err(|e| MixError::DspProcess(format!("rubato partial process error: {e}")))?;
-            written
-        } else {
-            for (buf, src) in self.input.iter_mut().zip([left, right]) {
-                buf[..n].copy_from_slice(&src[..n]);
-            }
-            let (_, written) = self
-                .inner
-                .process_into_buffer(&self.input, &mut self.output, None)
+                .process_into_buffer(
+                    &[&self.pending[0][start..end], &self.pending[1][start..end]],
+                    &mut self.chunk_out,
+                    None,
+                )
                 .map_err(|e| MixError::DspProcess(format!("rubato process error: {e}")))?;
-            written
-        };
-        Ok((&self.output[0][..written], &self.output[1][..written]))
+            self.output[0].extend_from_slice(&self.chunk_out[0][..written]);
+            self.output[1].extend_from_slice(&self.chunk_out[1][..written]);
+            start = end;
+        }
+        self.pending[0].drain(..start);
+        self.pending[1].drain(..start);
+        Ok((&self.output[0], &self.output[1]))
+    }
+
+    /// Converts the frames still queued (zero-padded to a chunk): only at the end of a stream.
+    pub fn flush(&mut self) -> Result<(&[f64], &[f64]), MixError> {
+        self.output[0].clear();
+        self.output[1].clear();
+        if !self.pending[0].is_empty() {
+            let (_, written) = self
+                .inner
+                .process_partial_into_buffer(
+                    Some(&[&self.pending[0][..], &self.pending[1][..]]),
+                    &mut self.chunk_out,
+                    None,
+                )
+                .map_err(|e| MixError::DspProcess(format!("rubato partial process error: {e}")))?;
+            self.output[0].extend_from_slice(&self.chunk_out[0][..written]);
+            self.output[1].extend_from_slice(&self.chunk_out[1][..written]);
+            self.pending[0].clear();
+            self.pending[1].clear();
+        }
+        Ok((&self.output[0], &self.output[1]))
     }
 }
 
@@ -298,10 +327,54 @@ mod stream_tests {
     }
 
     #[test]
-    fn stream_resampler_pads_short_final_block() {
+    fn stream_resampler_flushes_a_short_final_block() {
         let mut rs = StreamResampler::new(48_000, 44_100, 256).unwrap();
-        let (l, r) = rs.process(&[0.5; 100], &[0.5; 100]).unwrap();
+        let (l, _) = rs.process(&[0.5; 100], &[0.5; 100]).unwrap();
+        assert!(l.is_empty(), "less than a chunk waits for more input");
+        let (l, r) = rs.flush().unwrap();
         assert_eq!(l.len(), r.len());
         assert!(!l.is_empty() && l.len() <= 256);
+    }
+
+    /// A short block (the last before a loop wraps) is followed by the next block's audio with
+    /// no inserted silence: feeding a sine in uneven blocks gives exactly the output of feeding
+    /// it in whole chunks (`AUD-15`).
+    #[test]
+    fn short_blocks_insert_no_silence() {
+        let (src, dst, chunk) = (44_100_u32, 48_000_u32, 512_usize);
+        let total = chunk * 60;
+        let sine: Vec<f64> =
+            (0..total).map(|i| 0.5 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / src as f64).sin()).collect();
+        let run = |sizes: &mut dyn Iterator<Item = usize>| -> Vec<f64> {
+            let mut rs = StreamResampler::new(src, dst, chunk).unwrap();
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < total {
+                let n = sizes.next().unwrap().min(total - at);
+                let max = rs.max_output_frames();
+                let (l, _) = rs.process(&sine[at..at + n], &sine[at..at + n]).unwrap();
+                assert!(l.len() <= max);
+                out.extend_from_slice(l);
+                at += n;
+            }
+            out
+        };
+        let whole = run(&mut std::iter::repeat(chunk));
+        // Loop-like: full blocks, then a short one, then full blocks from the new position.
+        let uneven = run(&mut [512, 512, 300, 512, 512, 7, 512, 212].into_iter().cycle());
+        let common = whole.len().min(uneven.len());
+        assert!(whole.len().abs_diff(uneven.len()) <= 1200, "{} vs {}", whole.len(), uneven.len());
+        let worst = whole[..common].iter().zip(&uneven[..common]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-12, "uneven blocks changed the audio by {worst}");
+
+        // And the steady part has no gap: never more than a few samples near zero in a row.
+        let steady = &uneven[1024..common];
+        let mut run_len = 0;
+        let mut longest = 0;
+        for &s in steady {
+            run_len = if s.abs() < 1e-3 { run_len + 1 } else { 0 };
+            longest = longest.max(run_len);
+        }
+        assert!(longest <= 2, "a run of {longest} near-silent samples");
     }
 }
