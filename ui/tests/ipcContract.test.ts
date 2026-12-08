@@ -383,6 +383,7 @@ const SAMPLE_SETLIST_VIEW: SetlistView = {
     lock_min_sec: 8,
     started_guard_beats: 2,
   },
+  chain: null,
 };
 
 test('every invoke command and argument key in client.ts matches Rust tauri commands', () => {

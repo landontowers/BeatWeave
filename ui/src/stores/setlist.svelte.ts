@@ -1,6 +1,6 @@
 import { message } from '@tauri-apps/plugin-dialog';
 import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
-import type { BundleExported, SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
+import type { BundleExported, ChainEdit, SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
 import { fmtBars } from '../lib/format';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
@@ -219,6 +219,19 @@ class SetlistStore {
     if (view) this.opened(view);
   }
 
+  async createChain(path: string, setPaths: string[]) {
+    if (!(await this.settleOpenTransition())) return;
+    const name = path.split(/[\\/]/).pop()?.replace(/\.chain$/i, '') ?? 'Set Chain';
+    const view = await this.run('Creating set chain', () => backendIpc.chainNew(path, name, setPaths));
+    if (view) this.opened(view);
+  }
+
+  async editChain(edit: ChainEdit): Promise<boolean> {
+    const view = await this.run('Updating set chain', () => backendIpc.chainEdit(edit));
+    if (view) this.setlist = view;
+    return Boolean(view);
+  }
+
   async open(path: string) {
     // Another setlist: the transition open in this one is settled first (reopening this one keeps it).
     if (path !== this.setlist?.path && !(await this.settleOpenTransition())) return;
@@ -251,10 +264,10 @@ class SetlistStore {
   /** The last transfer bundle written, to show where it went. */
   bundleExported = $state<BundleExported | null>(null);
 
-  async exportBundle(destPath: string, includeStems: boolean): Promise<BundleExported | undefined> {
+  async exportBundle(destPath: string, includeSongs: boolean, includeStems: boolean): Promise<BundleExported | undefined> {
     this.bundleExported = null;
-    const done = await this.run('Bundling setlist and audio files', () =>
-      backendIpc.setlistExportBundle(destPath, includeStems),
+    const done = await this.run('Bundling setlist and transition clips', () =>
+      backendIpc.setlistExportBundle(destPath, includeSongs, includeStems),
     );
     if (!done) return undefined;
     this.bundleExported = done;
@@ -265,18 +278,19 @@ class SetlistStore {
   async importBundle(bundlePath: string, destDir: string) {
     if (!(await this.settleOpenTransition())) return;
     const done = await this.run(
-      'Importing bundle (extracting audio, restoring transitions, and analysing new songs)',
+      'Importing bundle (extracting clips, restoring transitions, and updating setlist)',
       () => backendIpc.setlistImportBundle(bundlePath, destDir),
     );
     if (!done) return;
     this.opened(done.view);
-    const parts = [`${done.songs_extracted} song(s)`];
+    const parts: string[] = [];
+    if (done.songs_extracted > 0) parts.push(`${done.songs_extracted} song(s)`);
     if (done.transitions_saved > 0) parts.push(`${done.transitions_saved} transition(s) saved`);
     if (done.transitions_reused > 0) parts.push(`${done.transitions_reused} transition(s) reused`);
     if (done.media_restored > 0) parts.push(`${done.media_restored} extra clip(s)`);
     if (done.grids_set > 0) parts.push(`${done.grids_set} beat grid(s)`);
     if (done.stems_restored > 0) parts.push(`${done.stems_restored} stem set(s)`);
-    this.notesTitle = `Bundle imported (${parts.join(', ')}):`;
+    this.notesTitle = `Bundle imported (${parts.length > 0 ? parts.join(', ') : 'setlist'}):`;
     this.notes = done.notes.length > 0 ? done.notes : ['Everything was transferred identically.'];
   }
 

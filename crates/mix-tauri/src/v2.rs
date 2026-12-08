@@ -7,11 +7,11 @@ pub use mix_app::setlist::{SetlistEdit, SetlistView, V2State};
 use mix_app::{
     BundleExported, BundleImported, export_bundle_impl, import_bundle_impl,
     setlist::{
-        AppAccess, Playing, RendersFolded, SetlistExported, SetlistImported, TransitionSaved, setlist_current_impl,
-        setlist_edit_impl, setlist_export_impl, setlist_fold_renders_impl, setlist_import_impl, setlist_new_impl,
-        setlist_open_impl, setlist_preview_impl, setlist_redo_impl, setlist_undo_impl, transition_cancel_impl,
-        transition_delete_impl, transition_edit_impl, transition_rename_impl, transition_resize_impl,
-        transition_save_impl, transition_set_default_impl,
+        AppAccess, ChainEdit, Playing, RendersFolded, SetlistExported, SetlistImported, TransitionSaved,
+        chain_edit_impl, chain_new_impl, setlist_current_impl, setlist_edit_impl, setlist_export_impl,
+        setlist_fold_renders_impl, setlist_import_impl, setlist_new_impl, setlist_open_impl, setlist_preview_impl,
+        setlist_redo_impl, setlist_undo_impl, transition_cancel_impl, transition_delete_impl, transition_edit_impl,
+        transition_rename_impl, transition_resize_impl, transition_save_impl, transition_set_default_impl,
     },
 };
 use mix_library::LibraryEntry;
@@ -57,7 +57,13 @@ impl AppAccess for AppState {
 /// Runs a command's blocking work (reading and writing files, analysing songs, rendering) without
 /// stalling the async runtime: the worker hands its other tasks to other threads first.
 fn blocking<R>(work: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
-    tokio::task::block_in_place(|| crate::catch_command(work))
+    let started = std::time::Instant::now();
+    let res = tokio::task::block_in_place(|| crate::catch_command(work));
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= 300 {
+        crate::diag::perf("backend.slow", elapsed_ms, &format!("ok={}", res.is_ok()));
+    }
+    res
 }
 
 #[tauri::command]
@@ -101,6 +107,26 @@ pub async fn setlist_edit(
     blocking(|| setlist_edit_impl(&v2, &*app, edit))
 }
 
+#[tauri::command]
+pub async fn chain_new(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    path: String,
+    name: String,
+    set_paths: Vec<String>,
+) -> Result<SetlistView, String> {
+    blocking(|| chain_new_impl(&v2, &*app, path, name, set_paths))
+}
+
+#[tauri::command]
+pub async fn chain_edit(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    edit: ChainEdit,
+) -> Result<SetlistView, String> {
+    blocking(|| chain_edit_impl(&v2, &*app, edit))
+}
+
 /// Turns the setlist's rendered songs (files made with Combine into file, which an imported
 /// mix lists as songs) into clips of the transition around them: the songs either side are
 /// joined by a new saved transition that plays the renders, and everything else stays as it
@@ -131,19 +157,30 @@ pub async fn setlist_export(
         }
     };
     app.export_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-    blocking(|| setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress, &app.export_cancel))
+    let started = std::time::Instant::now();
+    let res = blocking(|| setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress, &app.export_cancel));
+    crate::diag::perf("setlist.export", started.elapsed().as_millis(), &format!("cue={cue_sheet} ok={}", res.is_ok()));
+    res
 }
 
-/// Packages the open setlist and everything it needs (songs, saved transitions & variants,
-/// extra clips, beat-grid overrides, and optionally cached stems) into a portable archive.
+/// Packages the open setlist and everything it needs (saved transitions & variants, extra clips,
+/// beat-grid overrides, and optionally song FLACs and cached stems) into a portable archive.
 #[tauri::command]
 pub async fn setlist_export_bundle(
     v2: State<'_, V2State>,
     app: State<'_, AppState>,
     dest_path: String,
+    include_songs: bool,
     include_stems: bool,
 ) -> Result<BundleExported, String> {
-    blocking(|| export_bundle_impl(&v2, &*app, dest_path, include_stems))
+    let started = std::time::Instant::now();
+    let res = blocking(|| export_bundle_impl(&v2, &*app, dest_path, include_songs, include_stems));
+    crate::diag::perf(
+        "bundle.export",
+        started.elapsed().as_millis(),
+        &format!("include_songs={include_songs} include_stems={include_stems} ok={}", res.is_ok()),
+    );
+    res
 }
 
 /// Unpacks a portable `.djmix.zip` setlist bundle into `dest_dir`, restores transitions, extra
@@ -155,7 +192,10 @@ pub async fn setlist_import_bundle(
     bundle_path: String,
     dest_dir: String,
 ) -> Result<BundleImported, String> {
-    blocking(|| import_bundle_impl(&v2, &*app, bundle_path, dest_dir))
+    let started = std::time::Instant::now();
+    let res = blocking(|| import_bundle_impl(&v2, &*app, bundle_path, dest_dir));
+    crate::diag::perf("bundle.import", started.elapsed().as_millis(), &format!("ok={}", res.is_ok()));
+    res
 }
 
 /// Shows a file or folder in the system's file manager, reaping the spawned helper so no zombie stays.
@@ -324,6 +364,38 @@ pub async fn transition_resize(
     keep_end: bool,
 ) -> Result<String, String> {
     blocking(|| transition_resize_impl(&v2, &*app, &script, length, keep_end))
+}
+
+/// Returns current diagnostic log counts, log file path, and recent timestamped lines.
+#[tauri::command]
+pub fn diag_summary() -> Result<crate::diag::DiagSummary, String> {
+    crate::catch_command(|| Ok(crate::diag::summary()))
+}
+
+/// Writes the single timestamped diagnostic `.log` file to `dest_path` for sending to developers.
+#[tauri::command]
+pub async fn diag_export_log(app: State<'_, AppState>, dest_path: String) -> Result<String, String> {
+    let stats = app.library.snapshot().ok().map(|s| (s.total, s.ready, s.failed));
+    blocking(|| crate::diag::export_log(&dest_path, stats))
+}
+
+/// Appends a UI error or performance metric to the single timestamped diagnostic log.
+#[tauri::command]
+pub fn diag_log_event(level: String, category: String, message: String) -> Result<(), String> {
+    crate::diag::record(&level, &category, &message);
+    Ok(())
+}
+
+/// Writes a standalone tester feedback file (separate from diagnostic logs) to `dest_path`.
+#[tauri::command]
+pub async fn feedback_save(
+    dest_path: String,
+    category: String,
+    title: String,
+    details: String,
+    context: String,
+) -> Result<String, String> {
+    blocking(|| crate::diag::save_feedback(&dest_path, &category, &title, &details, &context))
 }
 
 #[tauri::command]

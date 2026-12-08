@@ -6,6 +6,7 @@
 //! transition. [`compile_setlist`] turns a setlist into an ordinary v1 `.mix` script, so the v1
 //! compiler, renderer and DSP play it unchanged.
 
+mod chain;
 mod compile;
 mod grids;
 mod import;
@@ -16,6 +17,9 @@ mod text;
 mod transition;
 mod workspace;
 
+pub use chain::{
+    ChainEntry, ChainJointOwner, ChainSubSet, FlattenedChain, SetChain, flatten_chain, resolve_chain_set_path,
+};
 pub use compile::{
     CompiledSet, EntryPosition, JointKind, ResolvedJoint, SongInfo, SongSource, auto_transition, compile_setlist,
 };

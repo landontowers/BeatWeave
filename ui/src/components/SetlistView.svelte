@@ -4,7 +4,13 @@
   import type { LibraryEntry, SetlistJoint, SetlistSong } from '../ipc/types';
   import { projectStore } from '../stores/project.svelte';
   import { runAround, type LiveZone } from '../lib/setlistMoves';
-  import { MIX_FILTER, SETLIST_BUNDLE_FILTER, SETLIST_FILTER } from '../lib/dialogFilters';
+  import {
+    CHAIN_FILTER,
+    MIX_FILTER,
+    SETLIST_BUNDLE_FILTER,
+    SETLIST_FILTER,
+    SETLIST_OR_CHAIN_FILTER,
+  } from '../lib/dialogFilters';
   import { barsLabel as bars, bpmLabel as bpm, clock } from '../lib/format';
   import { parseNumberField } from '../lib/numberField';
   import { modKey, revealLabel } from '../lib/platform';
@@ -73,6 +79,18 @@
   }
 
   const renderedCount = $derived(setlistStore.setlist?.songs.filter((s) => s.rendered).length ?? 0);
+  const chain = $derived(setlistStore.setlist?.chain ?? null);
+
+  function chainSetAt(songIndex: number) {
+    return chain?.sets.find((s) => s.song_start === songIndex) ?? null;
+  }
+
+  function chainBoundaryAt(jointIndex: number): string | null {
+    if (!chain) return null;
+    const idx = chain.sets.findIndex((s) => s.boundary_joint === jointIndex);
+    if (idx < 0 || idx + 1 >= chain.sets.length) return null;
+    return `${chain.sets[idx].name} → ${chain.sets[idx + 1].name}`;
+  }
 
   // ---- Export
 
@@ -81,7 +99,9 @@
   let exportCue = $state(true);
   const exporting = $derived(setlistStore.exportProgress !== null);
   let bundleOpen = $state(false);
+  let bundleIncludeSongs = $state(false);
   let bundleIncludeStems = $state(false);
+  let fileMenuOpen = $state(false);
 
   function openExport() {
     exportName = setlistStore.setlist?.name ?? '';
@@ -105,7 +125,7 @@
     const dest = await save({ filters: [SETLIST_BUNDLE_FILTER], defaultPath: `${base}.djmix.zip` });
     if (typeof dest !== 'string') return;
     const destPath = /\.zip$/i.test(dest) ? dest : `${dest}.djmix.zip`;
-    await setlistStore.exportBundle(destPath, bundleIncludeStems);
+    await setlistStore.exportBundle(destPath, bundleIncludeSongs, bundleIncludeStems);
   }
 
   async function importBundle() {
@@ -197,8 +217,34 @@
   }
 
   async function openSetlist() {
-    const path = await open({ multiple: false, filters: [SETLIST_FILTER] });
+    const path = await open({ multiple: false, filters: [SETLIST_OR_CHAIN_FILTER] });
     if (typeof path === 'string') await setlistStore.open(path);
+  }
+
+  async function newChain() {
+    const picked = await open({
+      multiple: true,
+      filters: [SETLIST_FILTER],
+      title: 'Select setlists (.set) to chain in order',
+    });
+    const setPaths = Array.isArray(picked) ? picked : typeof picked === 'string' ? [picked] : [];
+    if (setPaths.length === 0) return;
+    const dest = await save({ filters: [CHAIN_FILTER], defaultPath: 'set-chain.chain' });
+    if (typeof dest !== 'string') return;
+    const chainPath = /\.chain$/i.test(dest) ? dest : `${dest}.chain`;
+    await setlistStore.createChain(chainPath, setPaths);
+  }
+
+  async function addSetsToChain() {
+    if (!chain) return;
+    const picked = await open({
+      multiple: true,
+      filters: [SETLIST_FILTER],
+      title: 'Select setlist(s) to append to chain',
+    });
+    const setPaths = Array.isArray(picked) ? picked : typeof picked === 'string' ? [picked] : [];
+    if (setPaths.length === 0) return;
+    await setlistStore.editChain({ kind: 'insert', index: chain.sets.length, set_paths: setPaths });
   }
 
   // ---- Dragging songs, transitions and library songs into gaps
@@ -485,7 +531,12 @@
   }
 </script>
 
-<svelte:window onresize={keepLibInWindow} />
+<svelte:window
+  onresize={keepLibInWindow}
+  onkeydown={(e) => {
+    if (fileMenuOpen && e.key === 'Escape') fileMenuOpen = false;
+  }}
+/>
 
 <div class="setlist-shell" class:resizing={libResizing}>
   <section class="main" aria-label="Setlist">
@@ -500,6 +551,7 @@
         <div class="row">
           <button type="button" class="ui-btn primary" onclick={newSetlist} use:tutorial={'setlist.new'}>New setlist</button>
           <button type="button" class="ui-btn" onclick={openSetlist} use:tutorial={'setlist.open'}>Open setlist</button>
+          <button type="button" class="ui-btn" title="String multiple independent .set files together with transitions between them" onclick={newChain}>Chain sets…</button>
           <button type="button" class="ui-btn" onclick={importMix} use:tutorial={'setlist.import'}>Import a v1 mix…</button>
           <button
             type="button"
@@ -515,110 +567,135 @@
       </div>
     {:else}
       <header class="head">
-        <div class="head-row">
-        <input
-          class="name-input"
-          aria-label="Setlist name" use:tutorial={'setlist.name'}
-          bind:value={nameDraft}
-          onfocus={() => (editingName = true)}
-          onblur={commitName}
-          onkeydown={(e) => {
-            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) (e.currentTarget as HTMLInputElement).blur();
-            if (e.key === 'Escape') {
-              nameDraft = view?.name ?? '';
-              editingName = false;
-              (e.currentTarget as HTMLInputElement).blur();
-            }
-          }}
-        />
-        <span class="meta tabular">
-          {songs.length} song{songs.length === 1 ? '' : 's'} · {clock(view.total_sec)} ·
-          {savedCount}/{joints.length} saved
-        </span>
-        <label class="tempo" use:tutorial={'setlist.tempo'}>
-          Tempo
+        <div class="head-left">
           <input
-            class="ui-input tempo-input tabular"
-            placeholder="per song"
-            title="One tempo for the whole set. Leave empty to play each song at its own tempo."
-            bind:value={tempoDraft}
-            onfocus={() => (editingTempo = true)}
-            onblur={commitTempo}
+            class="name-input"
+            aria-label="Setlist name" use:tutorial={'setlist.name'}
+            bind:value={nameDraft}
+            onfocus={() => (editingName = true)}
+            onblur={commitName}
             onkeydown={(e) => {
               if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) (e.currentTarget as HTMLInputElement).blur();
               if (e.key === 'Escape') {
-                tempoDraft = view?.master_bpm != null ? bpm(view.master_bpm) : '';
-                editingTempo = false;
+                nameDraft = view?.name ?? '';
+                editingName = false;
                 (e.currentTarget as HTMLInputElement).blur();
               }
             }}
           />
-          BPM
-        </label>
+          <div class="head-sub">
+            <span class="meta tabular">
+              {#if chain}{chain.sets.length} set{chain.sets.length === 1 ? '' : 's'} · {/if}{songs.length} song{songs.length === 1 ? '' : 's'} · {clock(view.total_sec)} ·
+              {savedCount}/{joints.length} saved
+            </span>
+            {#if !chain}
+              <label class="tempo" use:tutorial={'setlist.tempo'}>
+                Tempo
+                <input
+                  class="ui-input tempo-input tabular"
+                  placeholder="per song"
+                  title="One tempo for the whole set. Leave empty to play each song at its own tempo."
+                  bind:value={tempoDraft}
+                  onfocus={() => (editingTempo = true)}
+                  onblur={commitTempo}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) (e.currentTarget as HTMLInputElement).blur();
+                    if (e.key === 'Escape') {
+                      tempoDraft = view?.master_bpm != null ? bpm(view.master_bpm) : '';
+                      editingTempo = false;
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                />
+                BPM
+              </label>
+            {/if}
+          </div>
         </div>
-        <div class="head-row">
-        <button
-          type="button"
-          class="ui-btn"
-          aria-disabled={!view.can_undo}
-          title={`Undo (${modKey}Z)`} use:tutorial={'setlist.history'}
-          onclick={() => void setlistStore.undo()}>Undo</button
-        >
-        <button
-          type="button"
-          class="ui-btn"
-          aria-disabled={!view.can_redo}
-          title={`Redo (${modKey}Shift+Z)`} use:tutorial={'setlist.history'}
-          onclick={() => void setlistStore.redo()}>Redo</button
-        >
-        <span class="sep" aria-hidden="true"></span>
-        <button type="button" class="ui-btn" onclick={newSetlist} use:tutorial={'setlist.new'}>New</button>
-        <button type="button" class="ui-btn" onclick={openSetlist} use:tutorial={'setlist.open'}>Open</button>
-        <button type="button" class="ui-btn" title="Import a v1 .mix as a new setlist" use:tutorial={'setlist.import'} onclick={importMix}>Import…</button>
-        <button type="button" class="ui-btn" title="Import a portable .djmix.zip setlist bundle" onclick={importBundle}>Import bundle…</button>
-        <span class="sep" aria-hidden="true"></span>
-        <button
-          type="button"
-          class="ui-btn"
-          aria-disabled={songs.length === 0 || Boolean(view.error)}
-          title={`See the whole set in the timeline (${modKey}3)`} use:tutorial={'setlist.timeline'}
-          onclick={() => {
-            if (songs.length > 0 && !view.error) void setlistStore.openInTimeline();
-          }}>Set timeline</button
-        >
-        <button
-          type="button"
-          class="ui-btn"
-          aria-disabled={songs.length === 0 || Boolean(view.error)}
-          title="Render the set to a 24-bit FLAC file, with a CUE sheet and tracklist" use:tutorial={'setlist.export'}
-          onclick={() => {
-            if (songs.length > 0 && !view.error) openExport();
-          }}>Export…</button
-        >
-        <button
-          type="button"
-          class="ui-btn"
-          aria-disabled={Boolean(view.error)}
-          title="Package the setlist, songs, transitions, extra clips, and grid overrides into one .djmix.zip file for another computer"
-          onclick={() => {
-            if (!view.error) openBundlePanel();
-          }}>Bundle…</button
-        >
-        {#if live}
-          <button type="button" class="ui-btn" title="Stop the set" use:tutorial={'setlist.stop'} onclick={() => void setlistStore.stop()}>Stop</button>
-        {/if}
-        <button
-          type="button"
-          class="ui-btn primary play" use:tutorial={'setlist.play'}
-          aria-disabled={songs.length === 0 || Boolean(view.error)}
-          title={playing
-            ? 'Pause (Space)'
-            : 'Play the set here (Space). Keep editing while it plays: what is playing or up next stays put.'}
-          onclick={() => {
-            if (songs.length === 0 || view.error) return;
-            void (playing ? setlistStore.pause() : setlistStore.playOrResume());
-          }}>{playing ? 'Pause' : live ? 'Resume' : 'Play set'}</button
-        >
+        <div class="head-right">
+          <div class="btn-group">
+            <button
+              type="button"
+              class="ui-btn icon-btn"
+              aria-label="Undo"
+              aria-disabled={!view.can_undo}
+              title={`Undo (${modKey}Z)`} use:tutorial={'setlist.history'}
+              onclick={() => void setlistStore.undo()}>↶</button
+            >
+            <button
+              type="button"
+              class="ui-btn icon-btn"
+              aria-label="Redo"
+              aria-disabled={!view.can_redo}
+              title={`Redo (${modKey}Shift+Z)`} use:tutorial={'setlist.history'}
+              onclick={() => void setlistStore.redo()}>↷</button
+            >
+          </div>
+          <div class="menu-wrap">
+            <button
+              type="button"
+              class="ui-btn"
+              aria-haspopup="menu"
+              aria-expanded={fileMenuOpen}
+              onclick={() => (fileMenuOpen = !fileMenuOpen)}>File ▾</button
+            >
+            {#if fileMenuOpen}
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+              <div class="menu-backdrop" onclick={() => (fileMenuOpen = false)}></div>
+              <div class="menu-pop" role="menu">
+                <button type="button" role="menuitem" use:tutorial={'setlist.new'} onclick={() => { fileMenuOpen = false; void newSetlist(); }}>New setlist…</button>
+                <button type="button" role="menuitem" use:tutorial={'setlist.open'} onclick={() => { fileMenuOpen = false; void openSetlist(); }}>Open setlist or chain…</button>
+                <button type="button" role="menuitem" onclick={() => { fileMenuOpen = false; void newChain(); }}>Chain sets…</button>
+                <div class="menu-sep" role="separator"></div>
+                <button type="button" role="menuitem" use:tutorial={'setlist.import'} onclick={() => { fileMenuOpen = false; void importMix(); }}>Import v1 .mix…</button>
+                <button type="button" role="menuitem" onclick={() => { fileMenuOpen = false; void importBundle(); }}>Import bundle…</button>
+                {#if !chain}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={Boolean(view.error)}
+                    onclick={() => {
+                      fileMenuOpen = false;
+                      if (!view.error) openBundlePanel();
+                    }}>Package bundle…</button
+                  >
+                {/if}
+              </div>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="ui-btn"
+            aria-disabled={songs.length === 0 || Boolean(view.error)}
+            title={`See the whole set in the timeline (${modKey}3)`} use:tutorial={'setlist.timeline'}
+            onclick={() => {
+              if (songs.length > 0 && !view.error) void setlistStore.openInTimeline();
+            }}>Timeline</button
+          >
+          <button
+            type="button"
+            class="ui-btn"
+            aria-disabled={songs.length === 0 || Boolean(view.error)}
+            title="Render the set to a 24-bit FLAC file, with a CUE sheet and tracklist" use:tutorial={'setlist.export'}
+            onclick={() => {
+              if (songs.length > 0 && !view.error) openExport();
+            }}>Export…</button
+          >
+          {#if live}
+            <button type="button" class="ui-btn" title="Stop the set" use:tutorial={'setlist.stop'} onclick={() => void setlistStore.stop()}>Stop</button>
+          {/if}
+          <button
+            type="button"
+            class="ui-btn primary play" use:tutorial={'setlist.play'}
+            aria-disabled={songs.length === 0 || Boolean(view.error)}
+            title={playing
+              ? 'Pause (Space)'
+              : 'Play the set here (Space). Keep editing while it plays: what is playing or up next stays put.'}
+            onclick={() => {
+              if (songs.length === 0 || view.error) return;
+              void (playing ? setlistStore.pause() : setlistStore.playOrResume());
+            }}>{playing ? '❚❚ Pause' : live ? '▶ Resume' : '▶ Play'}</button
+          >
         </div>
       </header>
       <div class="column">
@@ -714,11 +791,15 @@
               </span>
             </div>
             <p class="muted">
-              Packaged {done.songs} song(s), {done.transitions} transition(s), {done.media} extra clip(s),
-              {done.grids} beat grid(s){done.stems > 0 ? `, ${done.stems} stem set(s)` : ''}.
+              Packaged {done.songs > 0 ? `${done.songs} song(s), ` : ''}{done.transitions} transition(s),
+              {done.media} extra clip(s), {done.grids} beat grid(s){done.stems > 0 ? `, ${done.stems} stem set(s)` : ''}.
             </p>
           {:else}
             <div class="export-form">
+              <label class="check">
+                <input type="checkbox" bind:checked={bundleIncludeSongs} />
+                Include song FLAC files
+              </label>
               <label class="check">
                 <input type="checkbox" bind:checked={bundleIncludeStems} />
                 Include separated stems (if cached)
@@ -727,8 +808,9 @@
               <button type="button" class="link" onclick={() => (bundleOpen = false)}>Cancel</button>
             </div>
             <p class="muted">
-              Packs the setlist, song FLACs, saved transitions &amp; variants, extra clip audio, and beat-grid
-              overrides into one portable <code>.djmix.zip</code> archive for another machine.
+              Packs the setlist, saved transitions &amp; variants, extra clip audio, and beat-grid overrides into one
+              portable <code>.djmix.zip</code> archive. Leave song FLACs unchecked if the other machine already has the
+              original song files.
             </p>
           {/if}
         </div>
@@ -804,6 +886,52 @@
           </p>
         </div>
       {/if}
+      {#if chain}
+        <div class="strip chain-strip" role="region" aria-label="Chained setlists">
+          <div class="strip-head">
+            <strong>Set Chain ({chain.sets.length} independent setlists)</strong>
+            <button type="button" class="ui-btn small" onclick={() => void addSetsToChain()}>+ Add set…</button>
+          </div>
+          <div class="chain-sets">
+            {#each chain.sets as cs, idx (cs.uid)}
+              <div class="chain-set-pill">
+                <span class="tabular">{idx + 1}.</span>
+                <strong>{cs.name}</strong>
+                <span class="muted tabular">({cs.song_count} song{cs.song_count === 1 ? '' : 's'})</span>
+                <button
+                  type="button"
+                  class="ctl"
+                  title="Open this setlist alone to edit its songs"
+                  onclick={() => void setlistStore.open(cs.resolved_path)}>Open</button
+                >
+                <button
+                  type="button"
+                  class="ctl"
+                  disabled={idx === 0}
+                  title="Move earlier in chain"
+                  onclick={() => void setlistStore.editChain({ kind: 'move', uid: cs.uid, to_index: idx - 1 })}>↑</button
+                >
+                <button
+                  type="button"
+                  class="ctl"
+                  disabled={idx + 1 >= chain.sets.length}
+                  title="Move later in chain"
+                  onclick={() => void setlistStore.editChain({ kind: 'move', uid: cs.uid, to_index: idx + 1 })}>↓</button
+                >
+                {#if chain.sets.length > 1}
+                  <button
+                    type="button"
+                    class="ctl"
+                    title="Remove from chain (does not delete the .set file)"
+                    onclick={() => void setlistStore.editChain({ kind: 'remove', uid: cs.uid })}>×</button
+                  >
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
       {#if view.warnings.length > 0}
         <details class="strip warn">
           <summary>{view.warnings.length} warning{view.warnings.length === 1 ? '' : 's'}</summary>
@@ -818,6 +946,13 @@
         if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) dropGap = null;
       }}>
         {#each songs as song, i (song.uid)}
+          {#if chainSetAt(i)}
+            {@const cs = chainSetAt(i)!}
+            <li class="chain-set-divider">
+              <span>{cs.name}</span>
+              <span class="muted">{cs.path}</span>
+            </li>
+          {/if}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
           <li
             class="song"
@@ -831,7 +966,7 @@
             class:z-playing={songZone(i) === 'playing'}
             class:z-armed={songZone(i) === 'armed'}
             class:current={current === i}
-            draggable={songZone(i) === 'future'}
+            draggable={!chain && songZone(i) === 'future'}
             ondragstart={(e) => startSongDrag(e, i)}
             ondragend={endDrag}
             ondragover={(e) => overSong(e, i)}
@@ -842,31 +977,6 @@
               <NowPlaying {songs} {joints} index={i} {playing} />
             {:else}
             <span class="idx tabular">{i + 1}</span>
-            <span class="controls">
-              <button
-                type="button"
-                class="ctl"
-                aria-pressed={replacing(song)}
-                aria-label={`Swap ${song.title} for another song`} use:tutorial={'setlist.song-swap'}
-                aria-disabled={songZone(i) !== 'future'}
-                title={songZone(i) !== 'future' ? lockedWhy(songZone(i)) : 'Swap for a song from the library'}
-                onclick={() => {
-                  if (songZone(i) === 'future') setlistStore.replacingUid = replacing(song) ? null : song.uid;
-                }}>⇄</button
-              >
-              <button
-                type="button"
-                class="ctl"
-                aria-label={`Remove ${song.title}`} use:tutorial={'setlist.song-remove'}
-                aria-disabled={songZone(i) !== 'future'}
-                title={songZone(i) !== 'future'
-                  ? lockedWhy(songZone(i))
-                  : 'Remove from the setlist (its transitions stay in the library)'}
-                onclick={() => {
-                  if (songZone(i) === 'future') void setlistStore.edit({ kind: 'remove', uid: song.uid }, 'Removing song');
-                }}>×</button
-              >
-            </span>
             <button
               type="button"
               class="art"
@@ -927,6 +1037,33 @@
                 </span>
               </div>
             </div>
+            {#if !chain}
+              <span class="controls">
+                <button
+                  type="button"
+                  class="ctl"
+                  aria-pressed={replacing(song)}
+                  aria-label={`Swap ${song.title} for another song`} use:tutorial={'setlist.song-swap'}
+                  aria-disabled={songZone(i) !== 'future'}
+                  title={songZone(i) !== 'future' ? lockedWhy(songZone(i)) : 'Swap for a song from the library'}
+                  onclick={() => {
+                    if (songZone(i) === 'future') setlistStore.replacingUid = replacing(song) ? null : song.uid;
+                  }}>⇄</button
+                >
+                <button
+                  type="button"
+                  class="ctl"
+                  aria-label={`Remove ${song.title}`} use:tutorial={'setlist.song-remove'}
+                  aria-disabled={songZone(i) !== 'future'}
+                  title={songZone(i) !== 'future'
+                    ? lockedWhy(songZone(i))
+                    : 'Remove from the setlist (its transitions stay in the library)'}
+                  onclick={() => {
+                    if (songZone(i) === 'future') void setlistStore.edit({ kind: 'remove', uid: song.uid }, 'Removing song');
+                  }}>×</button
+                >
+              </span>
+            {/if}
             {/if}
           </li>
           {#if joints[i]}
@@ -937,7 +1074,7 @@
               class:z-played={jointZone(i) === 'played'}
               class:z-playing={jointZone(i) === 'playing'}
               class:z-armed={jointZone(i) === 'armed'}
-              draggable={i >= firstFreeGap}
+              draggable={!chain && i >= firstFreeGap}
               title="Drag to move this transition with its two songs; hold Alt to move its whole run of saved transitions"
               ondragstart={(e) => startJointDrag(e, i)}
               ondragend={endDrag}
@@ -950,6 +1087,11 @@
                   <span class="jname" title={j.transition.name}>{j.transition.name}</span>
                 {/if}
                 <span class="num tabular">{bars(j.transition.length)}</span>
+                {#if chainBoundaryAt(i)}
+                  <span class="chain-boundary-tag" title="Set-to-set boundary transition">
+                    Set boundary: {chainBoundaryAt(i)}
+                  </span>
+                {/if}
                 {#if j.transition.clips > 0}
                   <span class="clips-tag" title="Extra audio played during this transition">
                     +{j.transition.clips} {j.transition.clips === 1 ? 'clip' : 'clips'}
@@ -1267,32 +1409,112 @@
   }
 
   .head {
-    max-width: 750px;
-    margin: 0 auto 12px;
+    max-width: 860px;
+    margin: 0 auto 14px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
-    flex-direction: column;
     align-items: center;
-    gap: 8px;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
   }
 
-  .head-row {
+  .head-left {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .head-sub {
     display: flex;
     align-items: center;
-    justify-content: center;
     flex-wrap: wrap;
     gap: 8px;
+    padding-left: 6px;
+  }
+
+  .head-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .btn-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .icon-btn {
+    padding: 4px 8px;
+    font-size: 13px;
+  }
+
+  .menu-wrap {
+    position: relative;
+  }
+
+  .menu-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+  }
+
+  .menu-pop {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 50;
+    min-width: 196px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }
+
+  .menu-pop button {
+    text-align: left;
+    padding: 6px 10px;
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .menu-pop button:hover:not(:disabled) {
+    background: var(--bg-control);
+  }
+
+  .menu-pop button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .menu-sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--border-subtle);
   }
 
   .name-input {
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 600;
     background: transparent;
     border: 1px solid transparent;
     border-radius: 4px;
-    padding: 3px 6px;
-    text-align: center;
-    min-width: 120px;
-    max-width: 320px;
+    padding: 2px 6px;
+    text-align: left;
+    min-width: 140px;
+    max-width: 360px;
   }
 
   .name-input:hover,
@@ -1427,12 +1649,18 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 5px 8px;
+    gap: 10px;
+    padding: 6px 10px;
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
     border-radius: 6px;
     cursor: grab;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .song:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
   }
 
   .song.missing {
@@ -1471,12 +1699,20 @@
     flex-shrink: 0;
   }
 
-  /* Swap and remove, stacked beside the art. */
+  /* Swap and remove, revealed on row hover/focus to keep the list clean. */
   .controls {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
+    flex-direction: row;
+    gap: 4px;
     flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+
+  .song:hover .controls,
+  .song:focus-within .controls,
+  .song.replacing .controls {
+    opacity: 1;
   }
 
   .ctl {
@@ -1814,67 +2050,48 @@
     color: var(--accent-mute-fg);
   }
 
-  /* A transition: a centred connector between two songs, holding its controls. */
+  /* A transition: a subtle left-rail connector between two songs. */
   .joint {
     position: relative;
     display: flex;
-    justify-content: center;
-    padding: 9px 0;
+    justify-content: flex-start;
+    margin-left: 28px;
+    padding: 5px 0 5px 16px;
+    border-left: 2px solid var(--border-subtle);
     cursor: grab;
     font-size: 11px;
   }
 
-  .joint::before,
-  .joint::after {
-    content: '';
-    position: absolute;
-    left: 50%;
-    width: 2px;
-    height: 9px;
-    margin-left: -1px;
-    background: var(--text-disabled);
+  .joint.saved {
+    border-left-color: var(--accent-success);
   }
 
-  .joint::before {
-    top: 0;
+  .joint.fallback {
+    border-left-color: var(--accent-loop);
   }
 
-  .joint::after {
-    bottom: 0;
-  }
-
-  .joint.saved::before,
-  .joint.saved::after {
-    background: var(--accent-success);
-  }
-
-  .joint.fallback::before,
-  .joint.fallback::after {
-    background: var(--accent-loop);
+  .joint.z-armed {
+    border-left-color: var(--accent-bright);
+    border-left-style: dashed;
   }
 
   .joint-pill {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
-    max-width: 100%;
-    padding: 3px 4px 3px 8px;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-subtle);
-    border-radius: 14px;
+    width: 100%;
+    padding: 3px 6px 3px 10px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
   }
 
-  .joint.saved .joint-pill {
-    border-color: color-mix(in srgb, var(--accent-success) 45%, var(--border-subtle));
-  }
-
-  .joint.fallback .joint-pill {
-    border-color: color-mix(in srgb, var(--accent-loop) 45%, var(--border-subtle));
-  }
-
-  .joint.z-armed .joint-pill {
-    border-style: dashed;
-    border-color: var(--accent-bright);
+  .joint:hover .joint-pill,
+  .joint:focus-within .joint-pill {
+    background: var(--bg-panel);
+    border-color: var(--border-subtle);
   }
 
 
@@ -1911,21 +2128,22 @@
   }
 
   .variant {
+    margin-left: auto;
     height: 22px;
     max-width: 180px;
     font-size: 11px;
-    border-radius: 11px;
+    border-radius: 4px;
   }
 
   .joint-actions {
     display: flex;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
     flex-wrap: wrap;
     gap: 6px;
-    margin: 0 auto 4px;
+    margin: 0 0 6px 44px;
     width: fit-content;
-    max-width: 100%;
+    max-width: calc(100% - 44px);
     padding: 5px 8px;
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
@@ -2287,5 +2505,52 @@
     border-radius: 4px;
     color: var(--text-secondary);
     z-index: 20;
+  }
+
+  .chain-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .chain-sets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .chain-set-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    font-size: 11px;
+  }
+
+  .chain-set-divider {
+    list-style: none;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px 2px;
+    margin-top: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-bright);
+  }
+
+  .chain-boundary-tag {
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid var(--accent-bright);
+    color: var(--accent-bright);
+    font-size: 10px;
+    font-weight: 600;
   }
 </style>

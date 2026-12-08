@@ -221,6 +221,16 @@ class UiStore {
     this.dockTab = 'library';
     this.libraryTargetDeck = deck;
   }
+
+  diagnosticsTab = $state<'feedback' | 'logs' | null>(null);
+
+  openDiagnostics(tab: 'feedback' | 'logs') {
+    this.diagnosticsTab = tab;
+  }
+
+  closeDiagnostics() {
+    this.diagnosticsTab = null;
+  }
 }
 
 export const uiStore = new UiStore();

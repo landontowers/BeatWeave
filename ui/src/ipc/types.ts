@@ -420,6 +420,20 @@ export interface LiveRules {
   started_guard_beats: number;
 }
 
+export interface ChainSetView {
+  uid: number;
+  name: string;
+  path: string;
+  resolved_path: string;
+  song_start: number;
+  song_count: number;
+  boundary_joint: number | null;
+}
+
+export interface ChainView {
+  sets: ChainSetView[];
+}
+
 export interface SetlistView {
   path: string;
   name: string;
@@ -434,7 +448,15 @@ export interface SetlistView {
   can_redo: boolean;
   editing: EditingTransition | null;
   live_rules: LiveRules;
+  chain: ChainView | null;
 }
+
+export type ChainEdit =
+  | { kind: 'insert'; index: number; set_paths: string[] }
+  | { kind: 'remove'; uid: number }
+  | { kind: 'move'; uid: number; to_index: number }
+  | { kind: 'set_joint'; uid: number; choice: string }
+  | { kind: 'rename'; name: string };
 
 export type SetlistEdit =
   | { kind: 'insert'; index: number; flac_paths: string[] }
@@ -490,4 +512,13 @@ export interface BundleImported {
   grids_set: number;
   stems_restored: number;
   notes: string[];
+}
+
+export interface DiagSummary {
+  log_path: string;
+  total_events: number;
+  error_count: number;
+  warn_count: number;
+  perf_count: number;
+  recent_lines: string[];
 }

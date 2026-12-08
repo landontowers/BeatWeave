@@ -53,6 +53,24 @@
     <span class:free-snap={uiStore.altHeld}>
       {uiStore.altHeld ? 'Snap: Free (Alt)' : `Snap: ${uiStore.currentSnapStep()}b`}
     </span>
+    <span class="diag-actions">
+      <button
+        type="button"
+        class="reveal-pill"
+        title="Send feature requests, annoyances, or feedback"
+        onclick={() => uiStore.openDiagnostics('feedback')}
+      >
+        Feedback
+      </button>
+      <button
+        type="button"
+        class="reveal-pill"
+        title="View or save timestamped diagnostic logs"
+        onclick={() => uiStore.openDiagnostics('logs')}
+      >
+        Logs
+      </button>
+    </span>
   </div>
 </footer>
 
@@ -156,5 +174,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .diag-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
   }
 </style>

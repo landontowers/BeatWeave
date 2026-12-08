@@ -14,6 +14,8 @@
   import ConsoleDock from './components/ConsoleDock.svelte';
   import TimelineCanvas from './components/TimelineCanvas.svelte';
   import StatusFooter from './components/StatusFooter.svelte';
+  import DiagnosticsModal from './components/DiagnosticsModal.svelte';
+  import { installGlobalErrorHandlers, logUiPerf } from './lib/diagnostics';
   import SetlistView from './components/SetlistView.svelte';
   import SetlistBar from './components/SetlistBar.svelte';
   import TutorialLayer from './components/TutorialLayer.svelte';
@@ -261,6 +263,8 @@
   }
 
   onMount(() => {
+    const uninstallErrors = installGlobalErrorHandlers();
+    logUiPerf('ui.mount', performance.now());
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
@@ -290,6 +294,7 @@
       });
 
     return () => {
+      uninstallErrors();
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleWindowBlur);
@@ -336,6 +341,7 @@
   {/if}
   <StatusFooter />
 </div>
+<DiagnosticsModal />
 <TutorialLayer />
 
 <style>
