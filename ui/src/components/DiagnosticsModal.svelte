@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
+  import { getVersion } from '@tauri-apps/api/app';
   import { save } from '@tauri-apps/plugin-dialog';
   import { backendIpc } from '../ipc/client';
   import type { DiagSummary } from '../ipc/types';
@@ -21,6 +23,17 @@
   let logLoading = $state(false);
   let logSavedPath = $state<string | null>(null);
   let logError = $state<string | null>(null);
+  let appVersion = $state('0.1.0-alpha.1');
+
+  onMount(() => {
+    void getVersion()
+      .then((v) => {
+        if (v) appVersion = v;
+      })
+      .catch(() => {
+        // Running outside Tauri WebView
+      });
+  });
 
   const activeTab = $derived(uiStore.diagnosticsTab);
   const currentArea = $derived(setlistStore.view === 'setlist' ? 'Setlist View' : 'Transition Editor');
@@ -55,6 +68,7 @@
       '',
       `- **Category:** ${category}`,
       `- **Submitted:** ${new Date().toISOString()}`,
+      `- **App Version:** v${appVersion}`,
       `- **Area:** ${currentArea}`,
     ];
     if (title.trim()) lines.push(`- **Summary:** ${title.trim()}`);
@@ -164,9 +178,12 @@
             Diagnostic Logs
           </button>
         </div>
-        <button type="button" class="close-btn" aria-label="Close" onclick={() => uiStore.closeDiagnostics()}>
-          &times;
-        </button>
+        <span class="head-right-meta">
+          <span class="ver tabular">v{appVersion}</span>
+          <button type="button" class="close-btn" aria-label="Close" onclick={() => uiStore.closeDiagnostics()}>
+            &times;
+          </button>
+        </span>
       </header>
 
       {#if activeTab === 'feedback'}
@@ -350,6 +367,17 @@
 
   .close-btn:hover {
     color: var(--text-primary);
+  }
+
+  .head-right-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ver {
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
   .modal-body {

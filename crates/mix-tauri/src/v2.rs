@@ -157,7 +157,10 @@ pub async fn setlist_export(
         }
     };
     app.export_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-    blocking(|| setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress, &app.export_cancel))
+    let started = std::time::Instant::now();
+    let res = blocking(|| setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress, &app.export_cancel));
+    crate::diag::perf("setlist.export", started.elapsed().as_millis(), &format!("cue={cue_sheet} ok={}", res.is_ok()));
+    res
 }
 
 /// Packages the open setlist and everything it needs (saved transitions & variants, extra clips,

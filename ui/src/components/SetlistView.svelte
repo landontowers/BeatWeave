@@ -531,7 +531,12 @@
   }
 </script>
 
-<svelte:window onresize={keepLibInWindow} />
+<svelte:window
+  onresize={keepLibInWindow}
+  onkeydown={(e) => {
+    if (fileMenuOpen && e.key === 'Escape') fileMenuOpen = false;
+  }}
+/>
 
 <div class="setlist-shell" class:resizing={libResizing}>
   <section class="main" aria-label="Setlist">
@@ -961,7 +966,7 @@
             class:z-playing={songZone(i) === 'playing'}
             class:z-armed={songZone(i) === 'armed'}
             class:current={current === i}
-            draggable={songZone(i) === 'future'}
+            draggable={!chain && songZone(i) === 'future'}
             ondragstart={(e) => startSongDrag(e, i)}
             ondragend={endDrag}
             ondragover={(e) => overSong(e, i)}
@@ -1069,7 +1074,7 @@
               class:z-played={jointZone(i) === 'played'}
               class:z-playing={jointZone(i) === 'playing'}
               class:z-armed={jointZone(i) === 'armed'}
-              draggable={i >= firstFreeGap}
+              draggable={!chain && i >= firstFreeGap}
               title="Drag to move this transition with its two songs; hold Alt to move its whole run of saved transitions"
               ondragstart={(e) => startJointDrag(e, i)}
               ondragend={endDrag}

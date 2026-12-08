@@ -475,7 +475,10 @@ fn unique_track_id(existing: &HashMap<String, mix_types::TrackAsset>, base: &str
 
 #[tauri::command]
 fn split_track_stems(state: State<'_, AppState>, path: String) -> Result<LibrarySnapshot, String> {
-    catch_command(|| state.library.request_stem_split(&path))
+    catch_command(|| {
+        diag::info("stems.request", &format!("track={path}"));
+        state.library.request_stem_split(&path)
+    })
 }
 
 #[tauri::command]
@@ -492,6 +495,7 @@ fn split_placement_stems(state: State<'_, AppState>, placement_id: u64) -> Resul
             let asset = mix.tracks.get(&p.track_id).ok_or_else(|| format!("track '{}' not found", p.track_id))?;
             asset.path.to_string_lossy().into_owned()
         };
+        diag::info("stems.request", &format!("placement={placement_id} track={track_path}"));
         state.library.request_stem_split(&track_path)
     })
 }
@@ -1504,7 +1508,8 @@ async fn render_bundle(
     let opts: RenderOptions = options.into();
     let cancel = Arc::clone(&state.export_cancel);
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-    spawn_command(move || {
+    let started = std::time::Instant::now();
+    let res = spawn_command(move || {
         let (start, end) = match (from_sec, to_sec) {
             (Some(s), Some(e)) => (s, Some(e)),
             _ => (0.0, None),
@@ -1530,7 +1535,9 @@ async fn render_bundle(
         )?;
         Ok(out_dir.display().to_string())
     })
-    .await
+    .await;
+    diag::perf("render.bundle", started.elapsed().as_millis(), &format!("cue={export_cue} ok={}", res.is_ok()));
+    res
 }
 
 /// Stops the export that is rendering, if any; it fails with "the export was cancelled".
