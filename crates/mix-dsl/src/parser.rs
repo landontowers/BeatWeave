@@ -4,14 +4,20 @@ use crate::lexer::{Span, Token, TokenKind, tokenize};
 
 pub fn parse_script(src: &str) -> Result<MixScript, DslError> {
     let tokens = tokenize(src)?;
-    let mut p = Parser { tokens, pos: 0, next_id: 1, depth: 0 };
+    let mut p = Parser { src, tokens, pos: 0, next_id: 1, depth: 0 };
     p.parse_mix_script()
 }
 
 /// A `play` block: its properties, its effect statements, and the span of its braces.
 type PlayBlock = (Vec<Assign>, Vec<Spanned<TimelineStmt>>, Span);
 
-struct Parser {
+/// Beats in a bar: `bar X.Y` counts Y from 1 to this.
+const BEATS_PER_BAR: u32 = 4;
+
+struct Parser<'a> {
+    /// The source text: `bar X.Y` is read from a number token's text, since as an `f64`
+    /// `2.1` and `2.10` are the same number.
+    src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
     next_id: NodeId,
@@ -23,7 +29,7 @@ struct Parser {
 /// Nesting deeper than this (parentheses, signs, `at` blocks) is refused.
 const MAX_NESTING: u32 = 64;
 
-impl Parser {
+impl Parser<'_> {
     /// Runs `f` one level deeper, refusing to go past [`MAX_NESTING`].
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, DslError>) -> Result<T, DslError> {
         if self.depth >= MAX_NESTING {
@@ -458,30 +464,39 @@ impl Parser {
         }
     }
 
+    /// The `X.Y` after `bar`, read from the token's text: a whole bar from 1, then an optional
+    /// beat from 1 to [`BEATS_PER_BAR`]. Returns the bar, the beat and where the token ends.
+    fn parse_bar_beat(&mut self) -> Result<(f64, f64, usize), DslError> {
+        let tok = self.bump();
+        let err = |msg: String| DslError::Parse { start: tok.span.start, end: tok.span.end, msg };
+        if !matches!(tok.kind, TokenKind::Number(_)) {
+            return Err(err("expected bar number after 'bar'".into()));
+        }
+        let raw = &self.src[tok.span.start..tok.span.end];
+        let (bar_txt, beat_txt) = match raw.split_once('.') {
+            Some((bar, beat)) => (bar, Some(beat)),
+            None => (raw, None),
+        };
+        let bar = bar_txt
+            .parse::<u32>()
+            .ok()
+            .filter(|b| *b >= 1)
+            .ok_or_else(|| err(format!("bar '{raw}': the bar is a whole number from 1")))?;
+        let beat = match beat_txt {
+            None => 1,
+            Some(b) => b.parse::<u32>().ok().filter(|b| (1..=BEATS_PER_BAR).contains(b)).ok_or_else(|| {
+                err(format!("bar '{raw}': the beat after the dot is a whole number from 1 to {BEATS_PER_BAR}"))
+            })?,
+        };
+        Ok((bar as f64, beat as f64, tok.span.end))
+    }
+
     fn parse_time_expr(&mut self) -> Result<Spanned<TimeExpr>, DslError> {
         let start = self.peek().span.start;
         if self.peek_is_keyword("bar") {
             self.bump();
-            let tok = self.bump();
-            match tok.kind {
-                TokenKind::Number(n) => {
-                    let bar = n.trunc();
-                    let frac = (n - bar) * 10.0;
-                    let beat = if frac > 0.05 { frac.round() } else { 1.0 };
-                    return Ok(Spanned {
-                        id: self.alloc_id(),
-                        span: Span { start, end: tok.span.end },
-                        node: TimeExpr::BarBeat(bar, beat),
-                    });
-                }
-                _ => {
-                    return Err(DslError::Parse {
-                        start: tok.span.start,
-                        end: tok.span.end,
-                        msg: "expected bar number after 'bar'".into(),
-                    });
-                }
-            }
+            let (bar, beat, end) = self.parse_bar_beat()?;
+            return Ok(Spanned { id: self.alloc_id(), span: Span { start, end }, node: TimeExpr::BarBeat(bar, beat) });
         }
 
         if let TokenKind::TimecodeSec(sec) = self.peek().kind {
@@ -596,25 +611,13 @@ impl Parser {
                 Ok(Spanned { id: self.alloc_id(), span: tok.span, node: Expr::Number(sec, Unit::Seconds) })
             }
             TokenKind::Ident(s) if s == "bar" => {
-                let num_tok = self.bump();
-                match num_tok.kind {
-                    TokenKind::Number(n) => {
-                        let bar = n.trunc();
-                        let frac = (n - bar) * 10.0;
-                        let beat = if frac > 0.05 { frac.round() } else { 1.0 };
-                        let total_beats = (bar - 1.0) * 4.0 + (beat - 1.0);
-                        Ok(Spanned {
-                            id: self.alloc_id(),
-                            span: Span { start: tok.span.start, end: num_tok.span.end },
-                            node: Expr::Number(total_beats, Unit::Beats),
-                        })
-                    }
-                    _ => Err(DslError::Parse {
-                        start: num_tok.span.start,
-                        end: num_tok.span.end,
-                        msg: "expected bar number after 'bar'".into(),
-                    }),
-                }
+                let (bar, beat, end) = self.parse_bar_beat()?;
+                let total_beats = (bar - 1.0) * BEATS_PER_BAR as f64 + (beat - 1.0);
+                Ok(Spanned {
+                    id: self.alloc_id(),
+                    span: Span { start: tok.span.start, end },
+                    node: Expr::Number(total_beats, Unit::Beats),
+                })
             }
             TokenKind::Ident(s) => Ok(Spanned { id: self.alloc_id(), span: tok.span, node: Expr::Ident(s) }),
             TokenKind::StringLit(s) => Ok(Spanned { id: self.alloc_id(), span: tok.span, node: Expr::StringLit(s) }),
@@ -655,6 +658,28 @@ mod tests {
         "#;
         let ast = parse_script(src).expect("parse script");
         assert_eq!(ast.items.len(), 5);
+    }
+
+    #[test]
+    fn bar_positions_are_whole_bars_and_beats_one_to_four() {
+        // CORE-16: `bar 2.12` was read as bar 2 beat 1, `bar 3.5` as a beat in the next bar.
+        for (pos, bad) in [("bar 2.12", "2.12"), ("bar 3.5", "3.5"), ("bar 0.1", "0.1"), ("bar 2.0", "2.0")] {
+            for src in [
+                format!("timeline {{ set deck[A].fader = 0% at {pos} }}"),
+                format!("timeline {{ at ({pos} + 1b) {{ }} }}"),
+            ] {
+                let Err(DslError::Parse { start, end, .. }) = parse_script(&src) else {
+                    panic!("accepted {src}");
+                };
+                assert_eq!(&src[start..end], bad, "{src}");
+            }
+        }
+        let src = "timeline { set deck[A].fader = 0% at bar 17.3 }";
+        let mix = crate::compile_script(&parse_script(src).unwrap(), &Default::default()).unwrap();
+        assert!((mix.automations[0].keyframes[0].time.beat - 66.0).abs() < 1e-9);
+        let src = "timeline { at (bar 17.3) { set deck[A].fader = 0% at +0b } }";
+        let mix = crate::compile_script(&parse_script(src).unwrap(), &Default::default()).unwrap();
+        assert!((mix.automations[0].keyframes[0].time.beat - 66.0).abs() < 1e-9);
     }
 
     #[test]
