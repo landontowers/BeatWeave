@@ -137,6 +137,7 @@ function makeSetlist(overrides: Partial<SetlistView> = {}): SetlistView {
       lock_min_sec: 8,
       started_guard_beats: 2,
     },
+    chain: null,
     ...overrides,
   };
 }

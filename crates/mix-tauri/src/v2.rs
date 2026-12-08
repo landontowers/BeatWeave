@@ -7,11 +7,11 @@ pub use mix_app::setlist::{SetlistEdit, SetlistView, V2State};
 use mix_app::{
     BundleExported, BundleImported, export_bundle_impl, import_bundle_impl,
     setlist::{
-        AppAccess, Playing, RendersFolded, SetlistExported, SetlistImported, TransitionSaved, setlist_current_impl,
-        setlist_edit_impl, setlist_export_impl, setlist_fold_renders_impl, setlist_import_impl, setlist_new_impl,
-        setlist_open_impl, setlist_preview_impl, setlist_redo_impl, setlist_undo_impl, transition_cancel_impl,
-        transition_delete_impl, transition_edit_impl, transition_rename_impl, transition_resize_impl,
-        transition_save_impl, transition_set_default_impl,
+        AppAccess, ChainEdit, Playing, RendersFolded, SetlistExported, SetlistImported, TransitionSaved,
+        chain_edit_impl, chain_new_impl, setlist_current_impl, setlist_edit_impl, setlist_export_impl,
+        setlist_fold_renders_impl, setlist_import_impl, setlist_new_impl, setlist_open_impl, setlist_preview_impl,
+        setlist_redo_impl, setlist_undo_impl, transition_cancel_impl, transition_delete_impl, transition_edit_impl,
+        transition_rename_impl, transition_resize_impl, transition_save_impl, transition_set_default_impl,
     },
 };
 use mix_library::LibraryEntry;
@@ -105,6 +105,26 @@ pub async fn setlist_edit(
     edit: SetlistEdit,
 ) -> Result<SetlistView, String> {
     blocking(|| setlist_edit_impl(&v2, &*app, edit))
+}
+
+#[tauri::command]
+pub async fn chain_new(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    path: String,
+    name: String,
+    set_paths: Vec<String>,
+) -> Result<SetlistView, String> {
+    blocking(|| chain_new_impl(&v2, &*app, path, name, set_paths))
+}
+
+#[tauri::command]
+pub async fn chain_edit(
+    v2: State<'_, V2State>,
+    app: State<'_, AppState>,
+    edit: ChainEdit,
+) -> Result<SetlistView, String> {
+    blocking(|| chain_edit_impl(&v2, &*app, edit))
 }
 
 /// Turns the setlist's rendered songs (files made with Combine into file, which an imported

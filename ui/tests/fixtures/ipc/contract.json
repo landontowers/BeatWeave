@@ -141,6 +141,7 @@
     "root": [
       "can_redo",
       "can_undo",
+      "chain",
       "editing",
       "error",
       "joints",

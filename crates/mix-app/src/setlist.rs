@@ -18,9 +18,10 @@ use mix_types::{Ctx, Relock};
 use crate::LibrarySongs;
 use mix_library::LibraryEntry;
 use mix_set::{
-    ClipFiles, CompiledSet, FoundSong, GridOverrides, JointChoice, JointKind, Keep, ResizeRoom, SetError, Setlist,
-    SongSource, Transition, TransitionStore, WithGrids, check_live_edit, compile_setlist, default_data_dir, import_mix,
-    is_rendered, read_workspace, resize_workspace, transition_workspace_with,
+    ChainJointOwner, ChainSubSet, ClipFiles, CompiledSet, FoundSong, GridOverrides, JointChoice, JointKind, Keep,
+    ResizeRoom, SetChain, SetError, Setlist, SongSource, Transition, TransitionStore, WithGrids, check_live_edit,
+    compile_setlist, default_data_dir, flatten_chain, import_mix, is_rendered, read_workspace, resize_workspace,
+    transition_workspace_with,
 };
 use serde::{Deserialize, Serialize};
 
@@ -206,6 +207,24 @@ pub struct SetlistView {
     editing: Option<EditingView>,
     /// Live-edit lock/guard thresholds shared with the frontend timeline overlays.
     live_rules: LiveRulesView,
+    /// Present when the open document is a `.chain` of multiple independent `.set` files.
+    chain: Option<ChainView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChainView {
+    pub sets: Vec<ChainSetView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChainSetView {
+    pub uid: u64,
+    pub name: String,
+    pub path: String,
+    pub resolved_path: String,
+    pub song_start: usize,
+    pub song_count: usize,
+    pub boundary_joint: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,9 +380,45 @@ pub fn write_setlist(path: &Path, set: &Setlist) -> Result<(), String> {
     mix_types::write_replace(path, set.to_text()).ctx(format!("writing {}", path.display()))
 }
 
+pub fn is_chain_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("chain"))
+}
+
+pub fn read_chain(path: &Path) -> Result<SetChain, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    SetChain::parse(&src).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn write_chain(path: &Path, chain: &SetChain) -> Result<(), String> {
+    mix_types::write_replace(path, chain.to_text()).ctx(format!("writing {}", path.display()))
+}
+
+fn chain_dir_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+fn relative_or_abs(base_dir: &Path, target: &Path) -> String {
+    if let (Ok(base_abs), Ok(tgt_abs)) = (std::fs::canonicalize(base_dir), std::fs::canonicalize(target))
+        && let Ok(rel) = tgt_abs.strip_prefix(&base_abs)
+    {
+        return rel.to_string_lossy().into_owned();
+    }
+    if let Ok(rel) = target.strip_prefix(base_dir) {
+        return rel.to_string_lossy().into_owned();
+    }
+    target.to_string_lossy().into_owned()
+}
+
+pub(crate) struct LoadedChain {
+    pub(crate) chain: SetChain,
+    pub(crate) subsets: Vec<ChainSubSet>,
+    pub(crate) joint_owners: Vec<ChainJointOwner>,
+}
+
 /// Everything a view or an edit needs, loaded fresh.
 pub(crate) struct Loaded {
     pub(crate) set: Setlist,
+    pub(crate) chain: Option<LoadedChain>,
     pub(crate) store: TransitionStore,
     pub(crate) grids: GridOverrides,
     lib: Library,
@@ -371,7 +426,15 @@ pub(crate) struct Loaded {
 
 impl Loaded {
     pub(crate) fn open(v2: &V2State, app: &dyn AppAccess, path: &Path) -> Result<Self, String> {
-        Ok(Loaded { set: read_setlist(path)?, store: v2.store()?, grids: v2.grids()?, lib: library(app)? })
+        let (set, chain) = if is_chain_path(path) {
+            let chain = read_chain(path)?;
+            let flat = flatten_chain(&chain, chain_dir_of(path), |p| read_setlist(p).map_err(SetError::Invalid))
+                .map_err(|e| e.to_string())?;
+            (flat.setlist, Some(LoadedChain { chain, subsets: flat.subsets, joint_owners: flat.joint_owners }))
+        } else {
+            (read_setlist(path)?, None)
+        };
+        Ok(Loaded { set, chain, store: v2.store()?, grids: v2.grids()?, lib: library(app)? })
     }
 
     pub(crate) fn songs(&self) -> WithGrids<'_> {
@@ -486,6 +549,27 @@ fn build_view_with(
         // Only this setlist's: a transition being edited in another setlist stays out of its view.
         editing: session.editing.as_ref().filter(|e| e.setlist == path).map(Editing::view),
         live_rules: LiveRulesView::current(),
+        chain: loaded.chain.as_ref().map(|c| {
+            let sets = c
+                .subsets
+                .iter()
+                .enumerate()
+                .map(|(i, sub)| {
+                    let boundary_joint =
+                        if i + 1 < c.subsets.len() { Some(sub.song_start + sub.song_count - 1) } else { None };
+                    ChainSetView {
+                        uid: sub.uid,
+                        name: sub.setlist.name.clone(),
+                        path: sub.path.clone(),
+                        resolved_path: sub.resolved_path.to_string_lossy().into_owned(),
+                        song_start: sub.song_start,
+                        song_count: sub.song_count,
+                        boundary_joint,
+                    }
+                })
+                .collect();
+            ChainView { sets }
+        }),
     })
 }
 
@@ -710,9 +794,130 @@ fn commit(v2: &V2State, path: &Path, before: String, loaded: &Loaded) -> Result<
     Ok(())
 }
 
+fn parse_joint_choice(choice: &str) -> JointChoice {
+    match choice {
+        "resolve" => JointChoice::Resolve,
+        "auto" => JointChoice::Auto,
+        id => JointChoice::Transition(id.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChainEdit {
+    Insert { index: usize, set_paths: Vec<String> },
+    Remove { uid: u64 },
+    Move { uid: u64, to_index: usize },
+    SetJoint { uid: u64, choice: String },
+    Rename { name: String },
+}
+
+pub fn chain_new_impl(
+    v2: &V2State,
+    app: &dyn AppAccess,
+    path: String,
+    name: String,
+    set_paths: Vec<String>,
+) -> Result<SetlistView, String> {
+    let _one = v2.one_change();
+    let dest = PathBuf::from(&path);
+    let chain_dir = chain_dir_of(&dest);
+    let mut chain = SetChain::new(&name);
+    for (idx, p) in set_paths.iter().enumerate() {
+        let rel = relative_or_abs(chain_dir, Path::new(p));
+        chain.insert(idx, &rel);
+    }
+    // Validate referenced setlists before saving.
+    let _ =
+        flatten_chain(&chain, chain_dir, |p| read_setlist(p).map_err(SetError::Invalid)).map_err(|e| e.to_string())?;
+    write_chain(&dest, &chain)?;
+    open_path(v2, app, dest)
+}
+
+pub fn chain_edit_impl(v2: &V2State, app: &dyn AppAccess, edit: ChainEdit) -> Result<SetlistView, String> {
+    let _one = v2.one_change();
+    let path = current_path(v2)?;
+    if !is_chain_path(&path) {
+        return Err("the open file is a setlist, not a set chain".into());
+    }
+    let loaded = Loaded::open(v2, app, &path)?;
+    let mut chain = loaded.chain.as_ref().ok_or("no chain loaded")?.chain.clone();
+    let before = chain.to_text();
+    let chain_dir = chain_dir_of(&path);
+    match edit {
+        ChainEdit::Insert { index, set_paths } => {
+            for (k, p) in set_paths.iter().enumerate() {
+                let rel = relative_or_abs(chain_dir, Path::new(p));
+                chain.insert(index.saturating_add(k), &rel);
+            }
+        }
+        ChainEdit::Remove { uid } => chain.remove(uid).map_err(|e| e.to_string())?,
+        ChainEdit::Move { uid, to_index } => chain.move_to(uid, to_index).map_err(|e| e.to_string())?,
+        ChainEdit::SetJoint { uid, choice } => {
+            chain.set_joint(uid, parse_joint_choice(&choice)).map_err(|e| e.to_string())?
+        }
+        ChainEdit::Rename { name } => chain.name = name,
+    }
+    let flat =
+        flatten_chain(&chain, chain_dir, |p| read_setlist(p).map_err(SetError::Invalid)).map_err(|e| e.to_string())?;
+    let compiled = if let Some(live) = live_before(v2, app, &path, &loaded)
+        && chain.to_text() != before
+    {
+        let compiled = live_check(&live, &flat.setlist, &loaded.store, &loaded.songs())?;
+        app.publish(&live.playing, &compiled.script)?;
+        Some(Ok(compiled))
+    } else {
+        None
+    };
+    let after = chain.to_text();
+    if after != before {
+        write_chain(&path, &chain)?;
+        let mut s = v2.session.relock();
+        s.undo.push(before);
+        if s.undo.len() > 200 {
+            s.undo.remove(0);
+        }
+        s.redo.clear();
+    }
+    let reloaded = Loaded::open(v2, app, &path)?;
+    build_view_with(v2, &reloaded, &path, compiled)
+}
+
 pub fn setlist_edit_impl(v2: &V2State, app: &dyn AppAccess, edit: SetlistEdit) -> Result<SetlistView, String> {
     let _one = v2.one_change();
     let path = current_path(v2)?;
+    if is_chain_path(&path) {
+        let mut loaded = Loaded::open(v2, app, &path)?;
+        match edit {
+            SetlistEdit::Rename { name } => {
+                drop(loaded);
+                return chain_edit_impl(v2, app, ChainEdit::Rename { name });
+            }
+            SetlistEdit::SetJoint { uid, choice } => {
+                let joint_idx = loaded.set.index_of(uid).ok_or("no such song in chain")?;
+                let owner = *loaded
+                    .chain
+                    .as_ref()
+                    .and_then(|c| c.joint_owners.get(joint_idx))
+                    .ok_or("no outgoing transition for this song")?;
+                match owner {
+                    ChainJointOwner::Boundary { from_set_index } => {
+                        let set_uid = loaded.chain.as_ref().unwrap().subsets[from_set_index].uid;
+                        drop(loaded);
+                        return chain_edit_impl(v2, app, ChainEdit::SetJoint { uid: set_uid, choice });
+                    }
+                    ChainJointOwner::SubSet { set_index, local_joint } => {
+                        let subset = &mut loaded.chain.as_mut().unwrap().subsets[set_index];
+                        subset.setlist.entries[local_joint].out = parse_joint_choice(&choice);
+                        write_setlist(&subset.resolved_path, &subset.setlist)?;
+                        let reloaded = Loaded::open(v2, app, &path)?;
+                        return build_view_with(v2, &reloaded, &path, None);
+                    }
+                }
+            }
+            _ => return Err("open an individual setlist to edit its songs or tempo".into()),
+        }
+    }
     let mut loaded = Loaded::open(v2, app, &path)?;
     let before_set = loaded.set.clone();
     let before = loaded.set.to_text();
@@ -909,7 +1114,14 @@ fn step_history(v2: &V2State, app: &dyn AppAccess, undo: bool) -> Result<Setlist
     let Some(text) = next else { return open_path(v2, app, path) };
     let mut loaded = Loaded::open(v2, app, &path)?;
     let precompiled = if let Some(live) = live_before(v2, app, &path, &loaded) {
-        let set = Setlist::parse(&text).ctx(format!("parsing {}", path.display()))?;
+        let set = if is_chain_path(&path) {
+            let chain = SetChain::parse(&text).ctx(format!("parsing {}", path.display()))?;
+            flatten_chain(&chain, chain_dir_of(&path), |p| read_setlist(p).map_err(SetError::Invalid))
+                .map_err(|e| e.to_string())?
+                .setlist
+        } else {
+            Setlist::parse(&text).ctx(format!("parsing {}", path.display()))?
+        };
         let compiled = live_check(&live, &set, &loaded.store, &loaded.songs())?;
         app.publish(&live.playing, &compiled.script)?;
         Some(Ok(compiled))
@@ -1043,35 +1255,63 @@ pub fn transition_save_impl(
         && loaded.set.entries.get(i + 1).is_some_and(|n| n.uid == editing.to_uid)
     {
         let is_default = loaded.store.get(&saved_id).is_some_and(|t| t.is_default);
-        loaded.set.entries[i].out = if is_default { JointChoice::Resolve } else { JointChoice::Transition(saved_id) };
-        // Song tempos belong to the setlist: one changed in the editor is changed here too.
-        let changed: Vec<(usize, f64)> = {
-            let songs = loaded.songs();
-            edited
-                .tempos
-                .iter()
-                .enumerate()
-                .filter_map(|(k, &tempo)| {
-                    let e = &loaded.set.entries[i + k];
-                    let now = e.bpm.or(loaded.set.master_bpm).or(songs.song(&e.hash).map(|s| s.bpm))?;
-                    if tempo <= 0.0 || (tempo - now).abs() <= 0.005 {
-                        return None;
+        let choice = if is_default { JointChoice::Resolve } else { JointChoice::Transition(saved_id) };
+        if is_chain_path(&editing.setlist) {
+            let mut chain_state = loaded.chain.take().ok_or("no chain loaded")?;
+            let owner = *chain_state.joint_owners.get(i).ok_or("invalid chain joint")?;
+            match owner {
+                ChainJointOwner::Boundary { from_set_index } => {
+                    let before_chain = chain_state.chain.to_text();
+                    chain_state.chain.entries[from_set_index].out = choice;
+                    let after_chain = chain_state.chain.to_text();
+                    if after_chain != before_chain {
+                        write_chain(&editing.setlist, &chain_state.chain)?;
+                        let mut s = v2.session.relock();
+                        s.undo.push(before_chain);
+                        if s.undo.len() > 200 {
+                            s.undo.remove(0);
+                        }
+                        s.redo.clear();
                     }
-                    let name = e.file.rsplit_once('.').map_or(e.file.as_str(), |(s, _)| s);
-                    notes.push(format!("{name} now plays at {tempo:.2} BPM in this setlist (it was {now:.2})"));
-                    Some((i + k, (tempo * 1000.0).round() / 1000.0))
-                })
-                .collect()
-        };
-        for (at, tempo) in changed {
-            loaded.set.entries[at].bpm = Some(tempo);
+                }
+                ChainJointOwner::SubSet { set_index, local_joint } => {
+                    let subset = &mut chain_state.subsets[set_index];
+                    subset.setlist.entries[local_joint].out = choice;
+                    write_setlist(&subset.resolved_path, &subset.setlist)?;
+                }
+            }
+            loaded = Loaded::open(v2, app, &editing.setlist)?;
+        } else {
+            loaded.set.entries[i].out = choice;
+            // Song tempos belong to the setlist: one changed in the editor is changed here too.
+            let changed: Vec<(usize, f64)> = {
+                let songs = loaded.songs();
+                edited
+                    .tempos
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, &tempo)| {
+                        let e = &loaded.set.entries[i + k];
+                        let now = e.bpm.or(loaded.set.master_bpm).or(songs.song(&e.hash).map(|s| s.bpm))?;
+                        if tempo <= 0.0 || (tempo - now).abs() <= 0.005 {
+                            return None;
+                        }
+                        let name = e.file.rsplit_once('.').map_or(e.file.as_str(), |(s, _)| s);
+                        notes.push(format!("{name} now plays at {tempo:.2} BPM in this setlist (it was {now:.2})"));
+                        Some((i + k, (tempo * 1000.0).round() / 1000.0))
+                    })
+                    .collect()
+            };
+            for (at, tempo) in changed {
+                loaded.set.entries[at].bpm = Some(tempo);
+            }
+            commit(v2, &editing.setlist, before, &loaded)?;
         }
     } else {
         notes.push(
             "the setlist changed while editing: the transition is saved, but the setlist was left as it is".into(),
         );
     }
-    commit(v2, &editing.setlist, before, &loaded)?;
     let current = {
         let mut s = v2.session.relock();
         s.editing = None;
@@ -1591,5 +1831,81 @@ pub(crate) mod tests {
         lib.play("/elsewhere/other.mix", 100.0);
         setlist_edit_impl(&v2, &lib, SetlistEdit::Remove { uid: 1 }).unwrap();
         assert_eq!(lib.published(), 2);
+    }
+
+    #[test]
+    fn chain_links_separate_sets_and_edits_boundary_transition() {
+        let (tmp, v2, lib) = setup("chain");
+        let dir = tmp.path();
+        let set_a_path = dir.join("Warmup.set");
+        let set_b_path = dir.join("Peak.set");
+
+        let mut set_a = Setlist::new("Warmup");
+        set_a.master_bpm = Some(122.0);
+        set_a.entries.push(mix_set::SetEntry {
+            uid: 1,
+            hash: "aa".into(),
+            file: "aa.flac".into(),
+            bpm: None,
+            out: JointChoice::Resolve,
+        });
+        set_a.entries.push(mix_set::SetEntry {
+            uid: 2,
+            hash: "bb".into(),
+            file: "bb.flac".into(),
+            bpm: None,
+            out: JointChoice::Resolve,
+        });
+        write_setlist(&set_a_path, &set_a).unwrap();
+
+        let mut set_b = Setlist::new("Peak");
+        set_b.master_bpm = Some(128.0);
+        set_b.entries.push(mix_set::SetEntry {
+            uid: 1,
+            hash: "cc".into(),
+            file: "cc.flac".into(),
+            bpm: None,
+            out: JointChoice::Resolve,
+        });
+        write_setlist(&set_b_path, &set_b).unwrap();
+
+        let set_a_before = std::fs::read_to_string(&set_a_path).unwrap();
+        let set_b_before = std::fs::read_to_string(&set_b_path).unwrap();
+
+        let chain_path = dir.join("Night.chain");
+        let view = chain_new_impl(
+            &v2,
+            &lib,
+            chain_path.to_string_lossy().into_owned(),
+            "Festival Night".into(),
+            vec![set_a_path.to_string_lossy().into_owned(), set_b_path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        assert!(view.error.is_none(), "{:?}", view.error);
+        assert_eq!(view.songs.len(), 3);
+        assert_eq!(view.joints.len(), 2);
+        let chain_view = view.chain.as_ref().expect("chain view present");
+        assert_eq!(chain_view.sets.len(), 2);
+        assert_eq!(chain_view.sets[0].boundary_joint, Some(1));
+        assert_eq!(chain_view.sets[1].boundary_joint, None);
+
+        // Edit the boundary transition (joint 1: bb -> cc) and save it, then a second pinned variant.
+        transition_edit_impl(&v2, &lib, 1).unwrap();
+        let saved = transition_save_impl(&v2, &lib, Some("Bridge Variant".into())).unwrap();
+        assert_eq!(saved.view.joints[1].kind, "saved");
+        assert_eq!(saved.view.joints[1].transition.name, "Bridge Variant");
+        transition_edit_impl(&v2, &lib, 1).unwrap();
+        let saved_alt = transition_save_impl(&v2, &lib, Some("Bridge Alt".into())).unwrap();
+        assert!(saved_alt.view.joints[1].pinned_id.is_some(), "expected pinned variant on boundary joint");
+
+        // Both original .set files remain completely untouched!
+        assert_eq!(std::fs::read_to_string(&set_a_path).unwrap(), set_a_before);
+        assert_eq!(std::fs::read_to_string(&set_b_path).unwrap(), set_b_before);
+
+        // Reordering or setting joint to auto on the chain works and persists to .chain.
+        let updated =
+            chain_edit_impl(&v2, &lib, ChainEdit::SetJoint { uid: chain_view.sets[0].uid, choice: "auto".into() })
+                .unwrap();
+        assert_eq!(updated.joints[1].choice, "auto");
     }
 }

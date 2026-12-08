@@ -5,6 +5,7 @@ import type {
   BeatPosition,
   BundleExported,
   BundleImported,
+  ChainEdit,
   CopiedSong,
   DiagSummary,
   FxSettingSchema,
@@ -52,6 +53,14 @@ export const backendIpc = {
 
   setlistEdit(edit: SetlistEdit): Promise<SetlistView> {
     return invoke('setlist_edit', { edit });
+  },
+
+  chainNew(path: string, name: string, setPaths: string[]): Promise<SetlistView> {
+    return invoke('chain_new', { path, name, setPaths });
+  },
+
+  chainEdit(edit: ChainEdit): Promise<SetlistView> {
+    return invoke('chain_edit', { edit });
   },
 
   setlistUndo(): Promise<SetlistView> {

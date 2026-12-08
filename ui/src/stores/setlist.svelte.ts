@@ -1,6 +1,6 @@
 import { message } from '@tauri-apps/plugin-dialog';
 import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
-import type { BundleExported, SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
+import type { BundleExported, ChainEdit, SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
 import { fmtBars } from '../lib/format';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
@@ -217,6 +217,19 @@ class SetlistStore {
     const name = path.split(/[\\/]/).pop()?.replace(/\.set$/i, '') ?? 'Setlist';
     const view = await this.run('Creating setlist', () => backendIpc.setlistNew(path, name));
     if (view) this.opened(view);
+  }
+
+  async createChain(path: string, setPaths: string[]) {
+    if (!(await this.settleOpenTransition())) return;
+    const name = path.split(/[\\/]/).pop()?.replace(/\.chain$/i, '') ?? 'Set Chain';
+    const view = await this.run('Creating set chain', () => backendIpc.chainNew(path, name, setPaths));
+    if (view) this.opened(view);
+  }
+
+  async editChain(edit: ChainEdit): Promise<boolean> {
+    const view = await this.run('Updating set chain', () => backendIpc.chainEdit(edit));
+    if (view) this.setlist = view;
+    return Boolean(view);
   }
 
   async open(path: string) {

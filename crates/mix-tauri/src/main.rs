@@ -1630,6 +1630,8 @@ fn main() {
             v2::setlist_import,
             v2::setlist_current,
             v2::setlist_edit,
+            v2::chain_new,
+            v2::chain_edit,
             v2::setlist_undo,
             v2::setlist_redo,
             v2::setlist_preview,
