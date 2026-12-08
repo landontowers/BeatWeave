@@ -396,6 +396,9 @@ impl PreviewTransport {
                             if loop_flag.load(Ordering::Relaxed) {
                                 engine.reset_to_start();
                             } else {
+                                if let Ok(nans) = feeder.flush(&ring, &stopped) {
+                                    nan_samples.fetch_add(nans, Ordering::Relaxed);
+                                }
                                 finished.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -623,6 +626,27 @@ impl RingFeeder {
             }
             None => (left, right),
         };
+        Ok(total_nans + push_all(ring, left, right, stopped))
+    }
+
+    /// Pushes what the resampler still holds: only when the stream really ends (a loop
+    /// carries it into the next pass instead).
+    fn flush(&mut self, ring: &SpscStereoRing, stopped: &AtomicBool) -> Result<usize, MixError> {
+        match &mut self.resampler {
+            Some(rs) => {
+                let (left, right) = rs.flush()?;
+                Ok(push_all(ring, left, right, stopped))
+            }
+            None => Ok(0),
+        }
+    }
+}
+
+/// Pushes every frame into `ring`, waiting for room, unless playback stops. Returns the count of
+/// non-finite samples replaced by silence.
+fn push_all(ring: &SpscStereoRing, left: &[f64], right: &[f64], stopped: &AtomicBool) -> usize {
+    let mut total_nans = 0usize;
+    {
         let mut offset = 0usize;
         while offset < left.len() && !stopped.load(Ordering::Relaxed) {
             let (pushed, nans) = ring.push_slice_checked(&left[offset..], &right[offset..]);
@@ -632,8 +656,8 @@ impl RingFeeder {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        Ok(total_nans)
     }
+    total_nans
 }
 
 #[inline]
