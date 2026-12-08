@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mix_types::{MixError, TrackId};
+use serde::{Deserialize, Serialize};
 
 use crate::analyzer::{ANALYSIS_VERSION, AnalyzedTrack, CachedAnalysisMeta, analyze_flac_track};
 use crate::peaks::WaveformPeaks;
@@ -19,6 +20,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Content-addressed cache for `AnalyzedTrack` results using BLAKE3: compact metadata in
 /// `<hash>.json` and binary waveform peaks in `<hash>.peaks`.
+///
+/// `<hash>` is [`fingerprint_file`], which reads only the file's length and its first and last
+/// 64 KiB, so two different files can share it. Each entry therefore also stores a
+/// [`ContentCheck`] (the whole file's length and BLAKE3), and an entry is only served for a file
+/// whose whole content matches it; a file that does not is analysed afresh, and its analysis
+/// replaces the entry. Entries written before the check existed are accepted and backfilled from
+/// the file they are first served for, so an existing cache stays valid.
 pub struct AnalysisCache {
     dir: PathBuf,
 }
@@ -33,31 +41,34 @@ impl AnalysisCache {
     /// running analysis.
     pub fn try_load_cached_meta(&self, id: TrackId, path: &Path) -> Result<Option<CachedAnalysisMeta>, MixError> {
         let key = fingerprint_file(path)?;
-        Ok(self.cached_meta(&key).map(|cached| Self::meta_for_file(&cached, id, path)))
+        Ok(self.cached_meta(&key, path).map(|cached| Self::meta_for_file(&cached, id, path)))
     }
 
     /// Returns cached analysis metadata, running analysis on a miss (writing both `<hash>.json`
     /// and `<hash>.peaks`).
     pub fn load_or_analyze_meta(&self, id: TrackId, path: &Path) -> Result<CachedAnalysisMeta, MixError> {
         let key = fingerprint_file(path)?;
-        if let Some(cached) = self.cached_meta(&key) {
+        if let Some(cached) = self.cached_meta(&key, path) {
             return Ok(Self::meta_for_file(&cached, id, path));
         }
         let analyzed = analyze_flac_track(id, path)?;
-        self.write_entry(&key, &analyzed);
+        self.write_entry(&key, &analyzed, path);
         Ok(analyzed.meta())
     }
 
     /// Loads cached waveform peaks for `path` from `<hash>.peaks` (or legacy inline `<hash>.json`).
     pub fn load_peaks(&self, path: &Path) -> Result<Option<WaveformPeaks>, MixError> {
         let key = fingerprint_file(path)?;
+        if self.cached_meta(&key, path).is_none() {
+            return Ok(None);
+        }
         Ok(self.cached_peaks(&key))
     }
 
     /// Returns the cached analysis if already present and current, without running analysis.
     pub fn try_load_cached(&self, id: TrackId, path: &Path) -> Result<Option<AnalyzedTrack>, MixError> {
         let key = fingerprint_file(path)?;
-        let Some(meta) = self.cached_meta(&key) else {
+        let Some(meta) = self.cached_meta(&key, path) else {
             return Ok(None);
         };
         let Some(peaks) = self.cached_peaks(&key) else {
@@ -68,33 +79,72 @@ impl AnalysisCache {
 
     pub fn load_or_analyze(&self, id: TrackId, path: &Path) -> Result<AnalyzedTrack, MixError> {
         let key = fingerprint_file(path)?;
-        if let Some(meta) = self.cached_meta(&key)
+        if let Some(meta) = self.cached_meta(&key, path)
             && let Some(peaks) = self.cached_peaks(&key)
         {
             return Ok(Self::for_file(&meta, peaks, id, path));
         }
 
         let analyzed = analyze_flac_track(id, path)?;
-        self.write_entry(&key, &analyzed);
+        self.write_entry(&key, &analyzed, path);
         Ok(analyzed)
     }
 
-    fn write_entry(&self, key: &str, analyzed: &AnalyzedTrack) {
-        let meta = analyzed.meta();
-        let meta_file = self.dir.join(format!("{key}.json"));
+    /// The [`ContentCheck`] stored with the cached analysis under `path`'s fingerprint, if there
+    /// is a current entry and it has one. It describes the file that entry was made from, which is
+    /// not necessarily `path`: use [`ContentCheck::matches_file`] to compare.
+    pub fn stored_content_check(&self, path: &Path) -> Result<Option<ContentCheck>, MixError> {
+        let key = fingerprint_file(path)?;
+        Ok(self.stored_entry(&key).and_then(|stored| stored.content.clone()))
+    }
+
+    fn write_entry(&self, key: &str, analyzed: &AnalyzedTrack, path: &Path) {
         let peaks_file = self.dir.join(format!("{key}.peaks"));
         let _ = write_atomic(&peaks_file, &analyzed.peaks.to_bytes());
-        if let Ok(json) = serde_json::to_vec(&meta)
+        // Without a check (the file could not be read again) the entry is backfilled on next use.
+        let content = ContentCheck::of_file(path).ok();
+        self.write_meta(key, StoredMeta { meta: analyzed.meta(), content, other: Default::default() });
+    }
+
+    fn write_meta(&self, key: &str, stored: StoredMeta) {
+        let meta_file = self.dir.join(format!("{key}.json"));
+        if let Ok(json) = serde_json::to_vec(&stored)
             && write_atomic(&meta_file, &json).is_ok()
             && let Some(stamp) = stamp(&meta_file)
         {
-            memory().put(self.dir.clone(), key.to_string(), stamp, Arc::new(meta));
+            memory().put(self.dir.clone(), key.to_string(), stamp, Arc::new(stored));
         }
     }
 
-    /// The current analysis metadata with fingerprint `key`: from memory, or else read from its
-    /// compact `.json` file and kept in memory for next time.
-    fn cached_meta(&self, key: &str) -> Option<Arc<CachedAnalysisMeta>> {
+    /// The current analysis metadata with fingerprint `key`, if it was made from a file with the
+    /// same content as `path` (see [`AnalysisCache`]).
+    fn cached_meta(&self, key: &str, path: &Path) -> Option<Arc<CachedAnalysisMeta>> {
+        let stored = self.stored_entry(key)?;
+        match &stored.content {
+            Some(check) if check.is_known(path) => {}
+            Some(check) => {
+                if !check.matches_file(path).ok()? {
+                    return None;
+                }
+                // Same content at a path (or time) not confirmed before: remember it, so the next
+                // lookup does not read the whole file again.
+                let mut check = check.clone();
+                check.remember(path);
+                self.write_meta(key, StoredMeta { content: Some(check), ..(*stored).clone() });
+            }
+            None => {
+                // Written before content checks existed: accept it and record this file's content.
+                if let Ok(check) = ContentCheck::of_file(path) {
+                    self.write_meta(key, StoredMeta { content: Some(check), ..(*stored).clone() });
+                }
+            }
+        }
+        Some(Arc::new(stored.meta.clone()))
+    }
+
+    /// The current `<key>.json` entry, whatever file it was made from: from memory, or else read
+    /// from disk and kept in memory for next time.
+    fn stored_entry(&self, key: &str) -> Option<Arc<StoredMeta>> {
         let file = self.dir.join(format!("{key}.json"));
         // The file's size and time: a hit only counts while the file is the one it was read from.
         let stamp = stamp(&file)?;
@@ -102,8 +152,8 @@ impl AnalysisCache {
             return Some(hit);
         }
         let bytes = std::fs::read(&file).ok()?;
-        let cached = serde_json::from_slice::<CachedAnalysisMeta>(&bytes).ok()?;
-        if cached.analysis_version != ANALYSIS_VERSION {
+        let cached = serde_json::from_slice::<StoredMeta>(&bytes).ok()?;
+        if cached.meta.analysis_version != ANALYSIS_VERSION {
             return None;
         }
         let cached = Arc::new(cached);
@@ -167,11 +217,132 @@ impl AnalysisCache {
     }
 }
 
+/// A `<hash>.json` entry: the analysis metadata, plus the content check beside its fields.
+/// Readers that parse the file as a plain [`CachedAnalysisMeta`] ignore the extra field.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredMeta {
+    #[serde(flatten)]
+    meta: CachedAnalysisMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<ContentCheck>,
+    /// Any other fields, kept when the entry is rewritten (legacy entries hold `"peaks"` inline).
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What a file's whole content is: used to confirm that a file sharing a [`fingerprint_file`] key
+/// really is the file a cached result was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentCheck {
+    /// The file's length in bytes.
+    pub len: u64,
+    /// BLAKE3 of the whole file, in hex.
+    pub blake3: String,
+    /// Files already confirmed to hold this content, with the length and modification time they
+    /// had then. A file that still matches one is trusted without being read again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<SeenFile>,
+}
+
+/// A file confirmed to hold some content: its path, length and modification time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenFile {
+    pub path: PathBuf,
+    pub len: u64,
+    /// Modification time, as seconds and nanoseconds since the Unix epoch.
+    pub mtime: Option<(u64, u32)>,
+}
+
+impl SeenFile {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()));
+        Some(Self { path: path.to_path_buf(), len: meta.len(), mtime })
+    }
+}
+
+impl ContentCheck {
+    /// How many confirmed files a check remembers.
+    const MAX_SEEN: usize = 8;
+
+    /// The check for the file at `path`, reading all of it.
+    pub fn of_file(path: &Path) -> Result<Self, MixError> {
+        let seen = SeenFile::of(path);
+        let blake3 = full_content_hash(path)?;
+        let len = match &seen {
+            Some(s) => s.len,
+            None => std::fs::metadata(path)?.len(),
+        };
+        Ok(Self { len, blake3, seen: seen.into_iter().collect() })
+    }
+
+    /// Whether `path` holds this content. Reads the whole file, unless it is unchanged since it
+    /// was last confirmed (see [`ContentCheck::seen`]) or its length already differs.
+    pub fn matches_file(&self, path: &Path) -> Result<bool, MixError> {
+        if self.is_known(path) {
+            return Ok(true);
+        }
+        if std::fs::metadata(path)?.len() != self.len {
+            return Ok(false);
+        }
+        Ok(full_content_hash(path)? == self.blake3)
+    }
+
+    /// Whether `path`, with its current length and modification time, was confirmed before.
+    fn is_known(&self, path: &Path) -> bool {
+        SeenFile::of(path).is_some_and(|now| now.len == self.len && self.seen.contains(&now))
+    }
+
+    /// Records `path` as confirmed, keeping the most recent [`ContentCheck::MAX_SEEN`].
+    fn remember(&mut self, path: &Path) {
+        let Some(now) = SeenFile::of(path) else { return };
+        self.seen.retain(|s| s.path != now.path);
+        self.seen.push(now);
+        let excess = self.seen.len().saturating_sub(Self::MAX_SEEN);
+        self.seen.drain(..excess);
+    }
+}
+
+/// BLAKE3 of the whole file at `path`, in hex. Unlike [`fingerprint_file`] this reads every byte,
+/// so it identifies content. Results are remembered for the life of the process while the file's
+/// length and modification time stay the same.
+pub fn full_content_hash(path: &Path) -> Result<String, MixError> {
+    type Memo = HashMap<PathBuf, (SeenFile, String)>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+    let memo = MEMO.get_or_init(Mutex::default);
+    let lock = || memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = SeenFile::of(path);
+    if let Some(now) = &before
+        && let Some((seen, hash)) = lock().get(path)
+        && seen == now
+    {
+        return Ok(hash.clone());
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(File::open(path)?)?;
+    let hash = hasher.finalize().to_hex().to_string();
+    // Remember it only if the file did not change while it was read.
+    if let Some(before) = before
+        && SeenFile::of(path).as_ref() == Some(&before)
+    {
+        let mut memo = lock();
+        if memo.len() >= 4096 {
+            memo.clear();
+        }
+        memo.insert(path.to_path_buf(), (before, hash.clone()));
+    }
+    Ok(hash)
+}
+
 /// Analysis metadata read recently, shared by every `AnalysisCache` in the process (commands make
 /// their own), so an edit's compile does not re-read each song's JSON. Keeps the most recently
 /// used [`MemoryCache::CAPACITY`].
 type CacheKey = (PathBuf, String);
-type CacheEntry = (u64, Stamp, Arc<CachedAnalysisMeta>);
+type CacheEntry = (u64, Stamp, Arc<StoredMeta>);
 
 #[derive(Default)]
 struct MemoryCache {
@@ -204,7 +375,7 @@ impl MemoryCache {
         self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn get(&self, dir: &Path, key: &str, stamp: Stamp) -> Option<Arc<CachedAnalysisMeta>> {
+    fn get(&self, dir: &Path, key: &str, stamp: Stamp) -> Option<Arc<StoredMeta>> {
         let now = self.tick();
         let mut entries = self.lock();
         let entry = entries.get_mut(&(dir.to_path_buf(), key.to_string()))?;
@@ -215,7 +386,7 @@ impl MemoryCache {
         Some(Arc::clone(&entry.2))
     }
 
-    fn put(&self, dir: PathBuf, key: String, stamp: Stamp, track: Arc<CachedAnalysisMeta>) {
+    fn put(&self, dir: PathBuf, key: String, stamp: Stamp, track: Arc<StoredMeta>) {
         let now = self.tick();
         let mut entries = self.lock();
         entries.insert((dir, key), (now, stamp, track));
@@ -232,6 +403,12 @@ impl MemoryCache {
     }
 }
 
+/// A fast lookup key for the file at `path`: BLAKE3 of its length and its first and last 64 KiB.
+///
+/// This is not a content hash: two files of the same length that differ only in the middle share
+/// it. It stays the key of the analysis, stem, art and media caches (changing it would orphan
+/// every existing entry); to confirm identity, compare a [`ContentCheck`] or
+/// [`full_content_hash`].
 pub fn fingerprint_file(path: &Path) -> Result<String, MixError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
