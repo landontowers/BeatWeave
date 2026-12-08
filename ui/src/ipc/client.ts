@@ -96,9 +96,9 @@ export const backendIpc = {
     return invoke('setlist_export', { name, cueSheet });
   },
 
-  /** Packages the open setlist and all its audio, transitions, clips, grids, and optional stems into `.djmix.zip`. */
-  setlistExportBundle(destPath: string, includeStems = false): Promise<BundleExported> {
-    return invoke('setlist_export_bundle', { destPath, includeStems });
+  /** Packages the open setlist, transitions, clips, grids, and optional songs/stems into `.djmix.zip`. */
+  setlistExportBundle(destPath: string, includeSongs = false, includeStems = false): Promise<BundleExported> {
+    return invoke('setlist_export_bundle', { destPath, includeSongs, includeStems });
   },
 
   /** Unpacks a `.djmix.zip` bundle into `destDir`, restores everything, adds songs to library, and opens the setlist. */

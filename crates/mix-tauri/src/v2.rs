@@ -134,16 +134,17 @@ pub async fn setlist_export(
     blocking(|| setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress, &app.export_cancel))
 }
 
-/// Packages the open setlist and everything it needs (songs, saved transitions & variants,
-/// extra clips, beat-grid overrides, and optionally cached stems) into a portable archive.
+/// Packages the open setlist and everything it needs (saved transitions & variants, extra clips,
+/// beat-grid overrides, and optionally song FLACs and cached stems) into a portable archive.
 #[tauri::command]
 pub async fn setlist_export_bundle(
     v2: State<'_, V2State>,
     app: State<'_, AppState>,
     dest_path: String,
+    include_songs: bool,
     include_stems: bool,
 ) -> Result<BundleExported, String> {
-    blocking(|| export_bundle_impl(&v2, &*app, dest_path, include_stems))
+    blocking(|| export_bundle_impl(&v2, &*app, dest_path, include_songs, include_stems))
 }
 
 /// Unpacks a portable `.djmix.zip` setlist bundle into `dest_dir`, restores transitions, extra

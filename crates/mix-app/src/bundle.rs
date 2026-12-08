@@ -1,8 +1,8 @@
 //! Portable setlist bundle export and import (`.djmix.zip`).
 //!
-//! Packages an open `.set` setlist, all referenced library song FLACs, saved
-//! transitions and variants, extra clip audio files, beat-grid overrides, and
-//! optionally separated stems into one portable archive so importing on another
+//! Packages an open `.set` setlist, saved transitions and variants, extra clip
+//! audio files, beat-grid overrides, and optionally the referenced library song
+//! FLACs and separated stems into one portable archive so importing on another
 //! machine produces the exact same setlist and mix.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -201,6 +201,7 @@ pub fn export_bundle_impl(
     v2: &V2State,
     app: &dyn AppAccess,
     dest_path: String,
+    include_songs: bool,
     include_stems: bool,
 ) -> Result<BundleExported, String> {
     let set_path = current_path(v2)?;
@@ -214,13 +215,16 @@ pub fn export_bundle_impl(
     let dest_parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dest_parent).map_err(|e| format!("{}: {e}", dest_parent.display()))?;
 
-    // 1. Collect referenced song audio files in setlist order (deduplicated by hash).
+    // 1. Collect referenced song hashes (deduplicated) and optionally their audio files.
     let mut song_hashes = HashSet::new();
     let mut used_song_names = HashSet::new();
     let mut songs = Vec::new();
     let mut song_files: Vec<(String, PathBuf)> = Vec::new();
     for entry in &loaded.set.entries {
         if !song_hashes.insert(entry.hash.clone()) {
+            continue;
+        }
+        if !include_songs {
             continue;
         }
         let Some(info) = songs_src.song(&entry.hash) else {
@@ -537,7 +541,6 @@ pub fn import_bundle_impl(
     let safe_base = mix_engine::safe_file_name(&set.name, "setlist");
     let folder = unique_dest_folder(&dest_root, &safe_base)?;
     let bundle_dir = mix_types::fsx::create_dir_within(&dest_root, &[&folder]).map_err(|e| e.to_string())?;
-    let audio_dir = mix_types::fsx::create_dir_within(&bundle_dir, &["Audio"]).map_err(|e| e.to_string())?;
 
     let cache_dir = app.cache_dir();
     let cache = mix_analysis::AnalysisCache::new(cache_dir.clone()).map_err(|e| e.to_string())?;
@@ -548,47 +551,50 @@ pub fn import_bundle_impl(
         .filter_map(|e| e.content_hash)
         .collect();
 
-    // 1. Extract and verify all bundled songs into `<dest>/<folder>/Audio/`, populating analysis cache.
+    // 1. Extract and verify any bundled songs into `<dest>/<folder>/Audio/`, populating analysis cache.
     let mut used_audio_names = HashSet::new();
     let mut extracted_paths = Vec::with_capacity(manifest.songs.len());
-    for song in &manifest.songs {
-        if !is_usable_hash(&song.hash) {
-            return Err(format!("invalid song hash `{}` in bundle manifest", song.hash));
-        }
-        let rel = Path::new(&song.archive_path);
-        if !rel.starts_with("songs") || rel.file_name().is_none() {
-            return Err(format!("invalid bundled song path `{}`", song.archive_path));
-        }
-        let target_name = unique_audio_filename(&mut used_audio_names, &song.archive_path, &song.hash);
-        let (tmp_path, _) = create_unique_temp_file(&audio_dir, "song")?;
-        let mut tmp_guard = TempFileGuard::arm(tmp_path.clone());
-        std::fs::remove_file(&tmp_path).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
-        extract_zip_to_file(&mut archive, &song.archive_path, &tmp_path, MAX_AUDIO_BYTES)?;
-        let actual = fingerprint_file(&tmp_path).map_err(|e| format!("{}: {e}", song.file))?;
-        if actual != song.hash {
-            return Err(format!(
-                "bundled song `{}` failed integrity check (expected {}, got {actual})",
-                song.file, song.hash
-            ));
-        }
-        let final_path = audio_dir.join(&target_name);
-        std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("{}: {e}", final_path.display()))?;
-        tmp_guard.disarm();
+    if !manifest.songs.is_empty() {
+        let audio_dir = mix_types::fsx::create_dir_within(&bundle_dir, &["Audio"]).map_err(|e| e.to_string())?;
+        for song in &manifest.songs {
+            if !is_usable_hash(&song.hash) {
+                return Err(format!("invalid song hash `{}` in bundle manifest", song.hash));
+            }
+            let rel = Path::new(&song.archive_path);
+            if !rel.starts_with("songs") || rel.file_name().is_none() {
+                return Err(format!("invalid bundled song path `{}`", song.archive_path));
+            }
+            let target_name = unique_audio_filename(&mut used_audio_names, &song.archive_path, &song.hash);
+            let (tmp_path, _) = create_unique_temp_file(&audio_dir, "song")?;
+            let mut tmp_guard = TempFileGuard::arm(tmp_path.clone());
+            std::fs::remove_file(&tmp_path).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
+            extract_zip_to_file(&mut archive, &song.archive_path, &tmp_path, MAX_AUDIO_BYTES)?;
+            let actual = fingerprint_file(&tmp_path).map_err(|e| format!("{}: {e}", song.file))?;
+            if actual != song.hash {
+                return Err(format!(
+                    "bundled song `{}` failed integrity check (expected {}, got {actual})",
+                    song.file, song.hash
+                ));
+            }
+            let final_path = audio_dir.join(&target_name);
+            std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("{}: {e}", final_path.display()))?;
+            tmp_guard.disarm();
 
-        // Populate analysis cache now so imported songs are immediately Ready in the library.
-        let track_id = final_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| song.hash.clone());
-        if !existing_ready.contains(&song.hash)
-            && cache.try_load_cached_meta(track_id.clone(), &final_path).ok().flatten().is_none()
-        {
-            cache
-                .load_or_analyze_meta(track_id, &final_path)
-                .map_err(|e| format!("failed analyzing `{}`: {e}", final_path.display()))?;
+            // Populate analysis cache now so imported songs are immediately Ready in the library.
+            let track_id = final_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| song.hash.clone());
+            if !existing_ready.contains(&song.hash)
+                && cache.try_load_cached_meta(track_id.clone(), &final_path).ok().flatten().is_none()
+            {
+                cache
+                    .load_or_analyze_meta(track_id, &final_path)
+                    .map_err(|e| format!("failed analyzing `{}`: {e}", final_path.display()))?;
+            }
+            extracted_paths.push(final_path);
         }
-        extracted_paths.push(final_path);
     }
 
     // 2. Restore optional stems before registering songs so stem cache status is picked up.
@@ -801,7 +807,20 @@ pub fn import_bundle_impl(
         }
     }
 
-    // 7. Write `.set` into `<dest>/<folder>/` and open it cleanly.
+    // 7. Note any unbundled songs that are not yet in Machine B's library.
+    if manifest.songs.is_empty() {
+        let mut noted = HashSet::new();
+        for entry in &set.entries {
+            if !existing_ready.contains(&entry.hash) && noted.insert(entry.hash.clone()) {
+                notes.push(format!(
+                    "Song `{}` ({}) was not bundled and is not in your library yet; add your local FLAC copy to play or render.",
+                    entry.file, entry.hash
+                ));
+            }
+        }
+    }
+
+    // 8. Write `.set` into `<dest>/<folder>/` and open it cleanly.
     use mix_types::Ctx;
     let setlist_path = bundle_dir.join(format!("{safe_base}.set"));
     mix_types::write_replace(&setlist_path, set.to_text()).ctx(format!("writing {}", setlist_path.display()))?;
@@ -1062,9 +1081,9 @@ mod tests {
         let loaded_a = Loaded::open(&a.v2, &a, &set_a_path).unwrap();
         let compiled_a = mix_set::compile_setlist(&loaded_a.set, &loaded_a.store, &loaded_a.songs()).unwrap();
 
-        // Export bundle WITH stems.
+        // Export bundle WITH songs and stems.
         let bundle_path = a.root.join("Saturday Club.djmix.zip");
-        let exported = export_bundle_impl(&a.v2, &a, bundle_path.to_string_lossy().into_owned(), true).unwrap();
+        let exported = export_bundle_impl(&a.v2, &a, bundle_path.to_string_lossy().into_owned(), true, true).unwrap();
         assert_eq!(
             (exported.songs, exported.transitions, exported.media, exported.grids, exported.stems),
             (3, 3, 1, 1, 1)
@@ -1247,7 +1266,7 @@ mod tests {
         crate::setlist::setlist_open_impl(&a.v2, &a, set_path.to_string_lossy().into_owned()).unwrap();
 
         let bundle = a.root.join("real.djmix.zip");
-        export_bundle_impl(&a.v2, &a, bundle.to_string_lossy().into_owned(), false).unwrap();
+        export_bundle_impl(&a.v2, &a, bundle.to_string_lossy().into_owned(), true, false).unwrap();
 
         // Destination machine has completely empty cache, library, and transition store.
         let b = Machine::new("realB");
@@ -1264,5 +1283,105 @@ mod tests {
         assert_eq!(json["songs"].as_array().unwrap().len(), 2);
         assert_eq!(json["joints"][0]["kind"], "saved");
         assert!(Path::new(&imported.setlist_path).is_file());
+    }
+
+    #[test]
+    fn bundle_without_songs_still_transfers_clips_transitions_grids_and_stems() {
+        let a = Machine::new("NoSongA");
+        let (_, ha) = a.add_song_file("One.flac", b"song-one-bytes", 120.0, 5_644_800);
+        let (_, hb) = a.add_song_file("Two.flac", b"song-two-bytes", 120.0, 5_644_800);
+
+        let clip_src = a.root.join("riser.flac");
+        std::fs::write(&clip_src, b"riser-clip-audio").unwrap();
+        let clip_hash = fingerprint_file(&clip_src).unwrap();
+        seed_stems(&a.cache, &ha);
+
+        let mut store_a = TransitionStore::open(a.v2.transitions_dir()).unwrap();
+        store_a.keep_media(&clip_hash, &clip_src).unwrap();
+        let mut tr = sample_transition("tr_nosong", "One into Two", &ha, &hb, 16.0);
+        tr.is_default = true;
+        tr.clips.push(Clip {
+            file: "riser.flac".into(),
+            hash: clip_hash.clone(),
+            bpm: 120.0,
+            downbeat_sec: 0.0,
+            start: 2.0,
+            cue: 0.0,
+            duration: 4.0,
+            props: vec![],
+            effects: vec![],
+        });
+        store_a.save(tr).unwrap();
+
+        let mut grids_a = a.v2.grids().unwrap();
+        grids_a.set(&hb, GridOverride { file: "Two.flac".into(), bpm: 125.0, downbeat_sec: 0.1 }).unwrap();
+
+        let mut set_a = Setlist::new("Light Bundle");
+        set_a.entries = vec![
+            mix_set::SetEntry {
+                uid: 1,
+                hash: ha.clone(),
+                file: "One.flac".into(),
+                bpm: None,
+                out: JointChoice::Resolve,
+            },
+            mix_set::SetEntry {
+                uid: 2,
+                hash: hb.clone(),
+                file: "Two.flac".into(),
+                bpm: None,
+                out: JointChoice::Resolve,
+            },
+        ];
+        let set_path = a.root.join("Light Bundle.set");
+        mix_types::write_replace(&set_path, set_a.to_text()).unwrap();
+        crate::setlist::setlist_open_impl(&a.v2, &a, set_path.to_string_lossy().into_owned()).unwrap();
+
+        let bundle = a.root.join("light.djmix.zip");
+        let exported = export_bundle_impl(&a.v2, &a, bundle.to_string_lossy().into_owned(), false, true).unwrap();
+        assert_eq!(
+            (exported.songs, exported.transitions, exported.media, exported.grids, exported.stems),
+            (0, 1, 1, 1, 1)
+        );
+
+        let archive = ZipArchive::new(BufReader::new(File::open(&bundle).unwrap())).unwrap();
+        let names: Vec<&str> = archive.file_names().collect();
+        assert!(!names.iter().any(|n| n.starts_with("songs/")), "unexpected song files in {names:?}");
+        assert!(names.iter().any(|n| n.starts_with("media/")), "missing clip media in {names:?}");
+
+        // Machine B already has the original song FLACs in its library, but not the clip, transition, grid, or stems.
+        let b = Machine::new("NoSongB");
+        b.add_song_file("One.flac", b"song-one-bytes", 120.0, 5_644_800);
+        b.add_song_file("Two.flac", b"song-two-bytes", 120.0, 5_644_800);
+
+        let dest_b = b.root.join("Sets");
+        let imported =
+            import_bundle_impl(&b.v2, &b, bundle.to_string_lossy().into_owned(), dest_b.to_string_lossy().into_owned())
+                .unwrap();
+        assert_eq!(imported.songs_extracted, 0);
+        assert_eq!(imported.transitions_saved, 1);
+        assert_eq!(imported.media_restored, 1);
+        assert_eq!(imported.grids_set, 1);
+        assert_eq!(imported.stems_restored, 1);
+        assert!(imported.notes.is_empty(), "unexpected notes: {:?}", imported.notes);
+        assert!(!dest_b.join("Light Bundle").join("Audio").exists());
+
+        let store_b = b.v2.store().unwrap();
+        assert!(store_b.media_file(&clip_hash).is_some());
+        let json = serde_json::to_value(&imported.view).unwrap();
+        assert!(json["error"].is_null(), "{}", json["error"]);
+
+        // Machine C does NOT have the song FLACs yet: import succeeds with helpful notes.
+        let c = Machine::new("NoSongC");
+        let imported_c = import_bundle_impl(
+            &c.v2,
+            &c,
+            bundle.to_string_lossy().into_owned(),
+            c.root.join("Sets").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        assert_eq!(imported_c.songs_extracted, 0);
+        assert_eq!(imported_c.media_restored, 1);
+        assert_eq!(imported_c.notes.len(), 2);
     }
 }

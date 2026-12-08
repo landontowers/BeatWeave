@@ -81,6 +81,7 @@
   let exportCue = $state(true);
   const exporting = $derived(setlistStore.exportProgress !== null);
   let bundleOpen = $state(false);
+  let bundleIncludeSongs = $state(false);
   let bundleIncludeStems = $state(false);
 
   function openExport() {
@@ -105,7 +106,7 @@
     const dest = await save({ filters: [SETLIST_BUNDLE_FILTER], defaultPath: `${base}.djmix.zip` });
     if (typeof dest !== 'string') return;
     const destPath = /\.zip$/i.test(dest) ? dest : `${dest}.djmix.zip`;
-    await setlistStore.exportBundle(destPath, bundleIncludeStems);
+    await setlistStore.exportBundle(destPath, bundleIncludeSongs, bundleIncludeStems);
   }
 
   async function importBundle() {
@@ -714,11 +715,15 @@
               </span>
             </div>
             <p class="muted">
-              Packaged {done.songs} song(s), {done.transitions} transition(s), {done.media} extra clip(s),
-              {done.grids} beat grid(s){done.stems > 0 ? `, ${done.stems} stem set(s)` : ''}.
+              Packaged {done.songs > 0 ? `${done.songs} song(s), ` : ''}{done.transitions} transition(s),
+              {done.media} extra clip(s), {done.grids} beat grid(s){done.stems > 0 ? `, ${done.stems} stem set(s)` : ''}.
             </p>
           {:else}
             <div class="export-form">
+              <label class="check">
+                <input type="checkbox" bind:checked={bundleIncludeSongs} />
+                Include song FLAC files
+              </label>
               <label class="check">
                 <input type="checkbox" bind:checked={bundleIncludeStems} />
                 Include separated stems (if cached)
@@ -727,8 +732,9 @@
               <button type="button" class="link" onclick={() => (bundleOpen = false)}>Cancel</button>
             </div>
             <p class="muted">
-              Packs the setlist, song FLACs, saved transitions &amp; variants, extra clip audio, and beat-grid
-              overrides into one portable <code>.djmix.zip</code> archive for another machine.
+              Packs the setlist, saved transitions &amp; variants, extra clip audio, and beat-grid overrides into one
+              portable <code>.djmix.zip</code> archive. Leave song FLACs unchecked if the other machine already has the
+              original song files.
             </p>
           {/if}
         </div>
