@@ -459,7 +459,7 @@ fn collect_tempo_ramps(
                     if !b0.is_finite() || !b1.is_finite() || b1 <= b0 {
                         return Err(compile_error(leg.to_at.span, "this tempo ramp ends at or before its start"));
                     }
-                    let kind = match parse_curve_type(leg.curve.as_ref().map(|c| c.node.as_str()))? {
+                    let kind = match curve_type(leg.curve.as_ref())? {
                         CurveType::SCurve => TempoCurveKind::SCurve,
                         CurveType::SCurveWeighted { tension } => TempoCurveKind::SCurveWeighted(tension),
                         _ => TempoCurveKind::Linear,
@@ -516,6 +516,17 @@ fn build_tempo_map(initial_bpm: f64, ramps: &[TempoRamp]) -> Result<TempoMap, Ds
     let mut cursor_bpm = initial_bpm;
 
     for ramp in sorted {
+        // `TempoMap::from_segments` checks these too, but only knows segment indices: checked
+        // here, the error points at the statement that caused it.
+        if !(ramp.b0.is_finite() && ramp.b1.is_finite() && ramp.v0.is_finite() && ramp.v1.is_finite()) {
+            return Err(compile_error(ramp.span, "tempo change times and BPM must be finite"));
+        }
+        if ramp.v0 <= 0.0 || ramp.v1 <= 0.0 {
+            return Err(compile_error(ramp.span, "tempo BPM must be positive"));
+        }
+        if ramp.b1 <= ramp.b0 {
+            return Err(compile_error(ramp.span, "this tempo ramp ends at or before its start"));
+        }
         if ramp.b0 < -1e-9 {
             return Err(compile_error(ramp.span, format!("tempo change at beat {:.2} starts before beat 0", ramp.b0)));
         }
@@ -557,7 +568,9 @@ fn build_tempo_map(initial_bpm: f64, ramps: &[TempoRamp]) -> Result<TempoMap, Ds
         curve: TempoCurveKind::Linear,
     });
 
-    TempoMap::from_segments(segs).map_err(|e| DslError::Compile { start: 0, end: 0, msg: e.to_string() })
+    // Anything left is a gap or overlap between the changes: point at the last one.
+    let last = ramps.iter().max_by(|a, b| a.b0.total_cmp(&b.b0)).map_or(Span { start: 0, end: 0 }, |r| r.span);
+    TempoMap::from_segments(segs).map_err(|e| compile_error(last, format!("invalid tempo changes: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -698,7 +711,7 @@ fn compile_stmt(
                     .entry(ParamTarget::MasterTempoBpm)
                     .or_insert_with(|| AutomationTrack::new(ParamTarget::MasterTempoBpm, v0));
                 let first_curve =
-                    parse_curve_type(ramp.legs.first().and_then(|l| l.curve.as_ref()).map(|c| c.node.as_str()))?;
+                    curve_type(ramp.legs.first().and_then(|l| l.curve.as_ref()))?;
                 track.keyframes.push(Keyframe {
                     time: TimelineTime::from_beat(b0, &mix.tempo_map, mix.sample_rate),
                     value: v0,
@@ -713,7 +726,7 @@ fn compile_stmt(
                     let next_curve = ramp
                         .legs
                         .get(i + 1)
-                        .map(|n| parse_curve_type(n.curve.as_ref().map(|c| c.node.as_str())))
+                        .map(|n| curve_type(n.curve.as_ref()))
                         .transpose()?
                         .unwrap_or(CurveType::Linear);
                     track.keyframes.push(Keyframe {
@@ -728,12 +741,15 @@ fn compile_stmt(
                 return Ok(());
             }
             let target = resolve_target(&ramp.target, ctx, stmt.span)?;
-            let parse_leg_curve = |curve: Option<&Spanned<String>>| {
-                let curve_name = curve.map(|c| match ctx.vars.get(&c.node) {
-                    Some(Expr::Ident(bound)) => bound.as_str(),
-                    _ => c.node.as_str(),
-                });
-                parse_curve_type(curve_name)
+            let parse_leg_curve = |curve: Option<&Spanned<String>>| match curve {
+                None => Ok(CurveType::Linear),
+                Some(c) => {
+                    let name = match ctx.vars.get(&c.node) {
+                        Some(Expr::Ident(bound)) => bound.as_str(),
+                        _ => c.node.as_str(),
+                    };
+                    parse_curve_type(name, c.span)
+                }
             };
             let b0 = eval_time_beat(&ramp.from_at, ctx, &mix.tempo_map)?;
             let v0 = eval_number(&ramp.from_val, &ctx.vars)?;
@@ -1198,24 +1214,22 @@ fn eval_param_value(target: &ParamTarget, expr: &Spanned<Expr>, vars: &HashMap<S
     eval_number(expr, vars)
 }
 
-fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
-    let Some(raw) = name else {
-        return Ok(CurveType::Linear);
-    };
+/// A ramp leg's `curve ...`, linear when it has none.
+fn curve_type(curve: Option<&Spanned<String>>) -> Result<CurveType, DslError> {
+    curve.map_or(Ok(CurveType::Linear), |c| parse_curve_type(&c.node, c.span))
+}
+
+/// The curve `raw` names; errors point at `span`, the curve as written.
+fn parse_curve_type(raw: &str, span: Span) -> Result<CurveType, DslError> {
     if let Some((base, rest)) = raw.split_once('(')
         && let Some(arg) = rest.strip_suffix(')')
     {
-        let tension = arg.trim().parse::<f64>().map_err(|_| DslError::Compile {
-            start: 0,
-            end: 0,
-            msg: format!("invalid curve tension in '{raw}'"),
-        })?;
+        let tension = arg
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| compile_error(span, format!("invalid curve tension in '{raw}'")))?;
         if !tension.is_finite() || tension <= 0.0 {
-            return Err(DslError::Compile {
-                start: 0,
-                end: 0,
-                msg: format!("curve tension must be positive in '{raw}'"),
-            });
+            return Err(compile_error(span, format!("curve tension must be positive in '{raw}'")));
         }
         return match base.trim() {
             "s_curve" => {
@@ -1227,11 +1241,7 @@ fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
             }
             "exp" => Ok(CurveType::Exponential { tension }),
             "log" => Ok(CurveType::Logarithmic { tension }),
-            other => Err(DslError::Compile {
-                start: 0,
-                end: 0,
-                msg: format!("curve type '{other}' does not accept a tension argument"),
-            }),
+            other => Err(compile_error(span, format!("curve type '{other}' does not accept a tension argument"))),
         };
     }
     match raw {
@@ -1240,7 +1250,7 @@ fn parse_curve_type(name: Option<&str>) -> Result<CurveType, DslError> {
         "exp" => Ok(CurveType::Exponential { tension: 2.0 }),
         "log" => Ok(CurveType::Logarithmic { tension: 2.0 }),
         "step" => Ok(CurveType::Step),
-        other => Err(DslError::Compile { start: 0, end: 0, msg: format!("unknown curve type '{other}'") }),
+        other => Err(compile_error(span, format!("unknown curve type '{other}'"))),
     }
 }
 
@@ -1319,6 +1329,24 @@ mod tests {
 
     use super::*;
     use crate::parser::parse_script;
+
+    #[test]
+    fn curve_and_tempo_errors_point_at_their_source() {
+        // CORE-15: these were all reported at bytes 0..0 (line 1 in the GUI).
+        for (src, culprit) in [
+            ("timeline {\n  ramp deck[A].fader from 0% at 0b to 100% at 4b curve bogus\n}", "bogus"),
+            ("timeline {\n  ramp deck[A].fader from 0% at 0b to 100% at 4b curve step(2)\n}", "step(2)"),
+            ("timeline {\n  ramp deck[A].fader from 0% at 0b to 100% at 4b curve exp(0)\n}", "exp(0)"),
+            ("timeline {\n  ramp tempo from 120 at 0b to 124 at 4b curve wobble\n}", "wobble"),
+        ] {
+            let Err(DslError::Compile { start, end, .. }) = compile_src(src) else { panic!("accepted {src}") };
+            assert_eq!(&src[start..end], culprit);
+        }
+        let span = Span { start: 10, end: 20 };
+        let ramp = TempoRamp { b0: 4.0, b1: 4.0, v0: 120.0, v1: 124.0, kind: TempoCurveKind::Linear, span };
+        let err = build_tempo_map(120.0, &[ramp]).unwrap_err();
+        assert!(matches!(err, DslError::Compile { start: 10, end: 20, .. }), "{err}");
+    }
 
     #[test]
     fn long_operator_chains_fail_cleanly_on_a_small_stack() {
