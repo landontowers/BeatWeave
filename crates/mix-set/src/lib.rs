@@ -22,9 +22,9 @@ pub use compile::{
 pub use grids::{GridOverride, GridOverrides, WithGrids};
 pub use import::{FindSong, FoundSong, Imported, import_mix, is_rendered, save_or_reuse_transition};
 pub use live::{LOCK_MIN_BEATS, LOCK_MIN_SEC, STARTED_GUARD_BEATS, check_live_edit, lock_beats};
+pub use mix_types::{BeatTime, EffectRampLeg, EffectStmt};
 pub use setlist::{JointChoice, SetEntry, Setlist};
 pub use store::{TransitionStore, default_data_dir};
-pub use text::fmt_beats;
 pub use transition::{
     Clip, Keep, Lane, Side, SongRef, TempoChange, TempoCurve, Transition, is_valid_id, new_transition_id,
 };

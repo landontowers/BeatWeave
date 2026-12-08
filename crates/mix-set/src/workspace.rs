@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use mix_dsl::ast::TopItem;
 use mix_dsl::song_edit::{SongMove, delete_statements, move_songs};
 use mix_dsl::{compile_script, parse_script};
-use mix_types::{StemKind, TrackPlacement};
+use mix_types::TrackPlacement;
 
 use crate::SetError;
 use crate::compile::{ClipAudio, CompiledSet, SongSource, clip_decks, clip_play, clip_source, lane_effect, track_id};
@@ -158,18 +158,24 @@ fn workspace_text(
     }
 
     // Each song's effects, on its own grid: lane effects of its stems included.
-    let effects_for = |side: Side, base: f64| -> Result<Vec<String>, SetError> {
+    let effects_for = |side: Side, base: f64| -> Result<Vec<mix_types::EffectStmt>, SetError> {
         let lane = if side == Side::From { &t.from_effects } else { &t.to_effects };
-        let mut lines: Vec<String> = lane.clone();
+        let mut lines = lane.clone();
         for l in t.stems.iter().filter(|l| l.side == side) {
             for e in &l.effects {
                 lines.push(lane_effect(e, l.stem).map_err(SetError::Invalid)?);
             }
         }
-        lines.into_iter().map(|e| text::shift_effect(&e, base)).collect()
+        Ok(lines.into_iter().map(|e| e.shift(base)).collect())
     };
     out.push_str("timeline {\n");
-    let play = |out: &mut String, id: &str, deck: &str, start: f64, cue: f64, duration: f64, effects: Vec<String>| {
+    let play = |out: &mut String,
+                id: &str,
+                deck: &str,
+                start: f64,
+                cue: f64,
+                duration: f64,
+                effects: Vec<mix_types::EffectStmt>| {
         out.push_str(&format!(
             "  play {id} on deck {deck} at {} {{\n    cue_in = {}\n    duration = {}\n    pitch_mode = key_lock\n",
             fmt_beats(start),
@@ -593,20 +599,10 @@ pub fn read_workspace(
 /// survive the editor: read as plain effects, they would lose their place in the stem rows.
 /// Lanes keep the order `original` had them in; new ones follow.
 fn take_stem_lanes(t: &mut Transition, original: &Transition) {
-    let stem_of = |stmt: &str| -> Option<(StemKind, String)> {
-        let mut words = stmt.splitn(3, char::is_whitespace);
-        let (verb, param, rest) = (words.next()?, words.next()?, words.next()?);
-        if !matches!(verb, "set" | "ramp" | "point") {
-            return None;
-        }
-        let name = param.strip_prefix("stem.").unwrap_or(param);
-        let stem = StemKind::ALL.into_iter().find(|s| s.as_str() == name)?;
-        Some((stem, format!("{verb} fader {rest}")))
-    };
     let mut lanes: Vec<Lane> = Vec::new();
     for side in [Side::From, Side::To] {
         let effects = if side == Side::From { &mut t.from_effects } else { &mut t.to_effects };
-        effects.retain(|e| match stem_of(e) {
+        effects.retain(|e| match e.extract_stem_fader() {
             Some((stem, fader)) => {
                 match lanes.iter_mut().find(|l| l.side == side && l.stem == stem) {
                     Some(l) => l.effects.push(fader),
@@ -678,7 +674,7 @@ mod tests {
         saved.entry = -2.0;
         saved.from.downbeat_sec = 0.5;
         saved.to.downbeat_sec = 0.5;
-        saved.from_effects.push("set riser.mix = 50% at 4b".into());
+        saved.from_effects.push(text::parse_effect("set riser.mix = 50% at 4b").unwrap());
         let store = TransitionStore::in_memory(vec![saved.clone()]);
         let mut set = Setlist::new("t");
         set.insert(0, "a", "a.flac");
@@ -725,8 +721,8 @@ mod tests {
             .unwrap()
             .transition;
         assert_eq!((t.exit, t.entry, t.length), (64.0, -2.0, 32.0));
-        assert_eq!(t.from_effects[0], "ramp fader from 100% at 16b to 0% at 32b curve s_curve");
-        assert_eq!(t.to_effects[0], "ramp fader from 0% at 0b to 100% at 16b");
+        assert_eq!(t.from_effects[0].to_string(), "ramp fader from 100% at 16b to 0% at 32b curve s_curve");
+        assert_eq!(t.to_effects[0].to_string(), "ramp fader from 0% at 0b to 100% at 16b");
         // The start moving: B comes in 16 beats sooner, at the same beat of its own.
         let t =
             read_workspace(&resize(32.0, Keep::End, free).unwrap(), &saved, &set.fx, &songs, files).unwrap().transition;
@@ -750,7 +746,7 @@ mod tests {
         let t = read_workspace(&resize(8.0, Keep::Start, free).unwrap(), &saved, &set.fx, &songs, files)
             .unwrap()
             .transition;
-        assert_eq!(t.from_effects[0], "ramp fader from 100% at 4b to 0% at 8b curve s_curve");
+        assert_eq!(t.from_effects[0].to_string(), "ramp fader from 100% at 4b to 0% at 8b curve s_curve");
 
         // Another piece of a song on deck A is moved to deck C, and saved as a clip.
         let third = src.replace(
@@ -807,7 +803,7 @@ mod tests {
         saved.from.downbeat_sec = 0.5;
         saved.to.downbeat_sec = 0.5;
         // Song c's beats 32–40 over t 4–12 (fading in), and a kept sample over t 8–16.
-        let clip = |file: &str, hash: &str, start: f64, cue: f64, effects: Vec<String>| Clip {
+        let clip = |file: &str, hash: &str, start: f64, cue: f64, effects: Vec<&str>| Clip {
             file: file.into(),
             hash: hash.into(),
             bpm: 120.0,
@@ -816,10 +812,10 @@ mod tests {
             cue,
             duration: 8.0,
             props: vec![("pitch_mode".into(), "key_lock".into())],
-            effects,
+            effects: effects.into_iter().map(|e| text::parse_effect(e).unwrap()).collect(),
         };
         saved.clips = vec![
-            clip("c.flac", "c", 4.0, 32.0, vec!["ramp fader from 0% at 4b to 100% at 8b".into()]),
+            clip("c.flac", "c", 4.0, 32.0, vec!["ramp fader from 0% at 4b to 100% at 8b"]),
             clip("sample.flac", "m1", 8.0, 0.0, vec![]),
         ];
         let text = saved.to_text();
@@ -868,7 +864,7 @@ mod tests {
         // Stretching the transition moves the clips with it, at their own length.
         let t = saved.resized(32.0, Keep::Start).unwrap();
         assert_eq!((t.clips[0].start, t.clips[0].duration), (8.0, 8.0));
-        assert_eq!(t.clips[0].effects[0], "ramp fader from 0% at 8b to 100% at 12b");
+        assert_eq!(t.clips[0].effects[0].to_string(), "ramp fader from 0% at 8b to 100% at 12b");
     }
 
     #[test]
@@ -882,7 +878,7 @@ mod tests {
         saved.stems.clear();
         saved.from.downbeat_sec = 0.5;
         saved.to.downbeat_sec = 0.5;
-        let clip = |file: &str, hash: &str, start: f64, cue: f64, effects: Vec<String>| Clip {
+        let clip = |file: &str, hash: &str, start: f64, cue: f64, effects: Vec<&str>| Clip {
             file: file.into(),
             hash: hash.into(),
             bpm: 120.0,
@@ -891,10 +887,10 @@ mod tests {
             cue,
             duration: 8.0,
             props: vec![("pitch_mode".into(), "key_lock".into())],
-            effects,
+            effects: effects.into_iter().map(|e| text::parse_effect(e).unwrap()).collect(),
         };
         saved.clips = vec![
-            clip("c.flac", "c", 4.0, 32.0, vec!["ramp fader from 0% at 4b to 100% at 8b".into()]),
+            clip("c.flac", "c", 4.0, 32.0, vec!["ramp fader from 0% at 4b to 100% at 8b"]),
             clip("sample.flac", "m1", 8.0, 0.0, vec![]),
         ];
         let store = TransitionStore::in_memory(vec![saved.clone()]);

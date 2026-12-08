@@ -23,7 +23,7 @@ use mix_types::FxDefaults;
 use crate::SetError;
 use crate::setlist::{JointChoice, Setlist};
 use crate::store::TransitionStore;
-use crate::text::{self, fmt_beats, quote};
+use crate::text::{fmt_beats, quote};
 use crate::transition::{Clip, Side, SongRef, TempoChange, TempoCurve, Transition};
 
 /// What the compiler needs to know about a song in the library.
@@ -128,16 +128,55 @@ pub fn auto_transition(from_hash: &str, from: &SongInfo, to_hash: &str, to: &Son
     let (from_effects, to_effects) = if length >= 4.0 {
         (
             vec![
-                format!("ramp fader from 100% at {} to 0% at {} curve s_curve", fmt_beats(half), fmt_beats(length)),
-                format!("ramp eq.low from 100% at {} to 0% at {}", fmt_beats(half - 1.0), fmt_beats(half + 1.0)),
+                mix_types::EffectStmt::Ramp {
+                    param: "fader".into(),
+                    from_val: "100%".into(),
+                    from_at: mix_types::BeatTime::abs(half),
+                    legs: vec![mix_types::EffectRampLeg {
+                        to_val: "0%".into(),
+                        to_at: mix_types::BeatTime::abs(length),
+                        curve: Some("s_curve".into()),
+                    }],
+                },
+                mix_types::EffectStmt::Ramp {
+                    param: "eq.low".into(),
+                    from_val: "100%".into(),
+                    from_at: mix_types::BeatTime::abs(half - 1.0),
+                    legs: vec![mix_types::EffectRampLeg {
+                        to_val: "0%".into(),
+                        to_at: mix_types::BeatTime::abs(half + 1.0),
+                        curve: None,
+                    }],
+                },
             ],
             vec![
-                format!("ramp fader from 0% at 0b to 100% at {} curve s_curve", fmt_beats(half)),
-                format!(
-                    "ramp eq.low from 0% at 0b to 0% at {} to 100% at {}",
-                    fmt_beats(half - 1.0),
-                    fmt_beats(half + 1.0)
-                ),
+                mix_types::EffectStmt::Ramp {
+                    param: "fader".into(),
+                    from_val: "0%".into(),
+                    from_at: mix_types::BeatTime::abs(0.0),
+                    legs: vec![mix_types::EffectRampLeg {
+                        to_val: "100%".into(),
+                        to_at: mix_types::BeatTime::abs(half),
+                        curve: Some("s_curve".into()),
+                    }],
+                },
+                mix_types::EffectStmt::Ramp {
+                    param: "eq.low".into(),
+                    from_val: "0%".into(),
+                    from_at: mix_types::BeatTime::abs(0.0),
+                    legs: vec![
+                        mix_types::EffectRampLeg {
+                            to_val: "0%".into(),
+                            to_at: mix_types::BeatTime::abs(half - 1.0),
+                            curve: None,
+                        },
+                        mix_types::EffectRampLeg {
+                            to_val: "100%".into(),
+                            to_at: mix_types::BeatTime::abs(half + 1.0),
+                            curve: None,
+                        },
+                    ],
+                },
             ],
         )
     } else {
@@ -173,13 +212,11 @@ fn fx_param(key: &str, d: &FxDefaults) -> Option<(&'static str, f64)> {
 
 /// A stem lane's effect as a deck effect: its `fader` drives the stem's level on the song's
 /// deck. Other parameters cannot be set per stem.
-pub(crate) fn lane_effect(stmt: &str, stem: mix_types::StemKind) -> Result<String, String> {
-    let mut words = stmt.splitn(3, char::is_whitespace);
-    let (verb, param, rest) = (words.next().unwrap_or(""), words.next().unwrap_or(""), words.next().unwrap_or(""));
-    match (verb, param) {
-        ("set" | "ramp" | "point", "fader") => Ok(format!("{verb} stem.{} {rest}", stem.as_str())),
-        _ => Err(format!("a stem lane can only change the stem's level (`fader`), not `{stmt}`")),
-    }
+pub(crate) fn lane_effect(
+    stmt: &mix_types::EffectStmt,
+    stem: mix_types::StemKind,
+) -> Result<mix_types::EffectStmt, String> {
+    stmt.with_stem_fader(stem)
 }
 
 /// Finds the kept copy of a clip that is not a library song, by fingerprint.
@@ -246,7 +283,7 @@ pub(crate) fn clip_play(id: &str, deck: &str, zero: f64, c: &Clip, key: Option<&
         out.push_str(&format!("    {k} = {v}\n"));
     }
     for e in &c.effects {
-        out.push_str(&format!("    {}\n", text::shift_effect(e, c.cue - c.start)?));
+        out.push_str(&format!("    {}\n", e.shift(c.cue - c.start)));
     }
     out.push_str("  }\n");
     Ok(out)
@@ -572,10 +609,8 @@ fn write_script(
                         }
                     },
                 };
-                let placed = text::shift_effect(&stmt, joint.at_beat)
-                    .and_then(|s| text::aim_effect_at_deck(&s, deck))
-                    .map_err(|e| SetError::Invalid(format!("\"{}\": {e}", t.name)))?;
-                emit(placed);
+                let placed = stmt.shift(joint.at_beat).aim_at_deck(deck);
+                emit(placed.to_string());
             }
         }
         out.push_str("  }\n");
@@ -687,8 +722,8 @@ pub(crate) mod tests {
         // is beat 67, and `+4b` inside the lane's own `at 2b { }` is beat 70.
         let songs = library(256.0);
         let mut t = sample("tr_ab", "a", "b");
-        t.from_effects.push("set fader = 50% at +3b".into());
-        t.from_effects.push("at 2b { set fader = 30% at +4b }".into());
+        t.from_effects.push(crate::text::parse_effect("set fader = 50% at +3b").unwrap());
+        t.from_effects.push(crate::text::parse_effect("at 2b { set fader = 30% at +4b }").unwrap());
         assert!(t.problems().is_empty(), "{:?}", t.problems());
         let compiled = compile_setlist(&setlist("ab"), &TransitionStore::in_memory(vec![t]), &songs).unwrap();
         assert_eq!(compiled.joints[0].at_beat, 64.0);

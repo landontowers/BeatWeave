@@ -1,4 +1,5 @@
 pub mod automation;
+pub mod effect;
 pub mod error;
 pub mod fsx;
 pub mod ir;
@@ -6,6 +7,7 @@ pub mod sync;
 pub mod tempo;
 
 pub use automation::{AutomationTrack, CurveType, Keyframe, TimelineTime};
+pub use effect::{BeatTime, EffectRampLeg, EffectStmt};
 pub use error::MixError;
 pub use fsx::write_replace;
 pub use ir::{

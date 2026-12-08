@@ -5,9 +5,10 @@
 //! in a v1 construct (`set { }` for plain properties, a `play` block for properties plus
 //! effect statements), so effects are written exactly as in a `.mix` file.
 
-use mix_dsl::ast::{Assign, Expr, MixScript, PlayStmt, TimeExpr, TimelineStmt, TopItem, Unit};
+use mix_dsl::ast::{Assign, Expr, MixScript, PlayStmt, TimelineStmt, TopItem, Unit};
 use mix_dsl::lexer::{Span, Token, TokenKind, tokenize};
-use mix_dsl::parse_script;
+use mix_dsl::{parse_script, timeline_stmt_to_effect};
+use mix_types::EffectStmt;
 
 use crate::SetError;
 
@@ -99,12 +100,17 @@ pub(crate) fn lane_value_text<'a>(src: &'a str, body: Span, a: &Assign) -> &'a s
     value_text(src, body, a, LANE_PREFIX.len())
 }
 
-/// The properties and effect statements (as single-line text) of a lane-like body.
-pub(crate) fn props_and_effects(src: &str, body: Span) -> Result<(Vec<Assign>, Vec<String>), SetError> {
+/// The properties and typed effect statements of a lane-like body.
+pub(crate) fn props_and_effects(src: &str, body: Span) -> Result<(Vec<Assign>, Vec<EffectStmt>), SetError> {
     const PREFIX: &str = LANE_PREFIX;
     let (script, wrapped) = parse_wrapped(src, body, PREFIX, "\n} }")?;
     let play = first_play(&script).ok_or_else(|| SetError::at(src, body.start, "expected a block".into()))?;
-    let effects = play.effects.iter().map(|e| one_line(&wrapped[e.span.start..e.span.end])).collect();
+    let offset = body.start as isize - PREFIX.len() as isize;
+    let effects = play
+        .effects
+        .iter()
+        .map(|e| timeline_stmt_to_effect(&e.node, &wrapped).map_err(|err| SetError::from_dsl(src, offset, err)))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((play.props.clone(), effects))
 }
 
@@ -242,195 +248,44 @@ pub(crate) fn quote(s: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // Effect statements
 
-/// Wraps one effect statement in a `play` block and parses it.
-fn parse_effect(stmt: &str) -> Result<(MixScript, String, usize), SetError> {
-    const PREFIX: &str = "timeline { play __fx on deck A at 0b { ";
-    let wrapped = format!("{PREFIX}{stmt} }} }}");
-    let script = parse_script(&wrapped).map_err(|e| SetError::Invalid(format!("effect `{stmt}`: {e}")))?;
-    Ok((script, wrapped, PREFIX.len()))
+/// Parses one effect statement into [`EffectStmt`].
+#[cfg(test)]
+pub(crate) fn parse_effect(stmt: &str) -> Result<EffectStmt, SetError> {
+    mix_dsl::parse_effect_stmt(stmt).map_err(|e| SetError::Invalid(format!("effect `{stmt}`: {e}")))
 }
 
-/// One time in an effect statement.
-#[derive(Debug, Clone, Copy)]
-struct EffectTime {
-    /// Where it is written in the statement (a leading `+` included).
-    span: Span,
-    /// When it is, in beats from the lane's zero.
-    beats: f64,
-    /// For a `+Nb`/`-Nb` inside an `at X { ... }` block, when `X` is (from the lane's zero):
-    /// such a time counts from `X`, not from the lane's zero.
-    anchor: Option<f64>,
-    /// Whether something happens then. An `at` block's own time only places its body.
-    point: bool,
-}
-
-/// The times in an effect statement. Inside a lane, plain beats, `bar X.Y` and `+Nb`/`-Nb`
-/// all count from the lane's zero (`t = 0`), as inside a v1 song block; only inside an
-/// `at X { ... }` block do `+Nb`/`-Nb` count from `X` instead.
-fn effect_times(stmt: &str) -> Result<Vec<EffectTime>, SetError> {
-    let (script, _, prefix) = parse_effect(stmt)?;
-    let play = first_play(&script).ok_or_else(|| SetError::Invalid(format!("effect `{stmt}`")))?;
-    let mut out = Vec::new();
-    for e in &play.effects {
-        collect_times(stmt, &e.node, prefix, None, &mut out)?;
-    }
-    out.sort_by_key(|t| t.span.start);
-    Ok(out)
-}
-
-/// Collects the times of `node` into `out`. `anchor` is the enclosing `at` block's time, if
-/// any. An `at` block's body is collected with the block's time as its anchor, so a relative
-/// time there is read (and later rewritten) as relative to the block, which moves with it.
-fn collect_times(
-    stmt: &str,
-    node: &TimelineStmt,
-    prefix: usize,
-    anchor: Option<f64>,
-    out: &mut Vec<EffectTime>,
-) -> Result<(), SetError> {
-    let mut push = |t: &mix_dsl::ast::Spanned<TimeExpr>, point: bool| -> Result<f64, SetError> {
-        let beats = |e: &mix_dsl::ast::Spanned<Expr>| match number(&e.node) {
-            Some((n, Unit::Beats | Unit::None)) => Ok(n),
-            _ => Err(SetError::Invalid(format!("effect `{stmt}`: write times as plain beats, like `16b`"))),
-        };
-        let mut span = Span { start: t.span.start - prefix, end: t.span.end - prefix };
-        let (beats, anchor) = match &t.node {
-            TimeExpr::BarBeat(bar, beat) => ((bar - 1.0) * 4.0 + (beat - 1.0), None),
-            TimeExpr::AbsoluteBeats(e) => (beats(e)?, None),
-            TimeExpr::RelativeBeats(e) => {
-                // The parser leaves a leading `+` out of the span: take it in, so the time can
-                // be rewritten whole (as plain beats, or with its sign).
-                let before = stmt[..span.start].trim_end();
-                if before.ends_with('+') {
-                    span.start = before.len() - 1;
-                }
-                (anchor.unwrap_or(0.0) + beats(e)?, anchor)
-            }
-            TimeExpr::Seconds(_) => {
-                return Err(SetError::Invalid(format!("effect `{stmt}`: times must be in beats, not seconds")));
-            }
-        };
-        out.push(EffectTime { span, beats, anchor, point });
-        Ok(beats)
-    };
-    match node {
-        TimelineStmt::SetParam(sp) => {
-            if let Some(t) = &sp.at {
-                push(t, true)?;
-            }
-        }
-        TimelineStmt::Ramp(r) => {
-            push(&r.from_at, true)?;
-            for leg in &r.legs {
-                push(&leg.to_at, true)?;
-            }
-        }
-        TimelineStmt::UsePreset(u) => {
-            if let Some(t) = &u.at {
-                push(t, true)?;
-            }
-        }
-        TimelineStmt::At(block) => {
-            let at = push(&block.at, false)?;
-            for s in &block.body {
-                collect_times(stmt, &s.node, prefix, Some(at), out)?;
-            }
-        }
-        TimelineStmt::Play(_) | TimelineStmt::ApplyTemplate(_) => {
-            return Err(SetError::Invalid(format!("`{stmt}` is not an effect")));
-        }
-    }
-    Ok(())
-}
-
-/// The earliest and latest time anything happens in an effect statement (from the lane's
-/// zero; an `at` block's own time is not one).
-pub(crate) fn effect_range(stmt: &str) -> Result<Option<(f64, f64)>, SetError> {
-    let times: Vec<f64> = effect_times(stmt)?.into_iter().filter(|t| t.point).map(|t| t.beats).collect();
-    let lo = times.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Ok(times.first().map(|_| (lo, hi)))
-}
-
-/// The statement with every time moved by `offset` beats and written as plain beats.
-pub(crate) fn shift_effect(stmt: &str, offset: f64) -> Result<String, SetError> {
-    map_effect_times(stmt, |b| b + offset)
-}
-
-/// The statement with every time `b` (from the lane's zero) replaced by `f(b)`, written as
-/// plain beats. A relative time inside an `at` block stays relative: it becomes the distance
-/// from the block's new time, `f(b) - f(anchor)`.
-pub(crate) fn map_effect_times(stmt: &str, f: impl Fn(f64) -> f64) -> Result<String, SetError> {
-    let mut out = stmt.to_string();
-    for t in effect_times(stmt)?.into_iter().rev() {
-        let text = match t.anchor {
-            None => fmt_beats(f(t.beats)),
-            Some(anchor) => {
-                let d = fmt_beats(f(t.beats) - f(anchor));
-                if d.starts_with('-') { d } else { format!("+{d}") }
-            }
-        };
-        out.replace_range(t.span.start..t.span.end, &text);
-    }
-    Ok(out)
-}
-
-/// The statement aimed at `deck` (`ramp eq.low ...` becomes `ramp deck[B].eq.low ...`;
-/// `use preset p at ...` becomes `use preset p on deck B at ...`). Statements that already
-/// name a deck, a bus, the crossfader or the tempo are left alone.
-/// The effect statements of a v1 `play` statement, one line each.
-pub(crate) fn play_effects(play_text: &str) -> Result<Vec<String>, SetError> {
+/// The effect statements of a v1 `play` statement, parsed as typed [`EffectStmt`].
+pub(crate) fn play_effects(play_text: &str) -> Result<Vec<EffectStmt>, SetError> {
     let wrapped = format!("timeline {{\n{play_text}\n}}");
     let script = parse_script(&wrapped).map_err(|e| SetError::Invalid(format!("song block: {e}")))?;
     let play = first_play(&script).ok_or_else(|| SetError::Invalid("not a `play` block".into()))?;
-    Ok(play.effects.iter().map(|e| one_line(&wrapped[e.span.start..e.span.end])).collect())
-}
-
-pub(crate) fn aim_effect_at_deck(stmt: &str, deck: &str) -> Result<String, SetError> {
-    let tokens = tokenize(stmt).map_err(|e| SetError::Invalid(format!("effect `{stmt}`: {e}")))?;
-    let word = |i: usize| match tokens.get(i).map(|t| &t.kind) {
-        Some(TokenKind::Ident(s)) => Some(s.as_str()),
-        _ => None,
-    };
-    match word(0) {
-        // An `at` block: each statement in its body is aimed.
-        Some("at") => {
-            let (script, _, prefix) = parse_effect(stmt)?;
-            let Some(TimelineStmt::At(block)) = first_play(&script).and_then(|p| p.effects.first()).map(|e| &e.node)
-            else {
-                return Err(SetError::Invalid(format!("effect `{stmt}`")));
-            };
-            let mut out = stmt.to_string();
-            for s in block.body.iter().rev() {
-                let (start, end) = (s.span.start - prefix, s.span.end - prefix);
-                out.replace_range(start..end, &aim_effect_at_deck(&stmt[start..end], deck)?);
-            }
-            Ok(out)
-        }
-        Some("set" | "ramp" | "point") => match (word(1), tokens.get(1)) {
-            (Some("deck" | "bus" | "crossfader" | "tempo"), _) => Ok(stmt.to_string()),
-            (Some(_), Some(t)) => {
-                let mut out = stmt.to_string();
-                out.insert_str(t.span.start, &format!("deck[{deck}]."));
-                Ok(out)
-            }
-            _ => Err(SetError::Invalid(format!("effect `{stmt}` names no parameter"))),
-        },
-        Some("use") if word(1) == Some("preset") && word(3) != Some("on") => match tokens.get(2) {
-            Some(t) => {
-                let mut out = stmt.to_string();
-                out.insert_str(t.span.end, &format!(" on deck {deck}"));
-                Ok(out)
-            }
-            None => Err(SetError::Invalid(format!("effect `{stmt}` names no preset"))),
-        },
-        _ => Ok(stmt.to_string()),
-    }
+    play.effects
+        .iter()
+        .map(|e| {
+            timeline_stmt_to_effect(&e.node, &wrapped).map_err(|err| SetError::Invalid(format!("song block: {err}")))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effect_range(stmt: &str) -> Result<Option<(f64, f64)>, SetError> {
+        Ok(parse_effect(stmt)?.time_range())
+    }
+
+    fn shift_effect(stmt: &str, offset: f64) -> Result<String, SetError> {
+        Ok(parse_effect(stmt)?.shift(offset).to_string())
+    }
+
+    fn map_effect_times(stmt: &str, f: impl Fn(f64) -> f64) -> Result<String, SetError> {
+        Ok(parse_effect(stmt)?.map_times(&f).to_string())
+    }
+
+    fn aim_effect_at_deck(stmt: &str, deck: &str) -> Result<String, SetError> {
+        Ok(parse_effect(stmt)?.aim_at_deck(deck).to_string())
+    }
 
     #[test]
     fn effects_shift_in_time_and_aim_at_a_deck() {
@@ -439,7 +294,7 @@ mod tests {
         assert_eq!(shift_effect(ramp, 100.0).unwrap(), "ramp eq.low from 100% at 115b to 0% at 117b curve s_curve");
         assert_eq!(
             aim_effect_at_deck(ramp, "B").unwrap(),
-            "ramp deck[B].eq.low from 100% at 15b to 0% at bar 5.2 curve s_curve"
+            "ramp deck[B].eq.low from 100% at 15b to 0% at 17b curve s_curve"
         );
         assert_eq!(aim_effect_at_deck("set fader = 0% at 0b", "A").unwrap(), "set deck[A].fader = 0% at 0b");
         assert_eq!(aim_effect_at_deck("set deck[C].fader = 0% at 0b", "A").unwrap(), "set deck[C].fader = 0% at 0b");
@@ -450,19 +305,15 @@ mod tests {
         assert_eq!(effect_range(early).unwrap(), Some((-0.0625, 63.9375)));
         assert_eq!(shift_effect(early, 8.0).unwrap(), "ramp lpf.mix from 70% at 7.9375b to 0% at 71.9375b");
         let play = "play x on deck A at 0b {\n  cue_in = 0b\n  ramp fader\n    from 0% at 0b to 100% at 8b\n  set eq.low = 0% at 4b\n}";
-        assert_eq!(
-            play_effects(play).unwrap(),
-            vec!["ramp fader from 0% at 0b to 100% at 8b", "set eq.low = 0% at 4b"]
-        );
+        let got: Vec<String> = play_effects(play).unwrap().into_iter().map(|e| e.to_string()).collect();
+        assert_eq!(got, vec!["ramp fader from 0% at 0b to 100% at 8b", "set eq.low = 0% at 4b"]);
     }
 
     #[test]
     fn a_comment_inside_a_multi_line_effect_is_dropped_not_swallowing_the_rest() {
         let play = "play x on deck A at 0b {\n  ramp fader # fade A out\n    from 100% at 8b to 0% at 16b\n  set deck[B].eq.low = 50% at 4b # half\n}";
-        assert_eq!(
-            play_effects(play).unwrap(),
-            vec!["ramp fader from 100% at 8b to 0% at 16b", "set deck[B].eq.low = 50% at 4b"]
-        );
+        let got: Vec<String> = play_effects(play).unwrap().into_iter().map(|e| e.to_string()).collect();
+        assert_eq!(got, vec!["ramp fader from 100% at 8b to 0% at 16b", "set deck[B].eq.low = 50% at 4b"]);
         // A `#` inside quotes is text, not a comment, and the text keeps its spaces.
         assert_eq!(one_line("use preset \"a  # b\"\n  at 4b # why"), "use preset \"a  # b\" at 4b");
     }

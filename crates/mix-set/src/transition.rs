@@ -40,7 +40,7 @@
 //! Every effect time is `t`, beats from the start of the transition, so a transition sounds
 //! the same wherever it is placed.
 
-use mix_types::StemKind;
+use mix_types::{EffectStmt, StemKind};
 
 use crate::SetError;
 use crate::text::{self, fmt_beats, quote};
@@ -78,7 +78,7 @@ pub struct Lane {
     pub side: Side,
     pub stem: StemKind,
     /// Effect statements timed on `t`, written as in a `.mix` song block.
-    pub effects: Vec<String>,
+    pub effects: Vec<EffectStmt>,
 }
 
 /// Extra audio in a transition, on a deck of its own.
@@ -99,7 +99,7 @@ pub struct Clip {
     /// `play` settings, as written (`pitch_mode`, `sync_mode`, `gain_trim`, `target_bpm`).
     pub props: Vec<(String, String)>,
     /// Its effects, timed on `t`.
-    pub effects: Vec<String>,
+    pub effects: Vec<EffectStmt>,
 }
 
 /// The `play` settings a clip keeps.
@@ -143,8 +143,8 @@ pub struct Transition {
     /// Effect settings for this transition (`riser_style = 1`), as `(key, value text)`.
     pub fx: Vec<(String, String)>,
     /// Effects on A (`from`) and B (`to`), timed on `t`.
-    pub from_effects: Vec<String>,
-    pub to_effects: Vec<String>,
+    pub from_effects: Vec<EffectStmt>,
+    pub to_effects: Vec<EffectStmt>,
     pub stems: Vec<Lane>,
     /// Extra audio, in the order written.
     pub clips: Vec<Clip>,
@@ -406,11 +406,6 @@ impl Transition {
             if c.duration <= 0.0 {
                 out.push(format!("clip `{}` has no length", c.file));
             }
-            for e in &c.effects {
-                if let Err(err) = text::effect_range(e) {
-                    out.push(format!("clip `{}`: {err}", c.file));
-                }
-            }
         }
         let lanes = [("from", &self.from_effects), ("to", &self.to_effects)]
             .into_iter()
@@ -418,15 +413,15 @@ impl Transition {
         let (from, to) = self.reach();
         for (lane, effects) in lanes {
             for e in effects {
-                match text::effect_range(e) {
-                    // A quarter beat of slack: v1 mixes often start an effect a hair early.
-                    Ok(Some((lo, hi))) if lo < from - 0.25 || hi > to + 0.25 => out.push(format!(
+                // A quarter beat of slack: v1 mixes often start an effect a hair early.
+                if let Some((lo, hi)) = e.time_range()
+                    && (lo < from - 0.25 || hi > to + 0.25)
+                {
+                    out.push(format!(
                         "`{lane}` effect `{e}` reaches outside the transition ({} to {})",
                         fmt_beats(from),
                         fmt_beats(to)
-                    )),
-                    Ok(_) => {}
-                    Err(err) => out.push(format!("`{lane}`: {err}")),
+                    ));
                 }
             }
         }
@@ -461,16 +456,15 @@ impl Transition {
         // everything keeps its place.
         let k = if self.length > 1e-9 && length > 1e-9 { length / self.length } else { 1.0 };
         let scale = |b: f64| ((b * k) * 1e4).round() / 1e4;
-        let stretch = |lane: &mut Vec<String>| -> Result<(), SetError> {
+        let stretch = |lane: &mut Vec<EffectStmt>| {
             for e in lane.iter_mut() {
-                *e = text::map_effect_times(e, scale)?;
+                *e = e.map_times(&scale);
             }
-            Ok(())
         };
-        stretch(&mut t.from_effects)?;
-        stretch(&mut t.to_effects)?;
+        stretch(&mut t.from_effects);
+        stretch(&mut t.to_effects);
         for lane in &mut t.stems {
-            stretch(&mut lane.effects)?;
+            stretch(&mut lane.effects);
         }
         t.tempo.start = scale(t.tempo.start);
         t.tempo.end = scale(t.tempo.end);
@@ -479,7 +473,7 @@ impl Transition {
             let moved = scale(c.start) - c.start;
             c.start += moved;
             for e in &mut c.effects {
-                *e = text::shift_effect(e, moved)?;
+                *e = e.shift(moved);
             }
         }
         if keep == Keep::End {
@@ -520,9 +514,13 @@ pub(crate) mod tests {
             length: 16.0,
             tempo: TempoChange { start: 0.0, end: 16.0, curve: TempoCurve::SCurve },
             fx: vec![("riser_style".into(), "1".into())],
-            from_effects: vec!["ramp fader from 100% at 8b to 0% at 16b curve s_curve".into()],
-            to_effects: vec!["ramp fader from 0% at 0b to 100% at 8b".into()],
-            stems: vec![Lane { side: Side::To, stem: StemKind::Vocals, effects: vec!["set fader = 0% at 0b".into()] }],
+            from_effects: vec![text::parse_effect("ramp fader from 100% at 8b to 0% at 16b curve s_curve").unwrap()],
+            to_effects: vec![text::parse_effect("ramp fader from 0% at 0b to 100% at 8b").unwrap()],
+            stems: vec![Lane {
+                side: Side::To,
+                stem: StemKind::Vocals,
+                effects: vec![text::parse_effect("set fader = 0% at 0b").unwrap()],
+            }],
             clips: Vec::new(),
         }
     }
@@ -547,7 +545,7 @@ pub(crate) mod tests {
         assert!(text.contains(one), "{text}");
         let text = text.replace(one, "ramp fader # fade A out\n    from 100% at 8b to 0% at 16b curve s_curve");
         let read = Transition::parse(&text).unwrap();
-        assert_eq!(read.from_effects[0], one);
+        assert_eq!(read.from_effects[0].to_string(), one);
         let again = Transition::parse(&read.to_text()).unwrap();
         assert_eq!(again, t);
     }
@@ -563,7 +561,7 @@ pub(crate) mod tests {
         let bad = sample("tr_1", "a", "b").to_text().replace("ramp fader from 0%", "ramp fader frm 0%");
         assert!(matches!(Transition::parse(&bad), Err(SetError::Syntax { .. })));
         let mut t = sample("tr_1", "a", "b");
-        t.to_effects.push("set fader = 50% at 20b".into());
+        t.to_effects.push(text::parse_effect("set fader = 50% at 20b").unwrap());
         assert_eq!(t.problems().len(), 1, "an effect past the end of the transition");
 
         let evil = sample("tr_bad", "a", "b").to_text().replace("\"tr_bad\"", "\"../evil\"");
@@ -617,13 +615,17 @@ pub(crate) mod tests {
                             curve: if scurve { TempoCurve::SCurve } else { TempoCurve::Linear },
                         },
                         fx: vec![("riser_style".into(), "1".into())],
-                        from_effects: vec![format!("ramp fader from 100% at {mid}b to 0% at {len}b")],
-                        to_effects: vec![format!("ramp fader from 0% at 0b to 100% at {mid}b")],
+                        from_effects: vec![
+                            text::parse_effect(&format!("ramp fader from 100% at {mid}b to 0% at {len}b")).unwrap(),
+                        ],
+                        to_effects: vec![
+                            text::parse_effect(&format!("ramp fader from 0% at 0b to 100% at {mid}b")).unwrap(),
+                        ],
                         stems: if has_stem {
                             vec![Lane {
                                 side: Side::To,
                                 stem: StemKind::Vocals,
-                                effects: vec!["set fader = 0% at 0b".into()],
+                                effects: vec![text::parse_effect("set fader = 0% at 0b").unwrap()],
                             }]
                         } else {
                             Vec::new()

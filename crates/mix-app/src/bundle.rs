@@ -978,7 +978,7 @@ mod tests {
             length,
             tempo: mix_set::TempoChange { start: 0.0, end: length, curve: mix_set::TempoCurve::Linear },
             fx: vec![],
-            from_effects: vec!["ramp eq.low from 100% at 0b to 0% at 16b".into()],
+            from_effects: vec![mix_dsl::parse_effect_stmt("ramp eq.low from 100% at 0b to 0% at 16b").unwrap()],
             to_effects: vec![],
             stems: vec![],
             clips: vec![],

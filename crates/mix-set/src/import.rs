@@ -150,10 +150,9 @@ pub(crate) fn clip_from_placement(
     let start = p.set_start_beat - zero;
     let copied = copy_songs(src, mix, &[p.id]).map_err(|e| SetError::from_dsl(src, 0, e))?;
     let effects = match copied.first() {
-        Some(c) => text::play_effects(&c.play_text)?
-            .iter()
-            .map(|e| text::shift_effect(e, start - p.track_cue_in_beat))
-            .collect::<Result<Vec<_>, _>>()?,
+        Some(c) => {
+            text::play_effects(&c.play_text)?.into_iter().map(|e| e.shift(start - p.track_cue_in_beat)).collect()
+        }
         None => Vec::new(),
     };
     let mut props = vec![(
@@ -403,18 +402,11 @@ pub(crate) fn import_with_clips(
             }
         }
         for e in effects {
-            let range = match text::effect_range(&e) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    notes.push(format!("{}: not imported (no time): `{e}`", file_of(s)));
-                    continue;
-                }
-                Err(err) => {
-                    notes.push(format!("{}: not imported: {err}", file_of(s)));
-                    continue;
-                }
+            let Some(range) = e.time_range() else {
+                notes.push(format!("{}: not imported (no time): `{e}`", file_of(s)));
+                continue;
             };
-            if e.starts_with("use ") {
+            if matches!(e, mix_types::EffectStmt::UsePreset { .. }) {
                 notes.push(format!("{}: presets are not carried into transitions yet: `{e}`", file_of(s)));
                 continue;
             }
@@ -426,10 +418,10 @@ pub(crate) fn import_with_clips(
             let incoming = i.checked_sub(1).filter(|&j| inside(transitions[j].entry, &transitions[j]));
             let outgoing = (i + 1 < n).then_some(i).filter(|&j| inside(transitions[j].exit, &transitions[j]));
             if let Some(j) = incoming {
-                let shifted = text::shift_effect(&e, -transitions[j].entry)?;
+                let shifted = e.shift(-transitions[j].entry);
                 transitions[j].to_effects.push(shifted);
             } else if let Some(j) = outgoing {
-                let shifted = text::shift_effect(&e, -transitions[j].exit)?;
+                let shifted = e.shift(-transitions[j].exit);
                 transitions[j].from_effects.push(shifted);
             } else {
                 notes.push(format!(
@@ -506,7 +498,8 @@ fn tempo_change(map: &mix_types::TempoMap, at: f64, length: f64) -> Option<Tempo
 /// inside a song on that deck.
 fn adopted_by_a_song(stmt: &str, placements: &[TrackPlacement]) -> bool {
     let Some(deck) = stmt.split("deck[").nth(1).and_then(|r| r.split(']').next()) else { return false };
-    let Ok(Some((lo, hi))) = text::effect_range(&one_line(stmt)) else { return false };
+    let Ok(parsed) = mix_dsl::parse_effect_stmt(stmt) else { return false };
+    let Some((lo, hi)) = parsed.time_range() else { return false };
     placements
         .iter()
         .any(|p| p.deck == deck && lo >= p.set_start_beat - 1e-6 && hi <= p.set_start_beat + p.duration_beats + 1e-6)
@@ -514,7 +507,8 @@ fn adopted_by_a_song(stmt: &str, placements: &[TrackPlacement]) -> bool {
 
 /// Whether all of statement `stmt`'s times fall where two songs on decks A and B overlap.
 fn in_an_overlap(stmt: &str, placements: &[TrackPlacement]) -> bool {
-    let Ok(Some((lo, hi))) = text::effect_range(&one_line(stmt)) else { return false };
+    let Ok(parsed) = mix_dsl::parse_effect_stmt(stmt) else { return false };
+    let Some((lo, hi)) = parsed.time_range() else { return false };
     let songs = || placements.iter().filter(|p| p.deck == "A" || p.deck == "B");
     songs().any(|a| {
         songs().any(|b| {
@@ -608,9 +602,12 @@ timeline {
         assert_eq!(t.clips.len(), 1);
         let c = &t.clips[0];
         assert_eq!((c.file.as_str(), c.start, c.cue, c.duration), ("combined_a_b.flac", -24.0, 0.0, 24.0));
-        assert_eq!(c.effects, vec!["set eq.low = 0% at -20b"]);
+        assert_eq!(c.effects.iter().map(ToString::to_string).collect::<Vec<_>>(), vec!["set eq.low = 0% at -20b"]);
         // a's fade lies over the clip, before the gap: it is part of the transition.
-        assert_eq!(t.from_effects, vec!["ramp fader from 100% at -24b to 0% at -8b"]);
+        assert_eq!(
+            t.from_effects.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["ramp fader from 100% at -24b to 0% at -8b"]
+        );
         assert!(imported.notes.is_empty(), "{:?}", imported.notes);
         assert!(t.problems().is_empty(), "{:?}", t.problems());
     }
@@ -629,8 +626,14 @@ timeline {
 
         let ab = &imported.transitions[0];
         assert_eq!((ab.exit, ab.entry, ab.length), (64.0, -4.0, 32.0));
-        assert_eq!(ab.from_effects, vec!["ramp fader from 100% at 16b to 0% at 32b curve s_curve"]);
-        assert_eq!(ab.to_effects, vec!["ramp fader from 0% at 0b to 100% at 16b"]);
+        assert_eq!(
+            ab.from_effects.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["ramp fader from 100% at 16b to 0% at 32b curve s_curve"]
+        );
+        assert_eq!(
+            ab.to_effects.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["ramp fader from 0% at 0b to 100% at 16b"]
+        );
         // b stops at mix beat 224, c comes in at 240: a 16-beat gap, kept.
         let bc = &imported.transitions[1];
         assert_eq!((bc.exit, bc.length), (172.0, -16.0));
