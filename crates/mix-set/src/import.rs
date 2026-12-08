@@ -319,7 +319,18 @@ pub(crate) fn import_with_clips(
         {
             notes.push(format!("{}, {} and {} play at once: only pairs are kept", file_of(a), file_of(b), file_of(c)));
         }
-        let tempo = tempo_change(&mix.tempo_map, at, length.max(0.0));
+        // In an overlap the tempo moves while both songs play. After a gap it may move while
+        // neither does (v1's auto tempo ramps across the gap): that is kept as a tempo change
+        // before B comes in, at negative beats, so B still starts when the mix had it start.
+        let tempo = if length < 0.0 {
+            tempo_change(&mix.tempo_map, at + length, -length).map(|t| TempoChange {
+                start: t.start + length,
+                end: t.end + length,
+                curve: t.curve,
+            })
+        } else {
+            tempo_change(&mix.tempo_map, at, length)
+        };
         tempo_moves.push(tempo.is_some());
         let tempo = tempo.unwrap_or(TempoChange { start: 0.0, end: length.max(0.0), curve: TempoCurve::SCurve });
         let song_ref = |s: &Song| {
@@ -715,6 +726,10 @@ timeline {
                 mix_dsl::compile_script(&mix_dsl::parse_script(&compiled.script).unwrap(), &HashMap::new()).unwrap();
 
             let strict_timings = label != "TechHouse";
+            // The in-repo mixes are exact: each song starts within 5 ms of where the v1 mix
+            // put it. The user's own sets (`examples/`) are only checked for containment.
+            let exact = label == "MIX" || label == "COMBINED";
+            const EXACT_SEC: f64 = 0.005;
             let v1_t0 = v1
                 .placements
                 .iter()
@@ -732,6 +747,13 @@ timeline {
                 let p_end_sec = v1.tempo_map.beat_to_seconds(p.set_start_beat + p.duration_beats);
                 let rel_start = p_start_sec - v1_t0;
                 let rel_end = p_end_sec - v1_t0;
+                // A later part of a split song (it carries on where an earlier part of the same
+                // track ends) is joined to that part on import: it starts inside it.
+                let continues = v1.placements.iter().any(|o| {
+                    o.id != p.id
+                        && o.track_id == p.track_id
+                        && (o.set_start_beat + o.duration_beats - p.set_start_beat).abs() < 1e-6
+                });
                 let match_v2 = v2.placements.iter().find(|q| {
                     let q_file = v2
                         .tracks
@@ -744,7 +766,14 @@ timeline {
                     if q_file != p_file {
                         return false;
                     }
-                    if strict_timings {
+                    if exact {
+                        let starts = if continues {
+                            q_start_sec <= rel_start + EXACT_SEC
+                        } else {
+                            (q_start_sec - rel_start).abs() <= EXACT_SEC
+                        };
+                        starts && q_end_sec >= rel_end - EXACT_SEC
+                    } else if strict_timings {
                         q_start_sec <= rel_start + 0.05 && q_end_sec >= rel_end - 0.05
                     } else {
                         q_start_sec < rel_end && rel_start < q_end_sec
@@ -753,7 +782,7 @@ timeline {
                 let Some(q) = match_v2 else {
                     // Repeated loop slices dropped on import must be surfaced in `imported.notes`.
                     assert!(
-                        !strict_timings && !imported.notes.is_empty(),
+                        !exact && !strict_timings && !imported.notes.is_empty(),
                         "{label}: placement '{}' [{rel_start:.3}s..{rel_end:.3}s] missing from imported setlist",
                         p.track_id,
                     );
