@@ -15,6 +15,6 @@ pub use renderer::{
     render_mix_range_with_stems, render_mix_to_flac, render_placements_aligned, total_mix_beats,
 };
 pub use service::{
-    DocKind, EngineService, MissingTrack, ProjectSnapshot, TrackLocatorFn, path_for_script, warm_analysis,
-    warm_analysis_with,
+    DocKind, EngineService, LiveEnginePrep, MissingTrack, ProjectSnapshot, TrackLocatorFn, path_for_script,
+    warm_analysis, warm_analysis_with,
 };

@@ -9,7 +9,7 @@ use mix_dsp::{
 use mix_stems::StemCache;
 use mix_types::{
     CompiledMix, EqBand, FilterMode, FilterParam, MixError, ParamTarget, PitchMode, PlacementId, StemKind, SyncMode,
-    TempoMap, TrackPlacement,
+    TempoMap, TrackAsset, TrackPlacement,
 };
 
 use crate::prefetch::{Prefetcher, WantedTrack};
@@ -20,6 +20,7 @@ pub type DecodedAudio = DecodedFlacF32;
 pub type DecodedTrackStems = [Arc<DecodedAudio>; 4];
 pub type RenderedBlock<'a> = (&'a [f64], &'a [f64], usize);
 type LiveStemsHandle = Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>;
+type SharedDecodedCache = Arc<std::sync::Mutex<HashMap<String, Arc<DecodedAudio>>>>;
 /// Told `(song path, error)` when a song's cached stems can't be read, so the library can mark
 /// them failed. The song then plays its full mix. Called off the audio threads.
 pub type StemFailureHook = Arc<dyn Fn(&std::path::Path, &str) + Send + Sync>;
@@ -69,8 +70,54 @@ pub struct RenderedAudio {
 }
 
 enum DeckStretcher {
+    Passthrough,
     KeyLock(RubberBandStretcher),
     Vinyl(VinylResampler),
+}
+
+fn can_use_passthrough(mix: &CompiledMix, placement: &TrackPlacement, native_bpm: f64) -> bool {
+    if placement.pitch_mode != PitchMode::KeyLock {
+        return false;
+    }
+    if placement.sync_mode == SyncMode::Beatmatched {
+        let end = placement.set_start_beat + placement.duration_beats;
+        if !mix.tempo_map.is_constant_at(placement.set_start_beat, end, native_bpm, 1e-6) {
+            return false;
+        }
+    }
+    !mix.automations.iter().any(|a| {
+        matches!(
+            &a.target,
+            ParamTarget::DeckInsertFx { deck, fx_id, .. } if deck == &placement.deck && fx_id == "pitch"
+        )
+    })
+}
+
+struct PreparedPlacement {
+    idx: usize,
+    id: u64,
+    start_sample: u64,
+    end_sample: u64,
+    allow_passthrough: bool,
+    asset: Option<Arc<TrackAsset>>,
+}
+
+fn prepare_placements(mix: &CompiledMix) -> Vec<PreparedPlacement> {
+    let sr = mix.sample_rate;
+    let mut out: Vec<PreparedPlacement> = mix
+        .placements
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let start_sample = mix.tempo_map.beat_to_sample(p.set_start_beat, sr).round() as u64;
+            let end_sample = mix.tempo_map.beat_to_sample(p.set_start_beat + p.duration_beats, sr).round() as u64;
+            let asset = mix.tracks.get(&p.track_id).cloned().map(Arc::new);
+            let allow_passthrough = asset.as_ref().is_some_and(|a| can_use_passthrough(mix, p, a.beatgrid.bpm));
+            PreparedPlacement { idx, id: p.id, start_sample, end_sample, allow_passthrough, asset }
+        })
+        .collect();
+    out.sort_by_key(|pp| (pp.start_sample, pp.id));
+    out
 }
 
 struct ActivePlacement {
@@ -105,10 +152,12 @@ impl ActivePlacement {
         track_lufs: f64,
         block_size: usize,
         initial_ratio: f64,
+        allow_passthrough: bool,
         pending_load: bool,
     ) -> Result<Self, MixError> {
         let sr = source.info.sample_rate;
         let stretcher = match placement.pitch_mode {
+            PitchMode::KeyLock if allow_passthrough => DeckStretcher::Passthrough,
             PitchMode::KeyLock => DeckStretcher::KeyLock(RubberBandStretcher::new(sr, initial_ratio)?),
             PitchMode::VinylWarp => DeckStretcher::Vinyl(VinylResampler::new(initial_ratio, block_size)?),
         };
@@ -154,6 +203,9 @@ impl ActivePlacement {
         self.pending_pos = 0;
 
         match &mut self.stretcher {
+            DeckStretcher::Passthrough => {
+                self.src_cursor = target_sample;
+            }
             DeckStretcher::KeyLock(rb) => {
                 rb.reset();
                 rb.set_time_ratio(ratio);
@@ -292,7 +344,26 @@ impl ActivePlacement {
             &mut produced,
         );
 
+        if matches!(self.stretcher, DeckStretcher::Passthrough)
+            && ((ratio - 1.0).abs() > 1e-6 || (pitch_scale - 1.0).abs() > 1e-6)
+        {
+            let mut rb = RubberBandStretcher::new(self.source.info.sample_rate, ratio)?;
+            rb.set_pitch_scale(pitch_scale);
+            self.stretcher = DeckStretcher::KeyLock(rb);
+        }
+
         match &mut self.stretcher {
+            DeckStretcher::Passthrough => {
+                read_source_with_stems_signed(
+                    &self.source,
+                    self.stems.as_ref(),
+                    &mut self.stem_cur,
+                    stem_gains,
+                    &mut self.src_cursor,
+                    &mut out_l[produced..frames],
+                    &mut out_r[produced..frames],
+                );
+            }
             DeckStretcher::KeyLock(rb) => {
                 rb.set_time_ratio(ratio);
                 rb.set_pitch_scale(pitch_scale);
@@ -713,6 +784,7 @@ pub struct MixPlaybackEngine {
     live_mix: Option<Arc<std::sync::RwLock<(u64, CompiledMix)>>>,
     explicit_end_sec: Option<f64>,
     decoded_cache: HashMap<String, Arc<DecodedAudio>>,
+    shared_decoded: Option<SharedDecodedCache>,
     lru_order: Vec<String>,
     max_cached_tracks: usize,
     max_cache_bytes: usize,
@@ -722,6 +794,9 @@ pub struct MixPlaybackEngine {
     stems_rev: u64,
     live_stems: Option<LiveStemsHandle>,
     graph: AudioGraph,
+    prepared: Vec<PreparedPlacement>,
+    scan_cursor: usize,
+    prev_scan_sample: u64,
     active: HashMap<u64, ActivePlacement>,
     dying_active: Vec<(String, ActivePlacement)>,
     replaced_decks: HashSet<String>,
@@ -766,6 +841,7 @@ impl MixPlaybackEngine {
         let graph = AudioGraph::new(sr, block_size, &mix.decks, mix.true_peak_ceiling_db)?;
         let mut lru_order: Vec<String> = decoded_cache.keys().cloned().collect();
         lru_order.sort();
+        let prepared = prepare_placements(&mix);
 
         Ok(Self {
             mix,
@@ -773,6 +849,7 @@ impl MixPlaybackEngine {
             live_mix: None,
             explicit_end_sec: end_sec,
             decoded_cache,
+            shared_decoded: None,
             lru_order,
             max_cached_tracks: DEFAULT_MAX_CACHED_TRACKS,
             max_cache_bytes: DEFAULT_AUDIO_CACHE_BYTES,
@@ -782,6 +859,9 @@ impl MixPlaybackEngine {
             stems_rev: 0,
             live_stems: None,
             graph,
+            prepared,
+            scan_cursor: 0,
+            prev_scan_sample: start_sample,
             active: HashMap::new(),
             dying_active: Vec::new(),
             replaced_decks: HashSet::new(),
@@ -809,6 +889,11 @@ impl MixPlaybackEngine {
     pub fn with_live_mix(mut self, rev: u64, live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>) -> Self {
         self.mix_rev = rev;
         self.live_mix = Some(live_mix);
+        self
+    }
+
+    pub fn with_shared_decoded(mut self, shared: SharedDecodedCache) -> Self {
+        self.shared_decoded = Some(shared);
         self
     }
 
@@ -1018,6 +1103,11 @@ impl MixPlaybackEngine {
         if let Some(mut got) = self.prefetch.as_ref().and_then(|p| p.try_take(track_id)) {
             self.evict_lru_if_needed(self.max_cached_tracks.saturating_sub(1), Some(track_id));
             self.decoded_cache.insert(track_id.to_string(), Arc::clone(&got.source));
+            if let Some(shared) = &self.shared_decoded
+                && let Ok(mut guard) = shared.try_lock()
+            {
+                guard.insert(track_id.to_string(), Arc::clone(&got.source));
+            }
             self.touch_lru(track_id);
             self.absorb_prefetched_stems(track_id, &mut got);
             self.evict_lru_if_needed(self.max_cached_tracks, Some(track_id));
@@ -1193,6 +1283,8 @@ impl MixPlaybackEngine {
                     self.active = kept;
                 }
                 self.mix = new_mix.clone();
+                self.prepared = prepare_placements(&self.mix);
+                self.scan_cursor = 0;
                 self.next_prefetch_sample = 0;
                 if self.explicit_end_sec.is_none() {
                     let end_beat = total_mix_beats(&self.mix);
@@ -1314,14 +1406,32 @@ impl MixPlaybackEngine {
             }
         }
 
-        for p_idx in 0..self.mix.placements.len() {
-            let p_id = self.mix.placements[p_idx].id;
-            let p_deck = self.mix.placements[p_idx].deck.clone();
-            let p_track_id = self.mix.placements[p_idx].track_id.clone();
-            let p_start_beat = self.mix.placements[p_idx].set_start_beat;
-            let p_dur_beats = self.mix.placements[p_idx].duration_beats;
-            let p_cue_in_beat = self.mix.placements[p_idx].track_cue_in_beat;
-            let p_sync = self.mix.placements[p_idx].sync_mode;
+        if self.cursor_sample < self.prev_scan_sample {
+            self.scan_cursor = 0;
+        }
+        self.prev_scan_sample = self.cursor_sample;
+        while self.scan_cursor < self.prepared.len() && self.prepared[self.scan_cursor].end_sample <= self.cursor_sample
+        {
+            self.active.remove(&self.prepared[self.scan_cursor].id);
+            self.scan_cursor += 1;
+        }
+
+        for pp_idx in self.scan_cursor..self.prepared.len() {
+            let pp = &self.prepared[pp_idx];
+            if pp.start_sample >= block_end_sample {
+                break;
+            }
+            let p_id = pp.id;
+            let exact_start_sample = pp.start_sample;
+            let exact_end_sample = pp.end_sample;
+            let allow_passthrough = pp.allow_passthrough;
+            let p_idx = pp.idx;
+            let p_ref = &self.mix.placements[p_idx];
+            let p_deck = p_ref.deck.clone();
+            let p_track_id = p_ref.track_id.clone();
+            let p_start_beat = p_ref.set_start_beat;
+            let p_cue_in_beat = p_ref.track_cue_in_beat;
+            let p_sync = p_ref.sync_mode;
             if let Some(solo) = &self.opts.solo_deck
                 && &p_deck != solo
             {
@@ -1330,9 +1440,6 @@ impl MixPlaybackEngine {
             if self.opts.muted_decks.iter().any(|m| m == &p_deck) {
                 continue;
             }
-            let p_end = p_start_beat + p_dur_beats;
-            let exact_start_sample = self.mix.tempo_map.beat_to_sample(p_start_beat, sr).round() as u64;
-            let exact_end_sample = self.mix.tempo_map.beat_to_sample(p_end, sr).round() as u64;
             if block_end_sample <= exact_start_sample || self.cursor_sample >= exact_end_sample {
                 self.active.remove(&p_id);
                 continue;
@@ -1344,7 +1451,7 @@ impl MixPlaybackEngine {
                 continue;
             }
 
-            let asset = match self.mix.tracks.get(&p_track_id) {
+            let asset = match pp.asset.as_ref() {
                 Some(a) => a.clone(),
                 None if self.allow_missing_sources => {
                     self.record_missing_warning(format!("missing track asset '{p_track_id}'; playing silence"));
@@ -1377,6 +1484,7 @@ impl MixPlaybackEngine {
                     asset.integrated_lufs,
                     block_size,
                     ratio,
+                    allow_passthrough,
                     pending_load,
                 )?;
                 if self.replaced_decks.remove(&p_deck) {
@@ -1401,6 +1509,11 @@ impl MixPlaybackEngine {
                 if let Some(mut got) = prefetch.try_take(&p_track_id) {
                     self.evict_lru_if_needed(self.max_cached_tracks.saturating_sub(1), Some(&p_track_id));
                     self.decoded_cache.insert(p_track_id.clone(), Arc::clone(&got.source));
+                    if let Some(shared) = &self.shared_decoded
+                        && let Ok(mut guard) = shared.try_lock()
+                    {
+                        guard.insert(p_track_id.clone(), Arc::clone(&got.source));
+                    }
                     self.touch_lru(&p_track_id);
                     self.absorb_prefetched_stems(&p_track_id, &mut got);
                     self.evict_lru_if_needed(self.max_cached_tracks, Some(&p_track_id));

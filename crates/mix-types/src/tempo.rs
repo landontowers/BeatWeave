@@ -186,6 +186,29 @@ impl TempoMap {
         &self.segments
     }
 
+    /// True if every tempo segment overlapping `[start_beat, end_beat]` stays at `target_bpm` within `eps`.
+    pub fn is_constant_at(&self, start_beat: f64, end_beat: f64, target_bpm: f64, eps: f64) -> bool {
+        if end_beat <= start_beat {
+            return (self.bpm_at_beat(start_beat) - target_bpm).abs() <= eps;
+        }
+        if start_beat < 0.0 && (self.segments[0].start_bpm - target_bpm).abs() > eps {
+            return false;
+        }
+        for seg in &self.segments {
+            let seg_end = seg.end_beat.unwrap_or(f64::INFINITY);
+            if seg_end <= start_beat {
+                continue;
+            }
+            if seg.start_beat >= end_beat {
+                break;
+            }
+            if (seg.start_bpm - target_bpm).abs() > eps || (seg.end_bpm - target_bpm).abs() > eps {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Instantaneous BPM at `beat`.
     pub fn bpm_at_beat(&self, beat: f64) -> f64 {
         if beat <= 0.0 {

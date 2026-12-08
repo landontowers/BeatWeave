@@ -1324,11 +1324,13 @@ async fn play_range(
     let offset_lock = Arc::clone(&state.playback_offset_sec);
 
     spawn_command(move || {
-        let live_engine = {
+        let prep = {
             let mut eng = engine.relock();
-            eng.create_live_engine(start_sec, end_sec, loop_start_sec.filter(|_| loop_range), options.into())
-                .map_err(|e| e.to_string())?
+            eng.prepare_live_engine().map_err(|e| e.to_string())?
         };
+        let live_engine = prep
+            .build(start_sec, end_sec, loop_start_sec.filter(|_| loop_range), options.into())
+            .map_err(|e| e.to_string())?;
 
         let _life = lifecycle.relock();
         let prev = {
