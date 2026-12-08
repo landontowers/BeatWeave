@@ -15,6 +15,8 @@ import {
   stepRulerDrag,
   stepTrimDrag,
 } from '../src/lib/timeline/gestures.ts';
+import { visibleKeyframeRange } from '../src/lib/timeline/draw/lanes.ts';
+import { buildLibraryPathIndex } from '../src/lib/trackLabel.ts';
 import {
   beatToX,
   distToCurve,
@@ -1285,4 +1287,58 @@ test('timeline gesture state transitions compute ruler intents, trim bounds, and
     10,
   );
   assert.deepEqual({ startBeat: looped.startBeat, endBeat: looped.endBeat }, { startBeat: 16, endBeat: 24 });
+});
+
+test('visibleKeyframeRange culls off-screen keyframes while keeping connecting neighbors', () => {
+  const kfs = [0, 10, 25, 32, 40, 64, 96, 128].map((beat) => ({
+    time: { beat, seconds: beat * 0.5, sample: Math.round(beat * 24000) },
+    value: 1,
+    curve: 'Linear' as const,
+    connected_to_next: true,
+    origin: null,
+  }));
+  assert.deepEqual(visibleKeyframeRange([], 0, 100), { start: 0, end: 0 });
+  assert.deepEqual(visibleKeyframeRange(kfs, 30, 50), { start: 2, end: 6 });
+  assert.deepEqual(visibleKeyframeRange(kfs, 0, 10), { start: 0, end: 3 });
+  assert.deepEqual(visibleKeyframeRange(kfs, 90, 200), { start: 5, end: 8 });
+});
+
+test('buildLibraryPathIndex resolves main and stem paths in O(1)', () => {
+  const entries = [
+    {
+      path: '/music/Artist - Track.flac',
+      title: 'Track',
+      artist: 'Artist',
+      bpm: 126,
+      key: '8A',
+      duration_sec: 180,
+      first_downbeat_sec: 0,
+      integrated_lufs: -12,
+      status: 'Ready' as const,
+      error: null,
+      added_at_ms: 0,
+      content_hash: 'abc',
+      stem_status: 'Ready' as const,
+      stem_error: null,
+      stem_files: { vocals: '/cache/stems/abc/vocals.flac' },
+      stem_progress: null,
+      stem_stage: null,
+      stem_provider: null,
+    },
+  ];
+  const index = buildLibraryPathIndex(entries);
+  const mainLabel = formatDeckClipLabel({
+    trackId: 't1',
+    asset: { path: '/music/Artist - Track.flac' } as never,
+    libraryIndex: index,
+  });
+  assert.equal(mainLabel.displayName, 'Track - Artist');
+  assert.equal(mainLabel.keyLabel, '8A');
+
+  const stemLabel = formatDeckClipLabel({
+    trackId: 't1_vocals',
+    asset: { path: '/cache/stems/abc/vocals.flac' } as never,
+    libraryIndex: index,
+  });
+  assert.equal(stemLabel.displayName, 'Track (Vocals) - Artist');
 });

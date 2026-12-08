@@ -68,18 +68,48 @@ function humanizeTrackId(trackId: string, stemLabel: string | null): string {
   return raw.replace(/_+/g, ' ').trim() || trackId;
 }
 
+export type LibraryPathIndex = Map<string, { entry: LibraryEntry; stemLabel: string | null }>;
+
+/** Builds an O(1) lookup map from normalized song and stem file paths to their library entry. */
+export function buildLibraryPathIndex(libraryTracks: readonly LibraryEntry[] | undefined): LibraryPathIndex {
+  const index: LibraryPathIndex = new Map();
+  if (!libraryTracks?.length) return index;
+  for (const entry of libraryTracks) {
+    const mainNorm = normPath(entry.path);
+    if (mainNorm && !index.has(mainNorm)) {
+      index.set(mainNorm, { entry, stemLabel: null });
+    }
+    if (entry.stem_files) {
+      for (const [kind, stemPath] of Object.entries(entry.stem_files)) {
+        const stemNorm = normPath(stemPath);
+        if (stemNorm && !index.has(stemNorm)) {
+          index.set(stemNorm, { entry, stemLabel: STEM_LABELS[kind.toLowerCase()] ?? null });
+        }
+      }
+    }
+  }
+  return index;
+}
+
 /** Resolves clean `<song_name>`, `<artist_name>`, and optional stem label for a track or stem asset. */
 export function resolveTrackNameParts(opts: {
   trackId: string;
   asset?: TrackAsset | null;
   libraryTracks?: LibraryEntry[];
+  libraryIndex?: LibraryPathIndex;
 }): TrackNameParts {
-  const { trackId, asset, libraryTracks } = opts;
+  const { trackId, asset, libraryTracks, libraryIndex } = opts;
   const assetNorm = normPath(asset?.path);
   let matchedLibraryEntry: LibraryEntry | null = null;
   let stemLabel = parseTrackPath(asset?.path).stemLabel;
 
-  if (assetNorm && libraryTracks?.length) {
+  if (assetNorm && libraryIndex) {
+    const hit = libraryIndex.get(assetNorm);
+    if (hit) {
+      matchedLibraryEntry = hit.entry;
+      stemLabel = stemLabel ?? hit.stemLabel;
+    }
+  } else if (assetNorm && libraryTracks?.length) {
     for (const entry of libraryTracks) {
       if (normPath(entry.path) === assetNorm) {
         matchedLibraryEntry = entry;
@@ -135,6 +165,7 @@ export function formatDeckClipLabel(opts: {
   asset?: TrackAsset | null;
   mixBpm?: number | null;
   libraryTracks?: LibraryEntry[];
+  libraryIndex?: LibraryPathIndex;
 }): DeckClipLabelParts {
   const parts = resolveTrackNameParts(opts);
   const displayName = parts.artistName

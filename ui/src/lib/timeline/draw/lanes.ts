@@ -6,7 +6,7 @@ import { isKeyframeUnconnected, isSegmentConnected } from '../../effectPlacement
 import type { ManipSpec } from '../../manipSpecs.ts';
 import type { SyncedMoveResult } from '../../placementSelection.ts';
 import { buildSongColorMap, songColorByIndex } from '../../songColors.ts';
-import { formatDeckClipLabel } from '../../trackLabel.ts';
+import { buildLibraryPathIndex, formatDeckClipLabel } from '../../trackLabel.ts';
 import { PEAK_TEXEL, peakCount, peakValue } from '../../peakTexels.ts';
 import { beatToX, evalMixBpmAtBeat, valToY } from '../geometry.ts';
 import {
@@ -56,6 +56,34 @@ export interface LanesViewModel {
   currentBpm: number;
 }
 
+/** Binary-searches sorted keyframes for the index range `[start, end)` overlapping `[viewStartBeat, viewEndBeat]`, keeping 1 neighbor on each side for connecting segments. */
+export function visibleKeyframeRange(
+  keyframes: readonly Keyframe[],
+  viewStartBeat: number,
+  viewEndBeat: number,
+): { start: number; end: number } {
+  const n = keyframes.length;
+  if (n === 0) return { start: 0, end: 0 };
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (keyframes[mid].time.beat < viewStartBeat) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = Math.max(0, lo - 1);
+
+  lo = start;
+  hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (keyframes[mid].time.beat <= viewEndBeat) lo = mid + 1;
+    else hi = mid;
+  }
+  const end = Math.min(n, lo + 1);
+  return { start, end };
+}
+
 export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel) {
   const { width, height, dpr, usingGpu, decks, laneH, viewStartBeat, visibleBeats, totalBeats } = vm;
   ctx.save();
@@ -94,6 +122,7 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
   const snap = vm.compiled;
   if (snap) {
     const songColors = buildSongColorMap(snap);
+    const libraryIndex = buildLibraryPathIndex(vm.libraryTracks);
     ctx.font = '10px ui-monospace, monospace';
     decks.forEach((deckId, idx) => {
       const y0 = idx * laneH;
@@ -328,7 +357,7 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
           trackId: p.track_id,
           asset,
           mixBpm: clipPlayBpm,
-          libraryTracks: vm.libraryTracks,
+          libraryIndex,
         });
         const pillX = Math.max(6, x0 + 6);
         const maxPillW = x0 + w - pillX + 2;
@@ -431,19 +460,25 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
           vm.draggingKf.hasDragged
             ? vm.draggingKf
             : null;
-        const pts = track.keyframes.map((kf) => {
+        const { start: visStart, end: visEnd } = visibleKeyframeRange(
+          track.keyframes,
+          viewStartBeat,
+          viewEnd,
+        );
+        const yOf = (value: number) => valToY(y0, laneH, spec.toNorm(value));
+        const evalPt = (ki: number) => {
+          const kf = track.keyframes[ki];
           const isDragged = vm.draggingKf?.mode === 'keyframe' && vm.draggingKf.kf === kf;
-          const curveOverride =
+          const curve =
             activeCurveDrag && activeCurveDrag.left === kf
               ? curveTypeForTension(activeCurveDrag.tension)
               : kf.curve;
           return {
-            curve: curveOverride,
+            curve,
             beat: isDragged ? vm.draggingKf!.beat : kf.time.beat,
             value: isDragged ? spec.fromNorm(vm.draggingKf!.norm) : kf.value,
           };
-        });
-        const yOf = (value: number) => valToY(y0, laneH, spec.toNorm(value));
+        };
         if (activeCurveDrag) {
           ctx.save();
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
@@ -458,10 +493,10 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
         ctx.strokeStyle = spec.color;
         ctx.lineWidth = 2;
         ctx.beginPath();
-        for (let i = 0; i + 1 < pts.length; i++) {
+        for (let i = visStart; i + 1 < visEnd; i++) {
           if (!isSegmentConnected(track, i)) continue;
-          const a = pts[i];
-          const b = pts[i + 1];
+          const a = evalPt(i);
+          const b = evalPt(i + 1);
           const xa = beatToX(a.beat, viewStartBeat, pxPerBeat);
           const xb = beatToX(b.beat, viewStartBeat, pxPerBeat);
           if (Math.max(xa, xb) < 0 || Math.min(xa, xb) > width) continue;
@@ -480,8 +515,8 @@ export function drawLanesPass(ctx: CanvasRenderingContext2D, vm: LanesViewModel)
         }
         ctx.stroke();
 
-        // Keyframe nodes
-        for (let ki = 0; ki < track.keyframes.length; ki++) {
+        // Keyframe nodes (visible range; also include dragged keyframe if dragged off/into edge)
+        for (let ki = visStart; ki < visEnd; ki++) {
           const kf: Keyframe = track.keyframes[ki];
           const isDragged = vm.draggingKf?.mode === 'keyframe' && vm.draggingKf.kf === kf;
           const b = isDragged ? vm.draggingKf!.beat : kf.time.beat;

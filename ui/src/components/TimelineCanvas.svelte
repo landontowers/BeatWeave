@@ -370,7 +370,7 @@
       beatMarkerStep: uiStore.currentBeatMarkerStep(),
       compiled: projectStore.snapshot?.compiled ?? null,
       peaksByTrack: projectStore.peaksByTrack,
-      libraryTracks: libraryStore.snapshot.tracks,
+      libraryTracks: untrack(() => libraryStore.snapshot.tracks),
       specs,
       activeSingleSpec: projectStore.activeManipulation === 'all' ? null : (specs[0] ?? null),
       dragMoves: activeDragMoves(),
@@ -436,7 +436,36 @@
     });
   }
 
+  let lanesRaf = 0;
+  let overlayRaf = 0;
+
+  function scheduleLanesDraw() {
+    if (lanesRaf) return;
+    lanesRaf = requestAnimationFrame(() => {
+      lanesRaf = 0;
+      drawHeaderStatic();
+      drawLanesCanvas();
+    });
+  }
+
+  function scheduleOverlayDraw() {
+    if (overlayRaf) return;
+    overlayRaf = requestAnimationFrame(() => {
+      overlayRaf = 0;
+      drawHeaderPlayhead();
+      drawOverlayCanvas();
+    });
+  }
+
   function drawAll() {
+    if (lanesRaf) {
+      cancelAnimationFrame(lanesRaf);
+      lanesRaf = 0;
+    }
+    if (overlayRaf) {
+      cancelAnimationFrame(overlayRaf);
+      overlayRaf = 0;
+    }
     drawHeaderStatic();
     drawGlWaveforms();
     drawLanesCanvas();
@@ -575,8 +604,7 @@
       const deckCount = projectStore.snapshot?.compiled.decks.length ?? 2;
       uiStore.fitLaneHeight(scrollWrapEl.clientHeight, deckCount);
     }
-    drawHeaderStatic();
-    drawLanesCanvas();
+    scheduleLanesDraw();
   });
 
   // Lightweight 60fps overlay redraw (only playhead + drag tooltips/marquee)
@@ -592,8 +620,7 @@
     void pendingAnchor;
     void hoveredSplitSeam;
     void dropInsertTarget;
-    drawHeaderPlayhead();
-    drawOverlayCanvas();
+    scheduleOverlayDraw();
   });
 
   onMount(() => {
@@ -615,6 +642,8 @@
     if (headerCanvasEl) ro.observe(headerCanvasEl);
     updateSizes();
     return () => {
+      if (lanesRaf) cancelAnimationFrame(lanesRaf);
+      if (overlayRaf) cancelAnimationFrame(overlayRaf);
       ro.disconnect();
       glRenderer?.dispose();
       glRenderer = null;
@@ -2019,7 +2048,7 @@
       label: formatTrackDisplayName({
         trackId: p.track_id,
         asset: snap?.compiled.tracks[p.track_id] ?? null,
-        libraryTracks: libraryStore.snapshot.tracks,
+        libraryTracks: untrack(() => libraryStore.snapshot.tracks),
       }),
     };
     uiStore.dockCollapsed = false;
