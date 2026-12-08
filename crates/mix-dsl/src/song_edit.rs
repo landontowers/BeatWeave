@@ -287,6 +287,14 @@ pub fn connect_keyframes(
         .get(&right.stmt_id)
         .ok_or_else(|| DslError::Patch(format!("right statement {} not found", right.stmt_id)))?;
 
+    // `Nb` and `bar X.Y` inside a song count from that song's own zero, and at the timeline level
+    // from the mix's. The edits below copy one statement's time text into the other, which would
+    // put it on the wrong grid unless both sit in the same song (or both outside every song).
+    if index.owning_song(left.stmt_id) != index.owning_song(right.stmt_id) {
+        return Err(DslError::Patch(
+            "cannot connect keyframes that belong to different songs (or to a song and the timeline)".into(),
+        ));
+    }
     if index.parent.get(&left.stmt_id) != index.parent.get(&right.stmt_id) {
         let uses_rel = |s: &Spanned<TimelineStmt>| match &s.node {
             TimelineStmt::SetParam(sp) => {
@@ -1590,14 +1598,19 @@ impl<'a> StmtIndex<'a> {
     }
 
     /// Whether the statement sits inside a song's block.
-    fn in_song(&self, mut id: NodeId) -> bool {
+    fn in_song(&self, id: NodeId) -> bool {
+        self.owning_song(id).is_some()
+    }
+
+    /// The `play` statement whose block holds the statement, at any depth.
+    fn owning_song(&self, mut id: NodeId) -> Option<NodeId> {
         while let Some(Some(parent)) = self.parent.get(&id) {
             if matches!(self.stmts[parent].node, TimelineStmt::Play(_)) {
-                return true;
+                return Some(*parent);
             }
             id = *parent;
         }
-        false
+        None
     }
 }
 
@@ -2015,6 +2028,19 @@ timeline {
 
     fn play_id(mix: &CompiledMix, placement: u64) -> NodeId {
         mix.placements.iter().find(|p| p.id == placement).unwrap().origin.as_ref().unwrap().stmt_id
+    }
+
+    #[test]
+    fn connecting_points_in_two_different_songs_is_refused() {
+        // CORE-6: `b`'s 36b is mix beat 68; copied into `a`'s block it would become mix beat 36.
+        let src = "track a \"a.flac\" {}\ntrack b \"b.flac\" {}\ntimeline {\n  play a on deck A at 0b {\n    duration = 64b\n    point eq.low = 0% at 60b\n  }\n  play b on deck A at 64b {\n    cue_in = 32b\n    duration = 64b\n    point eq.low = 100% at 36b\n  }\n  point deck[A].eq.low = 50% at 70b\n}\n";
+        let mix = compile(src);
+        let kfs = &mix.automations.iter().find(|a| a.target == low("A")).unwrap().keyframes;
+        let origin =
+            |beat: f64| kfs.iter().find(|k| (k.time.beat - beat).abs() < 1e-9).unwrap().origin.clone().unwrap();
+        assert!(connect_keyframes(src, &origin(60.0), &origin(68.0)).is_err());
+        // A song's point and a timeline point are on different grids too.
+        assert!(connect_keyframes(src, &origin(68.0), &origin(70.0)).is_err());
     }
 
     #[test]
