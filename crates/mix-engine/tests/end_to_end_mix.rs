@@ -263,3 +263,89 @@ timeline {
     let lufs = measure_integrated_lufs(sr, &rendered.left, &rendered.right).unwrap();
     assert!((lufs - (-14.0)).abs() < 0.5, "expected -14.0 LUFS ±0.5, got {lufs}");
 }
+
+#[test]
+fn independent_oracle_renderer_matches_analytical_tempo_integral_and_is_deterministic() {
+    let tmp = temp_dir("oracle");
+    let dir = tmp.path();
+    let sr = 48_000_u32;
+    let bpm_a = 120.0_f64;
+    let bpm_b = 132.0_f64;
+
+    // 20-beat click + carrier tracks at native BPMs (120 and 132 BPM), 220 Hz vs 440 Hz.
+    let track_a = dir.join("oracle_a.flac");
+    let track_b = dir.join("oracle_b.flac");
+    write_pulse_flac(&track_a, bpm_a, sr, 20, 220.0);
+    write_pulse_flac(&track_b, bpm_b, sr, 20, 440.0);
+
+    // Linear tempo ramp from 120 BPM at beat 4 to 132 BPM at beat 12 (beats 0..4 @ 120, 12..16 @ 132).
+    let script_path = dir.join("oracle.mix");
+    std::fs::write(
+        &script_path,
+        r#"
+set { sample_rate = 48000 target_lufs = -14.0 initial_bpm = 120.0 }
+track a "oracle_a.flac" { bpm = 120.0 downbeat = 0s }
+track b "oracle_b.flac" { bpm = 132.0 downbeat = 0s }
+timeline {
+  play a on deck A at 0b { duration = 12b }
+  play b on deck B at 8b { duration = 8b }
+  set crossfader = -100% at 0b
+  ramp tempo from 120 at 4b to 132 at 12b
+  ramp crossfader from -100% at 8b to 100% at 12b
+}
+"#,
+    )
+    .unwrap();
+
+    let mut svc = EngineService::new(dir.join("cache")).unwrap();
+    svc.load_script(&script_path).unwrap();
+    let out1 = dir.join("out1.flac");
+    let out2 = dir.join("out2.flac");
+    svc.render_full(&out1, &RenderOptions::default(), None).unwrap();
+    svc.render_full(&out2, &RenderOptions::default(), None).unwrap();
+
+    // Bit-identical determinism across repeated renders.
+    assert_eq!(std::fs::read(&out1).unwrap(), std::fs::read(&out2).unwrap(), "render must be deterministic");
+
+    let rendered = decode_flac_stereo(&out1).unwrap();
+    // Closed-form analytical time integral (independent of mix_types::TempoMap):
+    // 0..4: t = b * 60 / 120
+    // 4..12: linear ramp B(b) = 120 + (132-120)*(b-4)/8 => integral 60/B(b) db = 60*8/12 * ln(B(b)/120)
+    // 12..16: t(12) + (b - 12) * 60 / 132
+    let oracle_sec = |b: f64| -> f64 {
+        if b <= 4.0 {
+            b * 60.0 / 120.0
+        } else if b <= 12.0 {
+            let b4 = 4.0 * 60.0 / 120.0;
+            let slope = (132.0 - 120.0) / 8.0;
+            let bpm_at_b = 120.0 + slope * (b - 4.0);
+            b4 + (60.0 / slope) * (bpm_at_b / 120.0).ln()
+        } else {
+            let b12 = 4.0 * 60.0 / 120.0 + (60.0 / 1.5) * (132.0_f64 / 120.0).ln();
+            b12 + (b - 12.0) * 60.0 / 132.0
+        }
+    };
+
+    // Master TruePeakLimiter adds 5 ms (240 samples @ 48 kHz) look-ahead delay.
+    let limiter_delay = (sr as f64 * 0.005).round() as usize;
+    for beat in [0, 2, 4, 6, 8, 10, 12, 14] {
+        let expected_sample = (oracle_sec(beat as f64) * sr as f64).round() as usize + limiter_delay;
+        assert!(
+            has_onset_near(&rendered.left, expected_sample, 96),
+            "beat {beat} onset missing near analytical oracle sample {expected_sample}"
+        );
+    }
+
+    // Spectral check: Deck A dominates before beat 4 (220 Hz), Deck B dominates after beat 13 (440 Hz).
+    let s0 = (oracle_sec(0.0) * sr as f64).round() as usize;
+    let s3 = (oracle_sec(3.5) * sr as f64).round() as usize;
+    assert!(
+        goertzel_power(&rendered.left[s0..s3], sr, 220.0) > goertzel_power(&rendered.left[s0..s3], sr, 440.0) * 5.0
+    );
+
+    let s13 = (oracle_sec(13.0) * sr as f64).round() as usize;
+    let s15 = (oracle_sec(15.5) * sr as f64).round() as usize;
+    assert!(
+        goertzel_power(&rendered.left[s13..s15], sr, 440.0) > goertzel_power(&rendered.left[s13..s15], sr, 220.0) * 5.0
+    );
+}

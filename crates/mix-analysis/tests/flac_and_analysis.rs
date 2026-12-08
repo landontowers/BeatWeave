@@ -169,3 +169,111 @@ fn analyzer_finds_bar_grid_of_structured_track() {
         grid.first_downbeat_sec
     );
 }
+
+/// Pins beat-tracker accuracy across tempos (72–172 BPM), sample rates, downbeat offsets, and
+/// swing, explicitly recording any octave fold so regressions are caught immediately (`TEST-16`).
+#[test]
+fn analyzer_synthetic_table_pins_bpm_range_swing_offset_and_octave_behavior() {
+    struct Case {
+        label: &'static str,
+        sr: u32,
+        true_bpm: f64,
+        expected_bpm: f64,
+        downbeat_sec: f64,
+        swing_ratio: f64, // 0.5 = straight 8ths, 0.6 = swung 8ths
+    }
+
+    let cases = [
+        Case {
+            label: "downtempo_85",
+            sr: 44_100,
+            true_bpm: 85.0,
+            expected_bpm: 85.0,
+            downbeat_sec: 0.0,
+            swing_ratio: 0.5,
+        },
+        Case {
+            label: "house_124",
+            sr: 44_100,
+            true_bpm: 124.0,
+            expected_bpm: 124.0,
+            downbeat_sec: 0.0,
+            swing_ratio: 0.5,
+        },
+        Case {
+            label: "offset_122_48k",
+            sr: 48_000,
+            true_bpm: 122.0,
+            expected_bpm: 122.0,
+            downbeat_sec: 0.375,
+            swing_ratio: 0.5,
+        },
+        Case {
+            label: "swing_126",
+            sr: 44_100,
+            true_bpm: 126.0,
+            expected_bpm: 126.0,
+            downbeat_sec: 0.1,
+            swing_ratio: 0.6,
+        },
+        Case {
+            label: "techno_140",
+            sr: 48_000,
+            true_bpm: 140.0,
+            expected_bpm: 140.0,
+            downbeat_sec: 0.0,
+            swing_ratio: 0.5,
+        },
+        // Known octave fold: tempos above ~160 BPM fold to half-time (86.0 instead of 172.0).
+        Case { label: "dnb_172", sr: 44_100, true_bpm: 172.0, expected_bpm: 86.0, downbeat_sec: 0.0, swing_ratio: 0.5 },
+    ];
+
+    let tmp = temp_dir("table");
+    let tau = 2.0 * std::f64::consts::PI;
+
+    for c in cases {
+        let period = 60.0 / c.true_bpm;
+        let total = ((c.downbeat_sec + 32.0 * period + 0.5) * c.sr as f64) as usize;
+        let mut left = vec![0.0_f64; total];
+        let mut right = vec![0.0_f64; total];
+        for i in 0..total {
+            let t = i as f64 / c.sr as f64;
+            if t < c.downbeat_sec {
+                continue;
+            }
+            let beat = ((t - c.downbeat_sec) / period).floor() as i64;
+            let in_beat = t - (c.downbeat_sec + beat as f64 * period);
+            let is_downbeat = beat.rem_euclid(4) == 0;
+            let kick_amp = if is_downbeat { 0.85 } else { 0.6 };
+            let kick = kick_amp * (-in_beat / 0.035).exp() * (tau * 58.0 * in_beat).sin();
+            let h = in_beat - c.swing_ratio * period;
+            let hat =
+                if (0.0..0.018).contains(&h) { 0.18 * (-h / 0.004).exp() * (tau * 6_500.0 * h).sin() } else { 0.0 };
+            left[i] = kick + hat;
+            right[i] = kick - hat;
+        }
+        let path = tmp.path().join(format!("{}.flac", c.label));
+        encode_flac_24bit(&path, c.sr, &left, &right).expect("encode");
+        let analyzed = analyze_flac_track(c.label.into(), &path).expect("analyze");
+        let grid = &analyzed.asset.beatgrid;
+        assert!(
+            (grid.bpm - c.expected_bpm).abs() <= 1.0,
+            "{}: got BPM {:.2}, expected {:.2} (true {:.2})",
+            c.label,
+            grid.bpm,
+            c.expected_bpm,
+            c.true_bpm
+        );
+        // Downbeat phase check modulo one beat period
+        let phase_err = ((grid.first_downbeat_sec - c.downbeat_sec).rem_euclid(period))
+            .min(period - ((grid.first_downbeat_sec - c.downbeat_sec).rem_euclid(period)));
+        assert!(
+            phase_err < 0.025,
+            "{}: beat phase error {:.4}s (first_downbeat={:.4}s, expected={:.4}s)",
+            c.label,
+            phase_err,
+            grid.first_downbeat_sec,
+            c.downbeat_sec
+        );
+    }
+}
