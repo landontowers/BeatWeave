@@ -200,14 +200,24 @@ fn unroll_template_in_source(src: &str, call_id: u64) -> Result<String, DslError
         .get(&app.template_name)
         .ok_or_else(|| DslError::Patch(format!("template '{}' not found", app.template_name)))?;
 
+    // Each value is pasted in place of its name, so one with operators is parenthesized: `bars*2b`
+    // with `bars = 4 + 4` must read `(4 + 4)*2b`, not `4 + 4*2b`.
+    let value_text = |value: &crate::ast::Spanned<Expr>, text: String| match value.node {
+        Expr::Binary(..) | Expr::Neg(_) => format!("({text})"),
+        _ => text,
+    };
     let mut subs: HashMap<String, String> = HashMap::new();
-    for p in &tpl.params {
-        if let Some(def) = &p.default {
-            subs.insert(p.name.clone(), src[def.span.start..def.span.end].to_string());
-        }
-    }
     for arg in &app.args {
-        subs.insert(arg.name.clone(), src[arg.value.span.start..arg.value.span.end].to_string());
+        subs.insert(arg.name.clone(), value_text(&arg.value, src[arg.value.span.start..arg.value.span.end].to_string()));
+    }
+    // A default is read in the template's own scope, so it may name parameters given before it.
+    for p in &tpl.params {
+        if let Some(def) = &p.default
+            && !subs.contains_key(&p.name)
+        {
+            let text = substitute_identifiers(&src[def.span.start..def.span.end], &subs);
+            subs.insert(p.name.clone(), value_text(def, text));
+        }
     }
 
     // Preserve indentation of the `apply ...` line
@@ -218,8 +228,6 @@ fn unroll_template_in_source(src: &str, call_id: u64) -> Result<String, DslError
     for (idx, stmt) in tpl.body.iter().enumerate() {
         let raw_line = &src[stmt.span.start..stmt.span.end];
         let substituted = substitute_identifiers(raw_line, &subs);
-        // Also evaluate simple arithmetic like `32*0.5` -> `16` if possible? Keep raw valid expr; parser handles arithmetic!
-        let _ = Expr::Ident; // keep import used
         if idx == 0 {
             expanded_lines.push(substituted);
         } else {
@@ -247,6 +255,13 @@ fn substitute_identifiers(text: &str, subs: &std::collections::HashMap<String, S
                 i += 1;
             }
             let word = &text[start..i];
+            // A word right after a number is its unit (`0.5b`, `10s`), never a parameter.
+            let is_unit = start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.');
+            if is_unit {
+                out.push_str(word);
+                prev_word = word.to_string();
+                continue;
+            }
             // Never replace DSL keywords (e.g. `curve` in `curve curve`, `set`, `deck`, `at`, `from`, `to`)
             let is_kw = matches!(word, "ramp" | "from" | "at" | "to" | "set" | "deck" | "bus")
                 || (word == "curve" && prev_word != "curve");
@@ -353,6 +368,29 @@ timeline {
         let re_ast = parse_script(&unrolled).unwrap();
         let re_mix = compile_script(&re_ast, &HashMap::new()).unwrap();
         assert!(re_mix.automations[0].keyframes[0].origin.as_ref().unwrap().template_call_id.is_none());
+    }
+
+    #[test]
+    fn unrolling_keeps_operator_precedence_and_units() {
+        // CORE-10: `+bars*2b` with `bars = 4 + 4` became `+4 + 4*2b` (beat 12, not 16), and a
+        // parameter named `b` rewrote the unit in `0.5b`.
+        let src = "template t(bars, b = 2, len = bars - 1) {\n  ramp deck[A].fader from 0% at +b*0.5b to 100% at +bars*2b\n  set deck[A].eq.low = 0% at +len*1b\n}\ntimeline {\n  at 4b {\n    apply t(bars = 4 + 4, b = -2 + 4)\n  }\n}\n";
+        let mix = compile_script(&parse_script(src).unwrap(), &HashMap::new()).unwrap();
+        let call_id = mix.automations[0].keyframes[0].origin.as_ref().unwrap().template_call_id.unwrap();
+        let unrolled = apply_patch(src, &AstPatch::UnrollTemplate { call_id }).unwrap();
+        let re_mix = compile_script(&parse_script(&unrolled).unwrap(), &HashMap::new())
+            .unwrap_or_else(|e| panic!("{e}\n{unrolled}"));
+        assert_eq!(automation_values(&mix), automation_values(&re_mix), "{unrolled}");
+        let beats: Vec<f64> = re_mix
+            .automations
+            .iter()
+            .find(|a| a.target == ParamTarget::DeckFader { deck: "A".into() })
+            .unwrap()
+            .keyframes
+            .iter()
+            .map(|k| k.time.beat)
+            .collect();
+        assert_eq!(beats, vec![5.0, 20.0], "{unrolled}");
     }
 
     /// A self-contained, project-shaped script (comments, set block, tracks, preset,
