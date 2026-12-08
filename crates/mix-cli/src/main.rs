@@ -219,12 +219,7 @@ fn render_script(script: &Path, args: RenderArgs) -> Result<(), String> {
 
     // Copy the .mix script into the export folder alongside the audio
     let copied_mix = export_dir.join(format!("{bundle_name}.mix"));
-    // Compared as files, not as spellings: `./x.mix` and `x.mix` are the same file, and copying
-    // a file onto itself truncates it. The copy goes through a new file, renamed into place.
-    if !is_same_file(script, &copied_mix) {
-        let text = std::fs::read(script).map_err(|e| e.to_string())?;
-        mix_types::write_replace(&copied_mix, text).map_err(|e| e.to_string())?;
-    }
+    copy_unless_same(script, &copied_mix)?;
 
     let opts = RenderOptions { click_track, solo_deck: solo, ..RenderOptions::default() };
     match (from, to) {
@@ -434,10 +429,7 @@ fn run_set(cmd: SetCommand) -> Result<(), String> {
             std::fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
             let script = export_dir.join(format!("{stem}.mix"));
             mix_types::write_replace(&script, &compiled.script).map_err(|e| e.to_string())?;
-            let set_copy = export_dir.join(format!("{stem}.set"));
-            if set_copy != setlist {
-                std::fs::copy(&setlist, &set_copy).map_err(|e| e.to_string())?;
-            }
+            copy_unless_same(&setlist, &export_dir.join(format!("{stem}.set")))?;
             render_script(&script, render)?;
         }
     }
@@ -455,6 +447,17 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Copies `from` to `to`, unless they are already the same file. They are compared as files,
+/// not as spellings: `./x.set` and `x.set` are the same file, and copying a file onto itself
+/// truncates it. The copy goes through a new file, renamed into place.
+fn copy_unless_same(from: &Path, to: &Path) -> Result<(), String> {
+    if is_same_file(from, to) {
+        return Ok(());
+    }
+    let bytes = std::fs::read(from).map_err(|e| e.to_string())?;
+    mix_types::write_replace(to, bytes).map_err(|e| e.to_string())
 }
 
 fn resolve_export_paths(script: &Path, output: Option<PathBuf>, name: Option<String>) -> (PathBuf, PathBuf, String) {
@@ -499,6 +502,33 @@ mod tests {
         std::fs::write(dir.join("x.mix"), "x").unwrap();
         assert!(is_same_file(&dir.join("x.mix"), &dir.join("sub").join("..").join("x.mix")));
         assert!(!is_same_file(&dir.join("x.mix"), &dir.join("y.mix")), "a file that doesn't exist yet");
+    }
+
+    #[test]
+    fn set_render_into_the_setlists_own_folder_keeps_the_setlist() {
+        // `djmix set render friday.set -o friday.flac`: the export folder is `.`, so the copy
+        // of the setlist is `./friday.set`, spelled differently from `friday.set` but the same
+        // file. This is the only test here that changes the working directory.
+        let tmp = tempfile::Builder::new().prefix("djmix-cli-setrender-").tempdir().unwrap();
+        let was = std::env::current_dir().unwrap();
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let setlist = PathBuf::from("friday.set");
+        std::fs::write(&setlist, "song \"a.flac\"\n").unwrap();
+        let (_, export_dir, stem) =
+            resolve_export_paths(&setlist, Some(PathBuf::from("friday.flac")), Some("friday".into()));
+        let set_copy = export_dir.join(format!("{stem}.set"));
+        assert_ne!(set_copy, setlist, "the paths differ as spellings");
+        let copied = copy_unless_same(&setlist, &set_copy);
+        let text = std::fs::read_to_string(&setlist);
+        std::env::set_current_dir(was).unwrap();
+        copied.unwrap();
+        assert_eq!(text.unwrap(), "song \"a.flac\"\n");
+
+        // A copy into another folder is still made.
+        let other = tmp.path().join("out").join("friday.set");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        copy_unless_same(&tmp.path().join("friday.set"), &other).unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "song \"a.flac\"\n");
     }
 
     #[test]

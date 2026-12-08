@@ -285,17 +285,6 @@ impl Setlist {
         Ok(())
     }
 
-    /// Moves the transition after song `from_uid` together with its two songs.
-    pub fn move_transition(&mut self, from_uid: u64, before: Option<u64>) -> Result<(), SetError> {
-        let i = self.need(from_uid)?;
-        let to = self
-            .entries
-            .get(i + 1)
-            .map(|e| e.uid)
-            .ok_or_else(|| SetError::Invalid("the last song has no transition after it".into()))?;
-        self.move_range(from_uid, to, before)
-    }
-
     /// The run around joint `joint` (between songs `joint` and `joint + 1`): the widest span of
     /// songs chained to it by joints for which `saved` holds. Returns entry indices
     /// `(first, last)`.
@@ -362,8 +351,8 @@ mod tests {
     #[test]
     fn moving_a_transition_takes_its_songs_and_forgets_only_broken_joints() {
         let mut set = five();
-        // a b c d e: move b→c to the end.
-        set.move_transition(2, None).unwrap();
+        // a b c d e: move b→c (songs 2 and 3) to the end.
+        set.move_range(2, 3, None).unwrap();
         assert_eq!(order(&set), "adebc");
         // b→c kept its transition; a→d, e→b and c (now last) are resolved afresh; d→e kept.
         assert_eq!(picked(&set), vec![None, Some("tr_d"), None, Some("tr_b"), None]);
