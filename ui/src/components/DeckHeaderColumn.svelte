@@ -4,6 +4,7 @@
     DECK_MIN_HEIGHT,
     draggedDeckHeight,
   } from '../lib/deckLayout';
+  import { PEAK_TEXEL, peakCount, peakValue } from '../lib/peakTexels';
   import { projectStore } from '../stores/project.svelte';
   import { transportStore } from '../stores/transport.svelte';
   import { uiStore } from '../stores/ui.svelte';
@@ -84,17 +85,14 @@
       if (curBeat < p.set_start_beat || curBeat > p.set_start_beat + p.duration_beats) continue;
       const peaks = projectStore.peaksByTrack[p.track_id];
       const asset = snap.compiled.tracks[p.track_id];
-      if (!peaks || peaks.length === 0 || !asset || asset.sample_rate <= 0) continue;
+      if (!peaks || peakCount(peaks) === 0 || !asset || asset.sample_rate <= 0) continue;
 
       const totalBeats = ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60;
       const downbeatBeats = (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60;
       const sourceBeat = downbeatBeats + p.track_cue_in_beat + (curBeat - p.set_start_beat);
       const frac = Math.min(0.9999, Math.max(0, sourceBeat / Math.max(1, totalBeats)));
-      const idx = Math.floor(frac * peaks.length);
-      const bucket = peaks[idx];
-      if (bucket) {
-        level = Math.max(level, Math.min(1, bucket.rms * 2.6));
-      }
+      const idx = Math.floor(frac * peakCount(peaks));
+      level = Math.max(level, Math.min(1, peakValue(peaks, idx, PEAK_TEXEL.rms) * 2.6));
     }
     return level;
   }

@@ -1564,6 +1564,28 @@ fn apply_ast_patch(state: State<'_, AppState>, patch: AstPatch) -> Result<Projec
     })
 }
 
+/// One byte from a peak value over `[0, 2]`, as the waveform texture stores it.
+fn peak_byte(v: f32) -> u8 {
+    (v.max(0.0) * 0.5 * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// The peaks as the timeline's GPU texture takes them, 4 bytes per bucket: low band, mid/high
+/// band, envelope (the larger of `|min|` and `|max|`) and RMS (the level meter's), each over
+/// `[0, 2]`. A twentieth of the JSON's size, and nothing to parse.
+fn peak_texels(buckets: &[PeakBucket]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buckets.len() * 4);
+    for b in buckets {
+        out.extend_from_slice(&[
+            peak_byte(b.low),
+            peak_byte(b.mid_high),
+            peak_byte(b.max.abs().max(b.min.abs())),
+            peak_byte(b.rms),
+        ]);
+    }
+    out
+}
+
+/// A track's waveform peaks as raw texel bytes (see `peak_texels`); the UI gets an `ArrayBuffer`.
 #[tauri::command]
 fn get_waveform_peaks(
     state: State<'_, AppState>,
@@ -1571,10 +1593,13 @@ fn get_waveform_peaks(
     start_sample: u64,
     end_sample: u64,
     buckets: usize,
-) -> Result<Vec<PeakBucket>, String> {
+) -> Result<tauri::ipc::Response, String> {
     catch_command(|| {
-        let eng = state.engine.relock();
-        eng.get_waveform_peaks(&track_id, start_sample, end_sample, buckets).map_err(|e| e.to_string())
+        let peaks = {
+            let eng = state.engine.relock();
+            eng.get_waveform_peaks(&track_id, start_sample, end_sample, buckets).map_err(|e| e.to_string())?
+        };
+        Ok(tauri::ipc::Response::new(peak_texels(&peaks)))
     })
 }
 
@@ -2131,6 +2156,17 @@ mod tests {
         assert_eq!(ok.unwrap(), 7);
         let err: Result<i32, String> = catch_command(|| panic!("boom"));
         assert!(err.unwrap_err().contains("boom"));
+    }
+
+    #[test]
+    fn peak_texels_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../ui/tests/fixtures/ipc/contract.json"))
+                .expect("valid contract JSON");
+        let buckets: Vec<PeakBucket> =
+            serde_json::from_value(fixture["peakTexels"]["buckets"].clone()).expect("PeakBucket list");
+        let bytes: Vec<u8> = serde_json::from_value(fixture["peakTexels"]["bytes"].clone()).expect("byte list");
+        assert_eq!(peak_texels(&buckets), bytes);
     }
 
     #[test]

@@ -6,7 +6,7 @@ import type {
   AstPatchPayload,
   CompiledMix,
   LibrarySnapshot,
-  PeakBucket,
+  PeakTexels,
   ProjectSnapshot,
   StemKind,
 } from '../ipc/types';
@@ -51,7 +51,7 @@ class ProjectStore {
   // Raw (not deeply reactive): each is replaced whole, never changed in place, and a deep
   // proxy over a mix's waveforms costs ~100 MB and seconds per song.
   snapshot = $state.raw<ProjectSnapshot | null>(null);
-  peaksByTrack = $state.raw<Record<string, PeakBucket[]>>({});
+  peaksByTrack = $state.raw<Record<string, PeakTexels>>({});
   error = $state<string | null>(null);
   statusMessage = $state<string>('');
   isExporting = $state(false);
@@ -951,7 +951,7 @@ class ProjectStore {
     transportStore.bindDocument(true, boundaries);
     void transportStore.refreshLoop();
     selectionStore.prune(new Set(snap.compiled.placements.map((p) => p.id)));
-    const nextPeaks: Record<string, PeakBucket[]> = {};
+    const nextPeaks: Record<string, PeakTexels> = {};
     const nextKeys: Record<string, string> = {};
     const fetches: Promise<void>[] = [];
     // A newer snapshot may arrive while these fetch: only the newest one's peaks are kept.
@@ -978,7 +978,7 @@ class ProjectStore {
             nextKeys[id] = sourceKey;
           })
           .catch(() => {
-            nextPeaks[id] = [];
+            nextPeaks[id] = new Uint8Array(0);
           }),
       );
     }

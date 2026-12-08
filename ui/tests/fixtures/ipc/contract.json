@@ -207,5 +207,12 @@
       "lock_min_sec",
       "started_guard_beats"
     ]
+  },
+  "peakTexels": {
+    "buckets": [
+      { "min": -0.5, "max": 1.0, "rms": 0.4, "low": 1.0, "mid_high": 0.5 },
+      { "min": -3.0, "max": 0.1, "rms": 2.5, "low": 0.0, "mid_high": -0.2 }
+    ],
+    "bytes": [128, 64, 128, 51, 0, 0, 255, 255]
   }
 }

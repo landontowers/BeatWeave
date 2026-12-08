@@ -199,6 +199,13 @@ export interface PeakBucket {
   mid_high: number;
 }
 
+/**
+ * A track's waveform peaks as `get_waveform_peaks` sends them: 4 bytes per bucket, each a value
+ * over `[0, 2]` scaled to 0-255 (low band, mid/high band, envelope `max(|min|, |max|)`, RMS).
+ * The GPU uploads them as they are (see `glWaveform.ts`; reading them: `lib/peakTexels.ts`).
+ */
+export type PeakTexels = Uint8Array;
+
 export interface PlaybackCursor {
   sample: number;
   sec: number;
