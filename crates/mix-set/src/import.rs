@@ -22,7 +22,7 @@ use crate::compile::{SongInfo, SongSource};
 use crate::grids::GridOverride;
 use crate::setlist::{JointChoice, OUTPUT_KEYS, SetEntry, Setlist};
 use crate::store::TransitionStore;
-use crate::text;
+use crate::text::{self, one_line};
 use crate::transition::{Clip, SongRef, TempoChange, TempoCurve, Transition, new_transition_id};
 
 /// Stores clip media for any clip matching `should_keep_clip`, then saves `t` (as a fresh
@@ -513,10 +513,6 @@ fn in_an_overlap(stmt: &str, placements: &[TrackPlacement]) -> bool {
                 && hi <= a.set_start_beat + a.duration_beats + 1e-6
         })
     })
-}
-
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

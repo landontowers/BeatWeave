@@ -118,8 +118,24 @@ fn first_play(script: &MixScript) -> Option<&PlayStmt> {
     })
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// A statement's source text on one line. It is rebuilt from its tokens, so `#` comments
+/// (which the lexer drops) go, while string literals keep their spaces: collapsing the raw
+/// text would let a comment swallow the rest of the statement once it is on one line. Tokens
+/// that touched keep touching (`deck[B].eq.low`, `100%`); any other gap becomes one space.
+pub(crate) fn one_line(text: &str) -> String {
+    let Ok(tokens) = tokenize(text) else {
+        return text.split_whitespace().collect::<Vec<_>>().join(" ");
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = None;
+    for t in tokens.iter().filter(|t| !matches!(t.kind, TokenKind::Eof)) {
+        if last_end.is_some_and(|end| end < t.span.start) {
+            out.push(' ');
+        }
+        out.push_str(&text[t.span.start..t.span.end]);
+        last_end = Some(t.span.end);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -384,6 +400,17 @@ mod tests {
             play_effects(play).unwrap(),
             vec!["ramp fader from 0% at 0b to 100% at 8b", "set eq.low = 0% at 4b"]
         );
+    }
+
+    #[test]
+    fn a_comment_inside_a_multi_line_effect_is_dropped_not_swallowing_the_rest() {
+        let play = "play x on deck A at 0b {\n  ramp fader # fade A out\n    from 100% at 8b to 0% at 16b\n  set deck[B].eq.low = 50% at 4b # half\n}";
+        assert_eq!(
+            play_effects(play).unwrap(),
+            vec!["ramp fader from 100% at 8b to 0% at 16b", "set deck[B].eq.low = 50% at 4b"]
+        );
+        // A `#` inside quotes is text, not a comment, and the text keeps its spaces.
+        assert_eq!(one_line("use preset \"a  # b\"\n  at 4b # why"), "use preset \"a  # b\" at 4b");
     }
 
     #[test]

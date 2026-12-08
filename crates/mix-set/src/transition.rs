@@ -540,6 +540,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_comment_inside_a_lane_effect_survives_saving() {
+        let t = sample("tr_1", "a", "b");
+        let one = "ramp fader from 100% at 8b to 0% at 16b curve s_curve";
+        let text = t.to_text();
+        assert!(text.contains(one), "{text}");
+        let text = text.replace(one, "ramp fader # fade A out\n    from 100% at 8b to 0% at 16b curve s_curve");
+        let read = Transition::parse(&text).unwrap();
+        assert_eq!(read.from_effects[0], one);
+        let again = Transition::parse(&read.to_text()).unwrap();
+        assert_eq!(again, t);
+    }
+
+    #[test]
     fn transition_errors_name_their_line() {
         let text = sample("tr_1", "a", "b").to_text().replace("  length = 16b\n", "");
         assert!(
