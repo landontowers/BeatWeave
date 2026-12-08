@@ -6,3 +6,5 @@ export const FLAC_FILTER = { name: 'FLAC Audio', extensions: ['flac', 'FLAC'] };
 export const SETLIST_FILTER = { name: 'Setlist', extensions: ['set', 'SET'] };
 export const MIX_FILTER = { name: 'Mix Script (v1)', extensions: ['mix', 'MIX'] };
 export const SETLIST_BUNDLE_FILTER = { name: 'Setlist Bundle (.djmix.zip)', extensions: ['zip', 'ZIP'] };
+export const LOG_FILE_FILTER = { name: 'Diagnostic Log (.log)', extensions: ['log', 'txt'] };
+export const FEEDBACK_FILE_FILTER = { name: 'Feedback (.md)', extensions: ['md', 'txt'] };

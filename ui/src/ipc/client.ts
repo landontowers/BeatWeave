@@ -6,6 +6,7 @@ import type {
   BundleExported,
   BundleImported,
   CopiedSong,
+  DiagSummary,
   FxSettingSchema,
   LibrarySnapshot,
   LibraryImported,
@@ -104,6 +105,28 @@ export const backendIpc = {
   /** Unpacks a `.djmix.zip` bundle into `destDir`, restores everything, adds songs to library, and opens the setlist. */
   setlistImportBundle(bundlePath: string, destDir: string): Promise<BundleImported> {
     return invoke('setlist_import_bundle', { bundlePath, destDir });
+  },
+
+  diagSummary(): Promise<DiagSummary> {
+    return invoke('diag_summary');
+  },
+
+  diagExportLog(destPath: string): Promise<string> {
+    return invoke('diag_export_log', { destPath });
+  },
+
+  diagLogEvent(level: string, category: string, message: string): Promise<void> {
+    return invoke('diag_log_event', { level, category, message });
+  },
+
+  feedbackSave(
+    destPath: string,
+    category: string,
+    title: string,
+    details: string,
+    context: string,
+  ): Promise<string> {
+    return invoke('feedback_save', { destPath, category, title, details, context });
   },
 
   /** Stops the export that is rendering (setlist or mix); it then fails with {@link EXPORT_CANCELLED}. */

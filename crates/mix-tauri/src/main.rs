@@ -15,6 +15,7 @@ use mix_types::{CompiledMix, Relock, StemKind, TrackPlacement};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
+mod diag;
 mod v2;
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -31,15 +32,33 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 /// poisoning locks or aborting the process at an FFI boundary.
 pub(crate) fn catch_command<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-        Ok(res) => res,
-        Err(payload) => Err(format!("internal error: {}", panic_message(&*payload))),
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(err)) => {
+            if err == "the export was cancelled" {
+                diag::info("export.cancelled", "export cancelled by user");
+            } else {
+                diag::error("backend.command", &err);
+            }
+            Err(err)
+        }
+        Err(payload) => {
+            let msg = format!("internal error: {}", panic_message(&*payload));
+            diag::error("backend.panic", &msg);
+            Err(msg)
+        }
     }
 }
 
 async fn spawn_command<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(move || catch_command(work)).await.map_err(|e| e.to_string())?
+    let started = std::time::Instant::now();
+    let res = tauri::async_runtime::spawn_blocking(move || catch_command(work)).await.map_err(|e| e.to_string())?;
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= 300 {
+        diag::perf("backend.slow", elapsed_ms, &format!("ok={}", res.is_ok()));
+    }
+    res
 }
 
 struct TauriLibraryEvents {
@@ -58,6 +77,7 @@ impl LibraryEvents for TauriLibraryEvents {
 
     fn stems_ready(&self) {
         if let Err(e) = self.engine.relock().refresh_stems() {
+            diag::warn("stems.refresh", &format!("refreshing stems failed: {e}"));
             eprintln!("warning: refreshing stems failed: {e}");
         }
     }
@@ -1552,6 +1572,20 @@ fn open_engine_and_library() -> (EngineService, Arc<LibraryService>, Option<Stri
 
 fn main() {
     let (mut engine, library, startup_warning) = open_engine_and_library();
+    diag::init(&library.cache_dir().join("logs"));
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    diag::info(
+        "app.startup",
+        &format!(
+            "version={} os={} arch={} cpus={cpus}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
+    if let Some(ref warning) = startup_warning {
+        diag::warn("app.startup", warning);
+    }
     engine.set_stem_failure_hook(library.stem_failure_hook());
     let live_mix = engine.live_mix_handle();
     let engine_arc = Arc::new(Mutex::new(engine));
@@ -1611,6 +1645,10 @@ fn main() {
             v2::transition_set_default,
             v2::transition_rename,
             v2::transition_delete,
+            v2::diag_summary,
+            v2::diag_export_log,
+            v2::diag_log_event,
+            v2::feedback_save,
             open_project,
             set_deck_count,
             get_fx_settings,

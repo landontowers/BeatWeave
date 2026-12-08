@@ -491,3 +491,12 @@ export interface BundleImported {
   stems_restored: number;
   notes: string[];
 }
+
+export interface DiagSummary {
+  log_path: string;
+  total_events: number;
+  error_count: number;
+  warn_count: number;
+  perf_count: number;
+  recent_lines: string[];
+}
