@@ -1,6 +1,42 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 
+import { FLAC_FILTER, MIX_FILTER, SETLIST_FILTER } from '../src/lib/dialogFilters.ts';
+import { barsLabel, bpmLabel, clock, fmtBars, formatDuration } from '../src/lib/format.ts';
+import { parseNumberField } from '../src/lib/numberField.ts';
+import {
+  finishRulerDrag,
+  hitCycleRange,
+  placementHitAt,
+  rulerGridStep,
+  stepLoopRegionDrag,
+  stepRulerDrag,
+  stepTrimDrag,
+} from '../src/lib/timeline/gestures.ts';
+import { visibleKeyframeRange } from '../src/lib/timeline/draw/lanes.ts';
+import { buildLibraryPathIndex } from '../src/lib/trackLabel.ts';
+import {
+  beatToX,
+  distToCurve,
+  evalMixBpmAtBeat,
+  fmtBeats,
+  songZeroBeat,
+  valToY,
+  xToBeat,
+  yToNorm,
+} from '../src/lib/timeline/geometry.ts';
+
+import {
+  childFolders,
+  folderAndDescendants,
+  folderCounts,
+  folderPath,
+  freeName,
+  selectionExists,
+  tracksInSelection,
+} from '../src/lib/libraryOrg.ts';
 import {
   curveShape,
   curveTypeForTension,
@@ -42,7 +78,9 @@ import {
   selectPlacementsInBox,
   toggleSelectionId,
 } from '../src/lib/placementSelection.ts';
-import { encodePeakTexel, packedTextureDimensions } from '../src/lib/glWaveform.ts';
+import { encodePeakTexel, packedTextureDimensions, paddedTexels } from '../src/lib/glWaveform.ts';
+import { PEAK_TEXEL, peakCount, peakValue } from '../src/lib/peakTexels.ts';
+import type { PeakBucket } from '../src/ipc/types.ts';
 import { buildSongColorMap, songColorByIndex } from '../src/lib/songColors.ts';
 import {
   collectCombinableSplitSeams,
@@ -57,6 +95,7 @@ import {
 } from '../src/lib/trackLabel.ts';
 import {
   EFFECT_CONTROLS,
+  applyFxSettingsSchema,
   MANIP_SPECS,
   RISER_STYLES,
   formatBarBeat,
@@ -159,6 +198,7 @@ test('effectRuns splits runs at resting stretches and selectEffectsInRange respe
 
   const mix = {
     sample_rate: 48000,
+    initial_bpm: 128,
     target_lufs: -14,
     true_peak_ceiling_db: -1,
     tempo_mode: 'Manual' as const,
@@ -177,6 +217,22 @@ test('effectRuns splits runs at resting stretches and selectEffectsInRange respe
       drive_amount: 3,
       flanger_rate_hz: 0.4,
       flanger_feedback: 0.4,
+      phaser_rate_hz: 0.4,
+      phaser_feedback: 0.4,
+      chorus_rate_hz: 0.5,
+      chorus_depth_ms: 4.0,
+      duck_rate_beats: 1.0,
+      duck_release: 0.5,
+      autopan_rate_beats: 1.0,
+      tremolo_rate_beats: 0.5,
+      shimmer_beats: 0.5,
+      shimmer_feedback: 0.4,
+      riser_res: 2.0,
+      riser_style: 0,
+      riser_pitch: 0,
+      riser_range: 12,
+      lpf_res: 0.7,
+      hpf_res: 0.7,
     },
     decks: ['A', 'B'],
     fx_buses: ['echo', 'reverb'],
@@ -262,6 +318,7 @@ test('selectEffectsForSongs targets a specific song and optionally a specific ef
 
   const mix = {
     sample_rate: 48000,
+    initial_bpm: 128,
     target_lufs: -14,
     true_peak_ceiling_db: -1,
     tempo_mode: 'Manual' as const,
@@ -331,6 +388,23 @@ test('MANIP_SPECS normalization round-trips, EFFECT_CONTROLS presets, and time f
   assert.ok(hpfSpec.formatDisplay(0.5).includes('529 Hz'));
   assert.equal(EFFECT_CONTROLS['lpf.mix']?.[0]?.key, 'lpf_res');
   assert.equal(EFFECT_CONTROLS['hpf.mix']?.[0]?.key, 'hpf_res');
+
+  const lpfRes = EFFECT_CONTROLS['lpf.mix']![0]!;
+  const origMax = lpfRes.max;
+  applyFxSettingsSchema([
+    {
+      key: 'lpf_res',
+      field: 'lpf_res',
+      param: 'lpf.res',
+      min: 0.5,
+      max: 12.0,
+      suffix: '',
+      round: false,
+      default_value: 1.0,
+    },
+  ]);
+  assert.equal(lpfRes.max, 12.0);
+  lpfRes.max = origMax;
 
   assert.equal(formatTimecode(0), '00:00.00');
   assert.equal(formatTimecode(65.25), '01:05.25');
@@ -410,7 +484,20 @@ test('glWaveform packs oversized peak counts into tiled 2D RGBA8 textures accura
   assert.equal(Math.round((buf[4] / 255) * 200) / 100, 1.0);
   assert.equal(Math.round((buf[5] / 255) * 200) / 100, 0.5);
   assert.equal(Math.round((buf[6] / 255) * 200) / 100, 1.0);
-  assert.equal(buf[7], 255);
+  assert.equal(Math.round((buf[7] / 255) * 200) / 100, 0.4);
+
+  // The backend sends the same bytes (`peak_texels` in mix-tauri, checked against this fixture).
+  const fixture = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'ipc', 'contract.json'), 'utf8'));
+  const { buckets, bytes } = fixture.peakTexels;
+  const packed = new Uint8Array(buckets.length * PEAK_TEXEL.size);
+  buckets.forEach((b: PeakBucket, i: number) => encodePeakTexel(b, packed, i * PEAK_TEXEL.size));
+  assert.deepEqual(Array.from(packed), bytes);
+  assert.equal(peakCount(packed), 2);
+  assert.equal(peakValue(packed, 0, PEAK_TEXEL.low), (128 / 255) * 2);
+
+  // A texture with spare texels is zero-padded; one that fits exactly is used as it is.
+  assert.equal(paddedTexels(packed, 2, 1), packed);
+  assert.deepEqual(Array.from(paddedTexels(packed, 3, 1)), [...bytes, 0, 0, 0, 0]);
 });
 
 test('effectPlacement requires a covering song for deck effects and bounds drags to that song', () => {
@@ -670,6 +757,7 @@ test('findNearestKeyframeHit selects the closest point even when points sit with
     valToY,
   );
   assert.ok(hit);
+  if (!hit) throw new Error('expected keyframe hit');
   assert.equal(hit.kfIndex, 1);
 
   const bounds = keyframeDragBounds(
@@ -702,6 +790,7 @@ test('findNearestKeyframeHit selects the closest point even when points sit with
     valToY,
   );
   assert.ok(closeHit);
+  if (!closeHit) throw new Error('expected close keyframe hit');
   assert.equal(closeHit.kfIndex, 1);
 
   // Farther than maxDist (12px) returns null.
@@ -746,6 +835,7 @@ test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> l
         first_downbeat_sec: 0.1,
         time_signature: [4, 4],
         key: '8A',
+        custom_beats_sec: null,
       },
     },
     mixBpm: 140.0,
@@ -771,6 +861,7 @@ test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> l
         first_downbeat_sec: 0.1,
         time_signature: [4, 4],
         key: '8A',
+        custom_beats_sec: null,
       },
     },
     mixBpm: 124.0,
@@ -806,7 +897,7 @@ test('trackLabel formats aesthetic <song_name> - <artist_name> - <bpm> - <key> l
         duration_samples: 0,
         sample_rate: 44100,
         integrated_lufs: -14,
-        beatgrid: { bpm: 128, first_downbeat_sec: 0, time_signature: [4, 4], key: null },
+        beatgrid: { bpm: 128, first_downbeat_sec: 0, time_signature: [4, 4], key: null, custom_beats_sec: null },
       },
     }),
     'Untitled Jam',
@@ -855,6 +946,7 @@ test('clipSplitSeam identifies continuous split pairs and ignores looped or mism
 
   const hit = findHitSplitSeam([left, right, loopRepeat], 'A', 324, (b) => b * 10, 8);
   assert.ok(hit);
+  if (!hit) throw new Error('expected split seam hit');
   assert.equal(hit.left.id, 1);
   assert.equal(hit.right.id, 2);
   assert.equal(findHitSplitSeam([left, right], 'A', 340, (b) => b * 10, 8), null);
@@ -873,4 +965,380 @@ test('riser settings show the style picker and only the settings each style uses
   assert.deepEqual(shown(0), ['riser_style', 'riser_res']);
   assert.deepEqual(shown(2), ['riser_style', 'riser_pitch', 'riser_range', 'riser_res']);
   assert.deepEqual(shown(4), ['riser_style', 'riser_pitch']);
+});
+
+import { liveZones, lockBeats, moveTarget, runAround } from '../src/lib/setlistMoves.ts';
+
+test('a run follows saved transitions on both sides of a joint', () => {
+  const joints = ['saved', 'auto', 'saved', 'saved', 'fallback'].map((kind) => ({ kind }));
+  // songs 0..5; joint 2 (songs 2→3) is chained to 3 (3→4) but not to 1 (auto)
+  assert.deepEqual(runAround(joints, 2), [2, 4]);
+  assert.deepEqual(runAround(joints, 0), [0, 1]);
+  assert.deepEqual(runAround(joints, 4), [2, 5], 'the songs around a joint bring their saved neighbours');
+});
+
+test('moving songs into a gap names the song they go before', () => {
+  const uids = [10, 11, 12, 13, 14];
+  assert.equal(moveTarget(uids, 1, 2, 5), null, 'to the end');
+  assert.equal(moveTarget(uids, 1, 2, 0), 10, 'to the start');
+  assert.equal(moveTarget(uids, 3, 4, 1), 11);
+  assert.equal(moveTarget(uids, 1, 2, 1), undefined, 'onto itself: no move');
+  assert.equal(moveTarget(uids, 1, 2, 3), undefined, 'just after itself: no move');
+});
+
+test('a playing set is split into played, playing, armed and future', () => {
+  // a 0–208, b 192–400, c 384–600; transitions at 192 and 384, 16 beats each.
+  const songs = [
+    { start_beat: 0, duration_beats: 208 },
+    { start_beat: 192, duration_beats: 208 },
+    { start_beat: 384, duration_beats: 216 },
+  ];
+  const joints = [
+    { at_beat: 192, transition: { length: 16 } },
+    { at_beat: 384, transition: { length: 16 } },
+  ];
+  assert.equal(lockBeats(120), 16);
+  assert.equal(lockBeats(150), 20);
+  let z = liveZones(songs, joints, 100, 120);
+  assert.deepEqual(z.songs, ['playing', 'future', 'future']);
+  assert.deepEqual(z.joints, ['future', 'future']);
+  assert.equal(z.current, 0);
+  z = liveZones(songs, joints, 180, 120);
+  assert.deepEqual(z.songs, ['playing', 'armed', 'future'], 'the next song is armed inside the lock margin');
+  assert.deepEqual(z.joints, ['armed', 'future']);
+  z = liveZones(songs, joints, 200, 120);
+  assert.deepEqual(z.songs, ['playing', 'playing', 'future']);
+  assert.deepEqual(z.joints, ['playing', 'future']);
+  assert.equal(z.current, 1, 'during a transition the incoming song is current');
+  z = liveZones(songs, joints, 300, 120);
+  assert.deepEqual(z.songs, ['played', 'playing', 'future']);
+  assert.deepEqual(z.joints, ['played', 'future']);
+  const customRules = { lock_min_beats: 32, lock_min_sec: 12, started_guard_beats: 4 };
+  assert.equal(lockBeats(120, customRules), 32);
+  assert.equal(liveZones(songs, joints, 189, 120, customRules).songs[1], 'playing');
+});
+
+import { autoMutedStems, isolationStatusNote, stemIsolationSteps } from '../src/lib/stemIsolation.ts';
+
+/** A one-song mix (placement 7 on deck A, beats 0–256) with stem keyframes. */
+function stemMix(keys: Record<string, [beat: number, value: number, stmt: number][]>) {
+  let node = 0;
+  return {
+    placements: [{ id: 7, deck: 'A', set_start_beat: 0, duration_beats: 256 }],
+    automations: Object.entries(keys).map(([stem, kfs]) => ({
+      target: { DeckStem: { deck: 'A', stem } },
+      default_value: 1,
+      keyframes: kfs.map(([beat, value, stmt]) => ({
+        time: { beat, sample: 0 },
+        value,
+        curve: 'Linear',
+        origin: { node_id: node++, byte_start: 0, byte_end: 0, template_call_id: null, stmt_id: stmt, song: 7 },
+      })),
+    })),
+  } as never;
+}
+
+test('one stem with an effect mutes the others over its span', () => {
+  const none = stemMix({});
+  const point = stemMix({ vocals: [[32, 0.5, 1]] });
+  const vocals = stemMix({ vocals: [[32, 0, 1], [64, 1, 1]] });
+  assert.deepEqual(stemIsolationSteps(none, point), [], 'a single point has no span yet');
+  assert.deepEqual(stemIsolationSteps(point, vocals), [
+    { placementId: 7, deck: 'A', deleteIds: [], mute: { stems: ['drums', 'bass', 'other'], from: 32, to: 64 } },
+  ]);
+  // Done again with nothing changed: nothing to do.
+  const isolated = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1]],
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(autoMutedStems(isolated, 7), ['drums', 'bass', 'other']);
+  assert.deepEqual(stemIsolationSteps(vocals, isolated), []);
+  // A stem the user already set is left alone.
+  const drumsSet = stemMix({ drums: [[0, 0.3, 9], [256, 0.3, 9]] });
+  const withVocals = stemMix({ drums: [[0, 0.3, 9], [256, 0.3, 9]], vocals: [[32, 0, 1], [64, 1, 1]] });
+  assert.deepEqual(stemIsolationSteps(drumsSet, withVocals), [], 'two stems shaped: no mutes');
+  const drumsMuted = stemMix({ drums: [[0, 0, 9], [256, 0, 9]] });
+  const muteAndVocals = stemMix({ drums: [[0, 0, 9], [256, 0, 9]], vocals: [[32, 0, 1], [64, 1, 1]] });
+  assert.deepEqual(stemIsolationSteps(drumsMuted, muteAndVocals)[0].mute?.stems, ['bass', 'other']);
+});
+
+test('the automatic mutes follow the effect and go when a second stem gets one', () => {
+  const isolated = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1]],
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  // The vocals effect grows to beat 96: the mutes are rewritten over the new span.
+  const longer = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1], [96, 1, 1]],
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(stemIsolationSteps(isolated, longer), [
+    { placementId: 7, deck: 'A', deleteIds: [2, 3, 4, 5, 6, 7], mute: { stems: ['drums', 'bass', 'other'], from: 32, to: 96 } },
+  ]);
+  // Drums get an effect of their own: the remaining automatic mutes are lifted.
+  const twoStems = stemMix({
+    vocals: [[32, 0, 1], [64, 1, 1]],
+    drums: [[32, 0, 2], [48, 1, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(stemIsolationSteps(isolated, twoStems), [
+    { placementId: 7, deck: 'A', deleteIds: [4, 5, 6, 7], mute: null },
+  ]);
+  // The vocals effect is deleted: its mutes go with it.
+  const gone = stemMix({
+    drums: [[32, 0, 2], [64, 0, 3]],
+    bass: [[32, 0, 4], [64, 0, 5]],
+    other: [[32, 0, 6], [64, 0, 7]],
+  });
+  assert.deepEqual(stemIsolationSteps(isolated, gone)[0].deleteIds, [2, 3, 4, 5, 6, 7]);
+  // A mute the user made by hand over the whole song is not automatic and stays.
+  const handMuted = stemMix({ vocals: [[32, 0, 1], [64, 1, 1]], drums: [[0, 0, 2], [256, 0, 3]] });
+  assert.deepEqual(autoMutedStems(handMuted, 7), []);
+  assert.equal(isolationStatusNote(stemMix({}), isolated), 'One stem has an effect: the other stems are muted under it');
+  assert.equal(isolationStatusNote(isolated, stemMix({})), 'Stem mutes lifted: with effects on two stems, set each stem yourself');
+});
+
+test('library folders show their subfolders\' songs, crates keep their order', () => {
+  const song = (hash: string, title: string) =>
+    ({ path: `/m/${title}.flac`, title, content_hash: hash }) as unknown as import('../src/ipc/types.ts').LibraryEntry;
+  const tracks = [song('a', 'Alpha'), song('b', 'Bravo'), song('c', 'Charlie'), song('d', 'Delta')];
+  const lib = {
+    tracks,
+    folders: [
+      { id: 'house', name: 'House', parent: null },
+      { id: 'deep', name: 'Deep', parent: 'house' },
+      { id: 'acid', name: 'acid', parent: null },
+    ],
+    crates: [{ id: 'peak', name: 'Peak', songs: ['c', 'a', 'gone'] }],
+    song_folders: { a: 'house', b: 'deep', c: 'acid' },
+  } as unknown as import('../src/ipc/types.ts').LibrarySnapshot;
+  const titles = (sel: Parameters<typeof tracksInSelection>[1]) => tracksInSelection(lib, sel, tracks).map((t) => t.title);
+
+  assert.deepEqual(titles({ kind: 'all' }), ['Alpha', 'Bravo', 'Charlie', 'Delta']);
+  assert.deepEqual(titles({ kind: 'unfiled' }), ['Delta']);
+  assert.deepEqual(titles({ kind: 'folder', id: 'house' }), ['Alpha', 'Bravo']);
+  assert.deepEqual(titles({ kind: 'folder', id: 'deep' }), ['Bravo']);
+  assert.deepEqual(titles({ kind: 'crate', id: 'peak' }), ['Charlie', 'Alpha'], 'crate order; a missing song is skipped');
+
+  assert.deepEqual(childFolders(lib.folders, null).map((f) => f.name), ['acid', 'House']);
+  assert.deepEqual([...folderAndDescendants(lib.folders, 'house')].sort(), ['deep', 'house']);
+  assert.equal(folderPath(lib.folders, 'deep'), 'House / Deep');
+  assert.deepEqual(Object.fromEntries(folderCounts(lib)), { house: 2, deep: 1, acid: 1 });
+  assert.equal(selectionExists(lib, { kind: 'crate', id: 'gone' }), false);
+  assert.equal(freeName('New folder', ['new folder', 'New folder 2']), 'New folder 3');
+});
+
+test('parseNumberField rejects blank or invalid inputs and dialog filters cover upper/lower extensions', () => {
+  assert.equal(parseNumberField(''), null);
+  assert.equal(parseNumberField('   \t '), null);
+  assert.equal(parseNumberField('abc'), null);
+  assert.equal(parseNumberField('NaN'), null);
+  assert.equal(parseNumberField('Infinity'), null);
+  assert.equal(parseNumberField('128.5'), 128.5);
+  assert.equal(parseNumberField(' 0 '), 0);
+  assert.equal(parseNumberField('-4'), -4);
+
+  assert.deepEqual(FLAC_FILTER.extensions, ['flac', 'FLAC']);
+  assert.deepEqual(SETLIST_FILTER.extensions, ['set', 'SET']);
+  assert.deepEqual(MIX_FILTER.extensions, ['mix', 'MIX']);
+
+  assert.equal(clock(65), '1:05');
+  assert.equal(clock(3661), '1:01:01');
+  assert.equal(bpmLabel(null), '—');
+  assert.equal(bpmLabel(124), '124');
+  assert.equal(bpmLabel(124.5), '124.5');
+  assert.equal(barsLabel(0), 'cut');
+  assert.equal(barsLabel(-16), '4 bars gap');
+  assert.equal(fmtBars(4), '1 bar');
+  assert.equal(formatDuration(null), '--:--');
+  assert.equal(formatDuration(90), '1:30');
+});
+
+test('timeline geometry transforms coordinates, measures curve distance, and evaluates BPM', () => {
+  assert.equal(beatToX(12, 4, 20), 160);
+  assert.equal(xToBeat(160, 4, 20), 12);
+  assert.equal(songZeroBeat({ set_start_beat: 16, track_cue_in_beat: 4 }), 12);
+  assert.equal(fmtBeats(0), '0b');
+  assert.equal(fmtBeats(150.5), '150.5b');
+  assert.equal(fmtBeats(-1.5), '-1.5b');
+
+  const yTop = valToY(10, 100, 1);
+  const yBot = valToY(10, 100, 0);
+  assert.equal(yToNorm(10, 100, yTop), 1);
+  assert.equal(yToNorm(10, 100, yBot), 0);
+
+  const spec = { toNorm: (v: number) => v };
+  const k0 = { time: { beat: 0, sec: 0, sample: 0 }, value: 0, curve: 'Linear' as const, origin: null };
+  const k1 = { time: { beat: 10, sec: 5, sample: 240_000 }, value: 1, curve: 'Linear' as const, origin: null };
+  assert.ok(distToCurve(50, (yTop + yBot) / 2, spec, 10, 100, k0, k1, 0, 10) < 1e-6);
+
+  assert.equal(
+    evalMixBpmAtBeat(
+      {
+        initial_bpm: 120,
+        tempo_mode: 'AutoCrossfade',
+        placements: [],
+        tempo_map: {
+          segments: [
+            { start_beat: 0, end_beat: 8, start_bpm: 120, end_bpm: 128, curve: 'SCurve' },
+            { start_beat: 8, end_beat: null, start_bpm: 128, end_bpm: 128, curve: 'Linear' },
+          ],
+        },
+        automations: [],
+      } as unknown as import('../src/ipc/types.ts').CompiledMix,
+      4,
+    ),
+    124,
+  );
+  assert.equal(
+    evalMixBpmAtBeat(
+      {
+        initial_bpm: 120,
+        tempo_mode: 'AutoCrossfade',
+        placements: [],
+        automations: [
+          {
+            target: 'MasterTempoBpm',
+            keyframes: [
+              { time: { beat: 0, sec: 0, sample: 0 }, value: 120, curve: 'Linear', origin: null },
+              { time: { beat: 8, sec: 4, sample: 192_000 }, value: 128, curve: 'Linear', origin: null },
+            ],
+          },
+        ],
+      } as unknown as import('../src/ipc/types.ts').CompiledMix,
+      4,
+    ),
+    124,
+  );
+});
+
+test('timeline gesture state transitions compute ruler intents, trim bounds, and hit tests cleanly', () => {
+  assert.equal(rulerGridStep(2), 0.25);
+  assert.equal(rulerGridStep(24), 1);
+  assert.equal(rulerGridStep(128), 16);
+
+  // Cycle range hit testing & ruler state transitions
+  assert.equal(hitCycleRange(100, 4, true, 10, 20, 0, 10), 'in');
+  assert.equal(hitCycleRange(200, 4, true, 10, 20, 0, 10), 'out');
+  assert.equal(hitCycleRange(150, 4, true, 10, 20, 0, 10), 'body');
+  assert.equal(hitCycleRange(150, 20, true, 10, 20, 0, 10), null);
+
+  const pressStart = { mode: 'press' as const, anchorBeat: 8, x0: 80 };
+  const pressMoved = stepRulerDrag(pressStart, {
+    x: 120,
+    rawBeat: 12,
+    snappedBeat: 12,
+    step: 1,
+    totalBeats: 128,
+    inBeat: null,
+    outBeat: null,
+    snapShift: (b) => b,
+  });
+  assert.deepEqual(pressMoved.nextDrag, { mode: 'inout', anchorBeat: 8 });
+  assert.deepEqual(pressMoved.intent, { kind: 'setInOut', inBeat: 8, outBeat: 12 });
+  assert.deepEqual(finishRulerDrag(pressStart, 8, false, false), { kind: 'seek', beat: 8 });
+  assert.deepEqual(finishRulerDrag(pressMoved.nextDrag, 12, true, false), { kind: 'setLoopTrue' });
+
+  const placement = {
+    id: 1,
+    track_id: 'song',
+    deck: 'A',
+    set_start_beat: 16,
+    track_cue_in_beat: 4,
+    duration_beats: 32,
+    target_bpm: null,
+    pitch_mode: 'KeyLock' as const,
+    sync_mode: 'Beatmatched' as const,
+    gain_trim_db: 0,
+    origin: null,
+  };
+  assert.equal(placementHitAt(200, 50, [placement], ['A', 'B'], 100, 0, 10)?.id, 1);
+  assert.equal(placementHitAt(200, 2, [placement], ['A', 'B'], 100, 0, 10), null);
+
+  const trimmedRight = stepTrimDrag(
+    {
+      placement,
+      side: 'right',
+      startBeat: 16,
+      cueInBeat: 4,
+      durationBeats: 32,
+      minFullBeat: 12,
+      maxFullBeat: 60,
+      startX: 480,
+      hasDragged: false,
+      combineSeam: null,
+    },
+    520,
+    52,
+    64,
+    0,
+  );
+  assert.equal(trimmedRight?.durationBeats, 36);
+
+  const looped = stepLoopRegionDrag(
+    { placement, anchorBeat: 24, startBeat: 24, endBeat: 24 },
+    10,
+  );
+  assert.deepEqual({ startBeat: looped.startBeat, endBeat: looped.endBeat }, { startBeat: 16, endBeat: 24 });
+});
+
+test('visibleKeyframeRange culls off-screen keyframes while keeping connecting neighbors', () => {
+  const kfs = [0, 10, 25, 32, 40, 64, 96, 128].map((beat) => ({
+    time: { beat, seconds: beat * 0.5, sample: Math.round(beat * 24000) },
+    value: 1,
+    curve: 'Linear' as const,
+    connected_to_next: true,
+    origin: null,
+  }));
+  assert.deepEqual(visibleKeyframeRange([], 0, 100), { start: 0, end: 0 });
+  assert.deepEqual(visibleKeyframeRange(kfs, 30, 50), { start: 2, end: 6 });
+  assert.deepEqual(visibleKeyframeRange(kfs, 0, 10), { start: 0, end: 3 });
+  assert.deepEqual(visibleKeyframeRange(kfs, 90, 200), { start: 5, end: 8 });
+});
+
+test('buildLibraryPathIndex resolves main and stem paths in O(1)', () => {
+  const entries = [
+    {
+      path: '/music/Artist - Track.flac',
+      title: 'Track',
+      artist: 'Artist',
+      bpm: 126,
+      key: '8A',
+      duration_sec: 180,
+      first_downbeat_sec: 0,
+      integrated_lufs: -12,
+      status: 'Ready' as const,
+      error: null,
+      added_at_ms: 0,
+      content_hash: 'abc',
+      stem_status: 'Ready' as const,
+      stem_error: null,
+      stem_files: { vocals: '/cache/stems/abc/vocals.flac' },
+      stem_progress: null,
+      stem_stage: null,
+      stem_provider: null,
+    },
+  ];
+  const index = buildLibraryPathIndex(entries);
+  const mainLabel = formatDeckClipLabel({
+    trackId: 't1',
+    asset: { path: '/music/Artist - Track.flac' } as never,
+    libraryIndex: index,
+  });
+  assert.equal(mainLabel.displayName, 'Track - Artist');
+  assert.equal(mainLabel.keyLabel, '8A');
+
+  const stemLabel = formatDeckClipLabel({
+    trackId: 't1_vocals',
+    asset: { path: '/cache/stems/abc/vocals.flac' } as never,
+    libraryIndex: index,
+  });
+  assert.equal(stemLabel.displayName, 'Track (Vocals) - Artist');
 });

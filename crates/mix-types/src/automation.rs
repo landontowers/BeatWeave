@@ -96,14 +96,7 @@ pub struct Keyframe {
 
 impl Keyframe {
     pub fn connected(time: TimelineTime, value: f64, curve: CurveType, origin: Option<AstOrigin>) -> Self {
-        Self {
-            time,
-            value,
-            curve,
-            origin,
-            connect_prev: true,
-            connect_next: true,
-        }
+        Self { time, value, curve, origin, connect_prev: true, connect_next: true }
     }
 }
 
@@ -116,18 +109,12 @@ pub struct AutomationTrack {
 
 impl AutomationTrack {
     pub fn new(target: ParamTarget, default_value: f64) -> Self {
-        Self {
-            target,
-            default_value,
-            keyframes: Vec::new(),
-        }
+        Self { target, default_value, keyframes: Vec::new() }
     }
 
     /// Whether segment `(keyframes[idx], keyframes[idx + 1])` is connected by a curve.
     pub fn is_connected_segment(&self, idx: usize) -> bool {
-        idx + 1 < self.keyframes.len()
-            && self.keyframes[idx].connect_next
-            && self.keyframes[idx + 1].connect_prev
+        idx + 1 < self.keyframes.len() && self.keyframes[idx].connect_next && self.keyframes[idx + 1].connect_prev
     }
 
     /// Whether `sample` lies inside any connected effect region or equals a keyframe sample.
@@ -169,20 +156,13 @@ impl AutomationTrack {
             return last.value;
         }
 
-        let idx = self
-            .keyframes
-            .partition_point(|k| k.time.sample <= sample)
-            .saturating_sub(1);
+        let idx = self.keyframes.partition_point(|k| k.time.sample <= sample).saturating_sub(1);
         let k0 = &self.keyframes[idx];
         if sample == k0.time.sample {
             return k0.value;
         }
         if !self.is_connected_segment(idx) {
-            return if self.target.is_contained_effect() {
-                self.default_value
-            } else {
-                k0.value
-            };
+            return if self.target.is_contained_effect() { self.default_value } else { k0.value };
         }
         let k1 = &self.keyframes[idx + 1];
 
@@ -205,31 +185,11 @@ mod tests {
     #[test]
     fn evaluates_linear_and_scurve_keyframes() {
         let tm = TempoMap::constant(120.0); // 24000 samples per beat at 48kHz
-        let mut track = AutomationTrack::new(
-            ParamTarget::DeckFader {
-                deck: "A".into(),
-            },
-            1.0,
-        );
+        let mut track = AutomationTrack::new(ParamTarget::DeckFader { deck: "A".into() }, 1.0);
         track.keyframes = vec![
-            Keyframe::connected(
-                TimelineTime::from_beat(0.0, &tm, 48_000),
-                0.5,
-                CurveType::Linear,
-                None,
-            ),
-            Keyframe::connected(
-                TimelineTime::from_beat(2.0, &tm, 48_000),
-                1.0,
-                CurveType::SCurve,
-                None,
-            ),
-            Keyframe::connected(
-                TimelineTime::from_beat(4.0, &tm, 48_000),
-                0.0,
-                CurveType::Linear,
-                None,
-            ),
+            Keyframe::connected(TimelineTime::from_beat(0.0, &tm, 48_000), 0.5, CurveType::Linear, None),
+            Keyframe::connected(TimelineTime::from_beat(2.0, &tm, 48_000), 1.0, CurveType::SCurve, None),
+            Keyframe::connected(TimelineTime::from_beat(4.0, &tm, 48_000), 0.0, CurveType::Linear, None),
         ];
 
         assert!((track.evaluate_at_sample(0) - 0.5).abs() < 1e-9);
@@ -245,12 +205,9 @@ mod tests {
         let points = |values: &[(f64, f64)]| -> Vec<Keyframe> {
             values
                 .iter()
-                .map(|&(beat, value)| Keyframe::connected(
-                    TimelineTime::from_beat(beat, &tm, 48_000),
-                    value,
-                    CurveType::Linear,
-                    None,
-                ))
+                .map(|&(beat, value)| {
+                    Keyframe::connected(TimelineTime::from_beat(beat, &tm, 48_000), value, CurveType::Linear, None)
+                })
                 .collect()
         };
 
@@ -265,10 +222,7 @@ mod tests {
         assert!(!fader.spans_sample(95_999) && !fader.spans_sample(192_001));
 
         // A lone point has no extent.
-        let mut send = AutomationTrack::new(
-            ParamTarget::DeckSend { deck: "A".into(), bus: "echo".into() },
-            0.0,
-        );
+        let mut send = AutomationTrack::new(ParamTarget::DeckSend { deck: "A".into(), bus: "echo".into() }, 0.0);
         send.keyframes = points(&[(2.0, 0.5)]);
         assert_eq!(send.evaluate_at_sample(48_000), 0.5);
         assert_eq!(send.evaluate_at_sample(48_001), 0.0);
@@ -316,33 +270,17 @@ mod tests {
     #[test]
     fn duplicate_timestamps_and_shaped_segments() {
         let tm = TempoMap::constant(120.0); // 24000 samples / beat at 48kHz
-        let mut track = AutomationTrack::new(
-            ParamTarget::DeckSend {
-                deck: "A".into(),
-                bus: "reverb".into(),
-            },
-            0.0,
-        );
+        let mut track = AutomationTrack::new(ParamTarget::DeckSend { deck: "A".into(), bus: "reverb".into() }, 0.0);
         // Step-like instant jump at beat 2 followed by exponential fade back to 0 at beat 4
         track.keyframes = vec![
-            Keyframe::connected(
-                TimelineTime::from_beat(2.0, &tm, 48_000),
-                0.2,
-                CurveType::Linear,
-                None,
-            ),
+            Keyframe::connected(TimelineTime::from_beat(2.0, &tm, 48_000), 0.2, CurveType::Linear, None),
             Keyframe::connected(
                 TimelineTime::from_beat(2.0, &tm, 48_000),
                 1.0,
                 CurveType::Exponential { tension: 2.0 },
                 None,
             ),
-            Keyframe::connected(
-                TimelineTime::from_beat(4.0, &tm, 48_000),
-                0.0,
-                CurveType::Linear,
-                None,
-            ),
+            Keyframe::connected(TimelineTime::from_beat(4.0, &tm, 48_000), 0.0, CurveType::Linear, None),
         ];
 
         // First keyframe value applies at exact start sample; after beat 2, second keyframe governs
@@ -364,13 +302,8 @@ mod tests {
             connect_prev,
             connect_next,
         };
-        let mut track = AutomationTrack::new(
-            ParamTarget::DeckEq {
-                deck: "A".into(),
-                band: crate::ir::EqBand::Low,
-            },
-            1.0,
-        );
+        let mut track =
+            AutomationTrack::new(ParamTarget::DeckEq { deck: "A".into(), band: crate::ir::EqBand::Low }, 1.0);
         // Region 1: 2b..4b (1 -> 0), isolated point at 6b (0.3), Region 2: 8b..10b (0 -> 0.5)
         track.keyframes = vec![
             pt(2.0, 1.0, false, true),

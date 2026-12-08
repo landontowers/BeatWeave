@@ -12,7 +12,7 @@ on:
         default: '0.1.0-alpha.1'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -22,7 +22,7 @@ jobs:
         include:
           - platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            args: '--bundles deb,appimage'
+            args: '--bundles deb,rpm,appimage'
             os_name: linux
           - platform: macos-latest
             target: universal-apple-darwin
@@ -32,7 +32,7 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux system prerequisites
         if: matrix.os_name == 'linux'
@@ -46,61 +46,76 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             libxdo-dev \
-            patchelf
+            patchelf \
+            cmake
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.os_name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
       - name: Install UI dependencies & run checks
         run: |
           npm --prefix ui ci
           npm --prefix ui run check
           npm --prefix ui test
+          npm --prefix ui run build
 
-      - name: Run Rust workspace tests (Linux)
-        if: matrix.os_name == 'linux'
-        run: cargo test --workspace
+      # mix-tauri embeds ui/dist at compile time, so the UI is built above first.
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
 
       - name: Build Tauri bundle
         working-directory: crates/mix-tauri
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
         run: ../../ui/node_modules/.bin/tauri build ${{ matrix.args }}
 
       - name: Upload bundle artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: djmixscripter-${{ matrix.os_name }}
           path: |
             target/**/release/bundle/dmg/*.dmg
-            target/**/release/bundle/macos/*.app.tar.gz
+            target/**/release/bundle/macos/*.app
             target/**/release/bundle/deb/*.deb
+            target/**/release/bundle/rpm/*.rpm
             target/**/release/bundle/appimage/*.AppImage
           if-no-files-found: warn
 
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist-artifacts
+
+      - name: Generate SHA-256 checksums
+        run: |
+          (cd dist-artifacts && find . -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+
       - name: Publish GitHub Release assets
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
           files: |
-            target/**/release/bundle/dmg/*.dmg
-            target/**/release/bundle/deb/*.deb
-            target/**/release/bundle/appimage/*.AppImage
+            dist-artifacts/**/dmg/*.dmg
+            dist-artifacts/**/deb/*.deb
+            dist-artifacts/**/rpm/*.rpm
+            dist-artifacts/**/appimage/*.AppImage
+            dist-artifacts/SHA256SUMS.txt

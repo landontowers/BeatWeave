@@ -71,8 +71,8 @@ impl Biquad {
     #[inline]
     fn process(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        self.z1 = crate::flush_denormal(self.b1 * x - self.a1 * y + self.z2);
+        self.z2 = crate::flush_denormal(self.b2 * x - self.a2 * y);
         y
     }
 
@@ -227,9 +227,7 @@ mod tests {
             block.right[i] = s;
         }
         eq.process(&mut block);
-        let peak = block.left[2048..]
-            .iter()
-            .fold(0.0_f64, |m, &x| m.max(x.abs()));
+        let peak = block.left[2048..].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
         assert!(peak < 0.01, "50 Hz should be killed, got peak {peak}");
     }
 

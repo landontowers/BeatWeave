@@ -1,7 +1,10 @@
 # DjMixScripter v2 — Transitions, Setlists & Live Playback
 
-> **Status:** Proposed design (not started). Decisions made and still open are in
-> [§11](#11-decisions-and-open-questions).
+> **Status:** In progress on the `v2` branch. The formats, the transition store, the setlist
+> model, the offline setlist compiler, v1 import, and the setlist and transition-editing GUI are
+> built ([§12](#12-implementation-status)), and a first cut of live playback: the set plays on the
+> setlist screen and takes edits ahead of the playhead. The live queue, hold and recording come
+> next. Decisions made and still open are in [§11](#11-decisions-and-open-questions).
 > **Scope:** The move from editing a whole set as one timeline to editing **transitions** between
 > two songs, saving them to the **library**, arranging them in a **setlist**, and **playing the
 > setlist live** while it is being rearranged.
@@ -60,7 +63,8 @@ song B (to)                               [ entry ··· overlap ··· ]──�
 - **`exit`**: the beat on A's grid where the transition starts (`t = 0`).
 - **`entry`**: the beat on B's grid that plays at `t = 0`. It can be negative, to start B before
   its first downbeat, just like v1's `cue_in`.
-- **`length` (`L`)**: how many beats the songs overlap. At `t`, A plays its beat `exit + t` and
+- **`length` (`L`)**: how many beats the songs overlap. Negative is a gap: A stops at `t = L`,
+  before B comes in at `t = 0`. At `t`, A plays its beat `exit + t` and
   B plays its beat `entry + t`. Both are beatmatched to the playing tempo, as v1's
   `Beatmatched` placements are, so their beats advance together.
 - **Effects** on every lane are timed on `t`, not on a song's grid or on set time. That makes
@@ -132,24 +136,57 @@ playback never stops (§5.4).
   each `.mix` file's `track` declaration. In v2 a song has one grid, stored in the library, used
   by every transition and setlist.
 
-A sketch of the file format, for illustration only. It reuses the v1 DSL's lexer, parser and
-statement forms, so the compiler and `song_edit` keep working:
+The file format (`<id>.trans`, one file per transition) reuses the v1 DSL's lexer and parser,
+and its effect lines are written exactly as in a `.mix` song block. Every effect time is `t`,
+beats from the start of the transition:
 
 ```text
-transition "Nasty into Winny: bass swap" {
-  id = "tr_7f3a…"  revision = 3
-  from "Kungs - Nasty.flac"     hash = "9f2c…" { exit = 256b  bpm = 129.00 downbeat = 0.013s }
-  to   "Fred again - Winny.flac" hash = "41ab…" { entry = -4b bpm = 140.00 downbeat = 1.292s }
+transition "Nasty into Winny" {
+  id = "tr_7f3a0c51d2e8"
+  revision = 3
+  default = true       # this pair's default variant
+  exit = 256b          # A's beat at t = 0
+  entry = -4b          # B's beat at t = 0
   length = 32b
-  tempo  = hold until 24b, s_curve to 1 at 32b
-  fx { riser_style = 1  echo_time = 0.75b }
-
-  lane from { ramp eq.low from 100% at 15b to 0% at 17b   ramp fader from 100% at 24b to 0% at 32b }
-  lane to   { ramp eq.low from 0% at 15b to 100% at 17b   ramp riser.mix from 0% at 0b to 100% at 16b }
-  lane to.stem[vocals] { set fader = 0% at 0b   ramp fader from 0% at 24b to 100% at 32b }
-  lane sample "fx/downlifter.flac" at 30b
+  tempo_start = 24b    # the tempo moves from A's body tempo to B's between these t
+  tempo_end = 32b
+  tempo_curve = s_curve
+}
+fx {
+  riser_style = 1      # effect settings for this transition (v1 `set { }` keys)
+}
+from "Kungs - Nasty.flac" {
+  hash = "9f2c…"  bpm = 129.000  downbeat = 0.0130s
+  ramp eq.low from 100% at 15b to 0% at 17b
+  ramp fader from 100% at 24b to 0% at 32b curve s_curve
+}
+to "Fred again - Winny.flac" {
+  hash = "41ab…"  bpm = 140.000  downbeat = 1.2920s
+  ramp eq.low from 0% at 0b to 0% at 15b to 100% at 17b
+}
+stem to vocals {
+  ramp fader from 0% at 24b to 100% at 32b
+}
+clip "Acapella.flac" {
+  hash = "77d0…"  bpm = 128.000  downbeat = 0.2000s
+  start = 8b  cue_in = 32b  duration = 16b    # t where it starts, its own beat there, its length
+  pitch_mode = key_lock
+  ramp fader from 0% at 8b to 100% at 12b
 }
 ```
+
+A **clip** is extra audio the transition plays on a deck of its own: another song or its stems
+(stem effects such as `set stem.drums = 0%` work as in any song block), an acapella, a sample,
+or a file rendered with Combine into file. A clip may start before `t = 0` or run past the
+overlap. A library song is found by `hash`. Any other file is copied on save into
+`<data dir>/transitions/media/<hash>.<ext>`, so the transition does not depend on where the file
+was. The setlist compiler plays clips on decks C, D and on, a deck for each clip that overlaps
+another (`compile::clip_decks`). Clip effects go in the clip's `play` block, on its own grid. A
+clip whose audio is missing is left out with a warning. Making a transition longer or shorter
+moves its clips with the stretch, but keeps each clip's length and its effects in place
+relative to it. A transition's **reach** (`Transition::reach`) is its overlap or gap together
+with its clips; its effects must lie inside it, so A can fade out over a clip that starts well
+before `t = 0`.
 
 ## 4. The Setlist
 
@@ -209,7 +246,28 @@ reasonable first version:
 Phrase detection would improve it later. It is a template applied to the pair, so it is simply a
 transition that has not been saved yet. "Save as transition" turns it into a real one.
 
-### 4.5 Offline rendering stays
+### 4.5 File format
+
+A `.set` file lists the songs in order. `then` names the transition into the next song: a saved
+one by id, or `auto`. With no `then`, the pair's default saved transition is used, else the auto
+transition. Each song keeps a `uid` that survives every edit.
+
+```text
+setlist "Friday warm-up" {
+  master_bpm = 126     # optional: every song plays at this tempo
+  start = 0b           # optional: the first song's starting beat
+}
+fx {
+  riser_style = 2      # optional: set-wide effect settings
+}
+song "Kungs - Nasty.flac" { uid = 1  hash = "9f2c…" }
+then "tr_7f3a0c51d2e8"
+song "Fred again - Winny.flac" { uid = 2  hash = "41ab…"  bpm = 128.000 }
+then auto
+song "salute - Run Away With You.flac" { uid = 3  hash = "c0de…" }
+```
+
+### 4.6 Offline rendering stays
 
 A setlist still renders offline, to FLAC plus a cue sheet, through the same compiler. Exporting a
 setlist as a v1 `.mix` file keeps the v1 editor available for detailed one-off work on a whole set.
@@ -337,15 +395,15 @@ Something will eventually be late: a slow disk, a huge file, or a drop made insi
 
 ### 6.3 Where library data lives
 
-The library index is currently under the cache directory
-(`~/.cache/djmixscripter/library/index.json`). A cache can be cleared, and transitions are
-authored work, so v2 stores transitions, song grid overrides and the library index in the user
-data directory:
+The library index, folders/crates (`organization.json`), transitions, and song grid overrides all
+live in the user data directory (migrated once from legacy cache paths):
 
 - macOS: `~/Library/Application Support/DjMixScripter`
 - Linux: `~/.local/share/djmixscripter`
 
-Analysis results, peaks and stems stay in the cache, since they can be regenerated.
+Analysis results, peaks and stems stay in the cache, since they can be regenerated. Portable
+`.djmix.zip` setlist transfer bundles package the `.set`, referenced songs, transitions, extra
+clips, grid overrides, and optional stems for moving sets across machines.
 
 ### 6.4 Deck pool
 
@@ -374,10 +432,9 @@ Joints never overlap in time (§3.4), so aux decks are reused from one transitio
 
 ## 8. Moving from v1
 
-- v1 `.mix` files keep opening in the v1 editor.
-- **Import to setlist:** a v1 set is converted by taking songs in order of start time. Each
-  overlap between consecutive songs becomes a transition: `exit`, `entry` and `length` come from
-  the overlap, and the effects inside it are rebased onto `t`.
+- **Import to setlist:** a v1 `.mix` set is converted into a `.set` setlist by taking songs in
+  order of start time. Each overlap between consecutive songs becomes a transition: `exit`,
+  `entry` and `length` come from the overlap, and the effects inside it are rebased onto `t`.
 - What has no v2 home is reported, not dropped silently:
   - effects in song bodies, which v2 does not support yet (§11);
   - three songs overlapping at once;
@@ -438,3 +495,115 @@ Joints never overlap in time (§3.4), so aux decks are reused from one transitio
 4. **Master tempo versus song tempo:** is per-song body tempo with normalized transition curves
    the right default, or should v2 start with one master tempo as most live DJ sets do?
 5. **Hardware:** is MIDI controller support part of v2, or later?
+
+## 12. Implementation Status
+
+Built on the `v2` branch:
+
+| Piece | Where | Notes |
+| :--- | :--- | :--- |
+| Transition model and `.trans` format | [transition.rs](../crates/mix-set/src/transition.rs) | Parse, write, self-checks (effects inside `[0, L]`, tempo order). |
+| `TransitionStore` | [store.rs](../crates/mix-set/src/store.rs) | `<data dir>/transitions/<id>.trans`, written atomically. Variants, default per pair (the first saved becomes it; deleting it passes it on), revisions. Unreadable files are reported and skipped. |
+| `Setlist` model and `.set` format | [setlist.rs](../crates/mix-set/src/setlist.rs) | Insert, remove, replace, move a range, move a transition with its two songs, find the run around a joint, pick a joint's variant. Any edit that gives a song a new neighbour resets that joint to "resolve". |
+| Setlist compiler | [compile.rs](../crates/mix-set/src/compile.rs) | Produces a v1 `.mix` script, so the v1 compiler, renderer and DSP play it unchanged. Resolves each joint (picked, then default, then auto), falls back to auto with a warning when a saved transition does not fit, and warns when a transition was saved on a different beat grid. |
+| Library lookup | [set_songs.rs](../crates/mix-engine/src/set_songs.rs) | Finds songs by fingerprint in the library index, then in the analysis cache (whose files are named by fingerprint). Reads the index without changing it. |
+| Song grids | [grids.rs](../crates/mix-set/src/grids.rs) | Library beat-grid overrides in `<data dir>/song_grids.txt`, one per song by fingerprint, used by every setlist in place of the analyser's grid. |
+| v1 import | [import.rs](../crates/mix-set/src/import.rs) | §8: songs by start time, split parts joined back, each overlap saved as a transition with its effects moved onto `t`, tempo ramps carried over, `.mix` grid overrides offered to the library. Whatever has no v2 home is listed. Importing the same mix twice reuses the transitions already saved. |
+| Setlist screen | [SetlistView.svelte](../ui/src/components/SetlistView.svelte), [setlist.svelte.ts](../ui/src/stores/setlist.svelte.ts), [v2.rs](../crates/mix-tauri/src/v2.rs) | §7. Songs, shown by their album art ([art.rs](../crates/mix-engine/src/art.rs): the embedded front cover, else a cover image beside the file, cached as 128 px thumbnails), and joint chips (saved, auto, does not fit); drag to reorder, drag a transition to move it with its songs (Alt: its run); a variant picker per joint; make default, rename, delete; add, replace and remove songs from a library panel; undo and redo; tempo for the whole set; import a v1 mix. **Play set** plays it right there (live playback, below); **Timeline** opens the generated mix in the timeline. |
+| Transition editor | [workspace.rs](../crates/mix-set/src/workspace.rs), [SetlistBar.svelte](../ui/src/components/SetlistBar.svelte) | The v1 timeline on a working two-song mix (the transition plus 8 bars of each song around it). The songs play on decks A and B. Whatever the user puts on decks C and D is read back as the transition's clips: `take_clips` removes them from the mix before the importer reads the songs, and fingerprints files with no `hash`. Combine into file is refused on decks A and B only. Effects sit in each song's block on its own grid, as v1 keeps them. **Save** reads it back through the importer: the overlap gives `exit`, `entry` and `length`, and effects outside it are reported. **Save as variant** forks it, and the joint picks the new variant. Saving an auto transition creates a saved one. **Length** (`resize_workspace`, `Transition::resized`) rebuilds the working mix with the transition made longer or shorter: effect times and the tempo change scale by the new length over the old, and `entry` stays. With the end moving, `exit` stays and A plays on. With the start moving, `exit` moves back by the change and the songs after B move with it. It is refused past either song's audio, before the transition into A ends, past a saved transition out of B, or when the working mix holds something the rebuild would drop. |
+| Live playback | [live.rs](../crates/mix-set/src/live.rs), [prefetch.rs](../crates/mix-engine/src/prefetch.rs), [renderer.rs](../crates/mix-engine/src/renderer.rs), [v2.rs](../crates/mix-tauri/src/v2.rs) | §5, first cut. The set plays on the setlist screen (Space, or ▶ on a song to start there). Each edit made while it plays is checked against the playhead, compiled, and handed to the playing engine, which carries on into the new mix. The screen shows played, playing and next songs, a progress bar and a countdown to the next transition. |
+| CLI | `djmix set …` | `new` builds a setlist from FLAC files. `import` converts a v1 `.mix`. `check` lists songs, joints and warnings. `script` prints the generated `.mix`. `render` exports the `.flac`, the generated `.mix` and a copy of the `.set`; `--joint N` renders one transition with a bar either side. `grid` sets or clears a song's grid. `--data <dir>` picks another library data folder. |
+
+**Checked against v1.** Importing `examples/TechHouseSpotifyMix.mix` gives 55 songs and 54
+transitions, and 53 of the transitions play as saved. The one that does not fit overlaps a
+looped ending, and the import notes report that loop. After that first joint, every song lands
+at the same place as in v1, apart from a constant shift, with the same cues and the same tempo
+curve. Rendered across saved transitions, the loudness (RMS over 100 ms windows) matches v1
+within 0.1–0.3 dB on average. Samples differ, because the key-lock stretcher places its frames
+relative to where a render starts.
+
+Interim choices, to revisit:
+
+- **Decks.** Songs alternate between decks A and B, with a `deck_count` of 2. The deck pool in
+  §6.4 is not built yet.
+- **Stem lanes.** A stem lane's `fader` drives that stem's level on its song's own deck
+  (`stem.vocals` and so on). Other parameters on a stem lane are skipped with a warning. Sample
+  and generated-source lanes are not built.
+- **Per-transition `fx`.** At every joint the compiler sets each effect setting that any
+  transition uses, on both of that joint's decks: the transition's own value, else the set-wide
+  value, else the default. `reverb_*` and other bus-wide settings belong in the setlist's `fx`.
+- **Auto transition.** Up to 16 bars, ending on A's last whole bar and limited to half of B. B
+  enters on its first downbeat, with an S-curve fader blend and a 2-beat bass swap halfway. The
+  tempo moves over the whole transition. With less than a bar of room it cuts straight over, with
+  a warning.
+- **Grids.** A song plays on its library grid override, else on its analysed grid. Import offers
+  a `.mix`'s overrides to the library, but never replaces a different existing override without
+  `--replace-grids`. Grid changes do not yet flag the transitions saved on the old grid, beyond a
+  warning when compiling.
+- **Overshoot.** A transition may run up to a bar past either song's last beat, since that only
+  plays silence. v1 mixes do this often, because a song's audio seldom ends on a whole beat.
+- **Output settings.** `sample_rate`, `target_lufs` and `true_peak_ceiling` live in the setlist
+  header.
+
+A gap between two songs is kept as a negative `length`. A file made with Combine into file
+(its path is `combined/combined_….flac`) is not a song: it becomes a clip of the transition it
+plays in (or the nearest one), effects and all. `setlist_fold_renders` does the same for a
+setlist that already lists such files as songs: it reads the setlist's own generated mix back
+in, saves one transition for each pair of songs that had renders between them, and removes the
+renders from the list.
+
+Import limits, reported per mix: effects in song bodies (including an effect that starts in a
+transition and runs on into the body), loops and jumps inside a song, three songs at once,
+presets (`use preset`), and effects outside every song.
+Per-track `lufs` overrides in a `.mix` are not carried over.
+
+GUI limits for now:
+
+- The transition editor shows stem lanes as the stem levels (`stem.vocals`) of each song's own
+  deck, and saves them that way.
+- Undo on the setlist screen covers setlist edits, not the library: saving or deleting a
+  transition stays done.
+- The setlist screen has no timeline overview of the derived set yet.
+
+**Live playback, as built.** §5.3 listed four problems; they were solved more simply than planned:
+
+1. **Absolute set time.** An edit is refused when it would move anything that has started or
+   comes next (`check_live_edit`). So the song positions up to the playhead never change, and
+   compiling from a playhead anchor is not needed. Zones, from the playhead: *started* is
+   anything beginning within 2 beats, which covers the output buffer and the time an edit takes
+   to arrive. Started songs keep their place, cue and tempo. *Armed* is any song starting within
+   the lock margin (the longer of 16 beats and 8 s). It keeps its place and tempo, but the
+   transition into it may still be switched, as long as it then still starts ahead of the
+   2-beat guard (§5.3a). Everything later is free. A started transition cannot change. The
+   setlist screen greys out the controls that would be refused, and the backend refuses them
+   anyway with a message naming the song. That covers setlist edits, undo and redo, making a
+   transition the pair default, and deleting one.
+2. **Unstable placement ids.** When a new mix arrives, the engine keeps each playing placement
+   whose audio is unchanged, matching by content (track, start, cue, gain, pitch and sync
+   modes, beat grid) rather than by id, and files it under its new id. A placement's length may
+   change, because a playing song ends wherever its transition out now says.
+3. **Tempo-map comparison.** Playing songs are kept when the new tempo map gives the same beat
+   and tempo at the playhead (`tempo_continues`). Later tempo changes are picked up as they
+   come.
+4. **Decoding on the audio thread.** A prefetcher thread decodes the tracks starting within the
+   next 90 s, nearest first, with their stems. The engine takes a track from it when the track
+   starts. If the prefetcher is still decoding that track, the engine waits for it instead of
+   decoding it twice. It also serves the v1 timeline.
+
+Tests: a playing song survives being renumbered, its next song being replaced, its own end
+moving, and a later tempo change; a tempo change at the playhead re-seeks it. Prefetched
+playback renders sample-identical to unprefetched. Setlist edits ahead of the playhead, compiled
+to v1 mixes, leave every playing placement matchable. Through the commands, a playing setlist
+refuses edits to its playing and next songs and publishes the others.
+
+Not built yet:
+
+- **Live GUI (milestone 6):** the queue view, what can follow, hold and extend, and recording.
+- **Hold (§5.4).** If a song is not decoded when it starts, the producer still decodes it
+  inline. With a 90 s lookahead and the lock margin, that only happens after seeking straight
+  to a song.
+- **Memory.** Samples are still `f64`, and the engine keeps up to 8 tracks.
+- **Transition editing during a set.** **Edit** is disabled while the set plays, because the
+  editor loads its working mix into the same engine.
+- **Effect-only changes.** A switched transition's effects take over at once. Effects of a
+  started transition stay as they were, because the lock refuses that change.

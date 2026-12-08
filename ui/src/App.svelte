@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { open, save } from '@tauri-apps/plugin-dialog';
   import { backendIpc } from './ipc/client';
   import { projectStore } from './stores/project.svelte';
+  import { selectionStore } from './stores/selection.svelte';
+  import { transportStore } from './stores/transport.svelte';
   import {
     DOCK_DEFAULT_WIDTH,
     DOCK_MAX_WIDTH,
@@ -13,6 +14,12 @@
   import ConsoleDock from './components/ConsoleDock.svelte';
   import TimelineCanvas from './components/TimelineCanvas.svelte';
   import StatusFooter from './components/StatusFooter.svelte';
+  import SetlistView from './components/SetlistView.svelte';
+  import SetlistBar from './components/SetlistBar.svelte';
+  import TutorialLayer from './components/TutorialLayer.svelte';
+  import { setlistStore } from './stores/setlist.svelte';
+  import { libraryStore } from './stores/library.svelte';
+  import { applyFxSettingsSchema } from './lib/manipSpecs';
 
   let topBarRef = $state<ReturnType<typeof TopTransportBar> | null>(null);
 
@@ -51,38 +58,57 @@
     e.stopPropagation();
   }
 
-  async function handleNewShortcut() {
-    const selected = await save({
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-      defaultPath: 'new_set.mix',
-    });
-    if (typeof selected === 'string') {
-      await projectStore.newProject(selected);
-    }
-  }
-
-  async function handleOpenShortcut() {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: 'Mix Script', extensions: ['mix'] }],
-    });
-    if (typeof selected === 'string') {
-      await projectStore.openProject(selected);
+  /** Keys on the setlist screen: its own undo and redo, and Esc to cancel a replace. */
+  function handleSetlistKeyDown(e: KeyboardEvent) {
+    const t = e.target as HTMLElement | null;
+    const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (e.key === 'Escape' && setlistStore.replacingUid !== null) {
+      setlistStore.replacingUid = null;
+    } else if (!typing && mod && (key === 'y' || (key === 'z' && e.shiftKey))) {
+      e.preventDefault();
+      void setlistStore.redo();
+    } else if (!typing && mod && key === 'z') {
+      e.preventDefault();
+      void setlistStore.undo();
+    } else if (!typing && e.key === ' ' && !mod && setlistStore.setlist && !setlistStore.setlist.error) {
+      if (t?.tagName === 'BUTTON') return;
+      e.preventDefault();
+      void (setlistStore.live && transportStore.isPlaying ? setlistStore.pause() : setlistStore.playOrResume());
     }
   }
 
   function handleKeyDown(e: KeyboardEvent) {
     uiStore.altHeld = e.altKey;
     uiStore.ctrlHeld = e.ctrlKey || e.metaKey;
+    if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const t = e.target as HTMLElement | null;
+      const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+      if (!typing) {
+        e.preventDefault();
+        uiStore.setTutorialMode(!uiStore.tutorialMode);
+        return;
+      }
+    }
+    // Ctrl+1, 2, 3: the setlist, the transition being edited, the whole set.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && ['1', '2', '3'].includes(e.key)) {
+      e.preventDefault();
+      void setlistStore.show(e.key === '1' ? 'setlist' : e.key === '2' ? 'transition' : 'set');
+      return;
+    }
+    if (setlistStore.view === 'setlist') {
+      handleSetlistKeyDown(e);
+      return;
+    }
 
     if (e.key === 'Escape') {
       // Cancels the most specific thing first; with nothing else to cancel, it deselects the
       // selected effect so clicks go back to selecting and moving songs.
       let cancelled = uiStore.canvasDragActive;
       uiStore.triggerCancelDrag();
-      if (projectStore.loopSelectMode || projectStore.loopRegion) {
-        projectStore.loopSelectMode = false;
-        projectStore.loopRegion = null;
+      if (selectionStore.loopSelectMode || selectionStore.loopRegion) {
+        selectionStore.setLoopSelectMode(false);
         cancelled = true;
       }
       if (uiStore.selectedKeyframe) {
@@ -99,8 +125,8 @@
       if (!cancelled && !typing && !popoverOpen) {
         if (projectStore.activeManipulation !== 'all') {
           projectStore.deselectEffect();
-        } else if (projectStore.selectedPlacementIds.length > 0) {
-          projectStore.clearPlacementSelection();
+        } else if (selectionStore.selectedPlacementIds.length > 0) {
+          selectionStore.clearPlacementSelection();
         }
       }
       return;
@@ -125,19 +151,19 @@
     if (mod && !e.shiftKey && !e.altKey && !inTextInput && projectStore.snapshot) {
       // Leave text the user has selected (in the script view, say) to the system clipboard.
       const textSelected = (window.getSelection()?.toString() ?? '') !== '';
-      if (keyLower === 'c' && !textSelected && projectStore.selectedPlacementIds.length > 0) {
+      if (keyLower === 'c' && !textSelected && selectionStore.selectedPlacementIds.length > 0) {
         e.preventDefault();
         void projectStore.copySelectedPlacements();
         return;
       }
-      if (keyLower === 'x' && !textSelected && projectStore.selectedPlacementIds.length > 0) {
+      if (keyLower === 'x' && !textSelected && selectionStore.selectedPlacementIds.length > 0) {
         e.preventDefault();
         void projectStore.cutSelectedPlacements();
         return;
       }
-      if (keyLower === 'v' && projectStore.clipboard.length > 0) {
+      if (keyLower === 'v' && selectionStore.clipboard.length > 0) {
         e.preventDefault();
-        void projectStore.pasteClipboard(uiStore.snapBeat(projectStore.cursorBeat));
+        void projectStore.pasteClipboard(uiStore.snapBeat(transportStore.cursorBeat));
         return;
       }
     }
@@ -155,46 +181,39 @@
       void projectStore.redo();
       return;
     }
-    if (mod && keyLower === 'n') {
-      e.preventDefault();
-      void handleNewShortcut();
-      return;
-    }
-    if (mod && keyLower === 'o') {
-      e.preventDefault();
-      void handleOpenShortcut();
-      return;
-    }
+    if (inTextInput) return;
+
     if (mod && keyLower === 'e') {
       e.preventDefault();
       topBarRef?.toggleExportPopover();
       return;
     }
 
-    if (inTextInput) return;
-
     if (e.code === 'Space') {
+      if (target?.tagName === 'BUTTON' || target?.tagName === 'SUMMARY' || target?.getAttribute('role') === 'button') {
+        return;
+      }
       e.preventDefault();
       if (e.shiftKey) {
-        void projectStore.stop();
+        void transportStore.stop();
       } else {
-        void projectStore.togglePlayPause();
+        void transportStore.togglePlayPause();
       }
     } else if (e.key === 'Home') {
       e.preventDefault();
-      void projectStore.skipToMixStart();
+      void transportStore.skipToMixStart();
     } else if (e.key === 'End') {
       e.preventDefault();
-      void projectStore.skipToMixEnd();
+      void transportStore.skipToMixEnd();
     } else if (e.key === '[' || e.key === 'PageUp') {
       e.preventDefault();
-      void projectStore.skipPrevSong();
+      void transportStore.skipPrevSong();
     } else if (e.key === ']' || e.key === 'PageDown') {
       e.preventDefault();
-      void projectStore.skipNextSong();
+      void transportStore.skipNextSong();
     } else if (keyLower === 'l') {
       e.preventDefault();
-      projectStore.loopRange = !projectStore.loopRange;
+      transportStore.toggleLoop();
     } else if (keyLower === 'f') {
       e.preventDefault();
       uiStore.followPlayhead = !uiStore.followPlayhead;
@@ -206,17 +225,17 @@
       uiStore.zoomToFit();
     } else if (keyLower === 'i') {
       e.preventDefault();
-      projectStore.setInPointAtCursor();
+      transportStore.setInPointAtCursor();
     } else if (keyLower === 'o') {
       e.preventDefault();
-      projectStore.setOutPointAtCursor();
+      transportStore.setOutPointAtCursor();
     } else if (e.key === '0') {
-      void projectStore.toggleSoloDeck(null);
+      void transportStore.toggleSoloDeck(null);
     } else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
       const idx = Number(e.key) - 1;
       const deck = projectStore.snapshot?.compiled.decks[idx];
       if (deck) {
-        void projectStore.toggleSoloDeck(deck);
+        void transportStore.toggleSoloDeck(deck);
       }
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
       if (uiStore.selectedKeyframe) {
@@ -224,9 +243,9 @@
         const origin = uiStore.selectedKeyframe.origin;
         uiStore.selectedKeyframe = null;
         void projectStore.patchAst({ kind: 'DeleteKeyframe', origin });
-      } else if (projectStore.selectedPlacementIds.length > 0) {
+      } else if (selectionStore.selectedPlacementIds.length > 0) {
         e.preventDefault();
-        void projectStore.removePlacements([...projectStore.selectedPlacementIds]);
+        void projectStore.removePlacements([...selectionStore.selectedPlacementIds]);
       }
     }
   }
@@ -245,13 +264,23 @@
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
-    void projectStore.openLastProject();
-    void projectStore.initLibrary();
+    void libraryStore.init({
+      onUpdated: (snap) => void projectStore.relinkMissingTracks(snap),
+      onStatus: (message) => (projectStore.statusMessage = message),
+      onError: (message) => (projectStore.error = message),
+    });
+    void setlistStore.init();
+    void backendIpc
+      .getFxSettings()
+      .then(applyFxSettingsSchema)
+      .catch(() => {
+        // Running outside Tauri WebView
+      });
 
     let unlisten: (() => void) | undefined;
     backendIpc
       .onProjectUpdated((snap) => {
-        projectStore.snapshot = snap;
+        void projectStore.adoptSnapshot(snap);
       })
       .then((fn) => {
         unlisten = fn;
@@ -265,13 +294,17 @@
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleWindowBlur);
       unlisten?.();
-      projectStore.disposeLibraryListener();
+      libraryStore.disposeListener();
     };
   });
 </script>
 
 <div class="app-shell">
   <TopTransportBar bind:this={topBarRef} />
+  {#if setlistStore.view === 'setlist'}
+    <SetlistView />
+  {:else}
+  <SetlistBar />
   <div class="workspace">
     <ConsoleDock />
     {#if !uiStore.dockCollapsed}
@@ -300,8 +333,10 @@
     {/if}
     <TimelineCanvas />
   </div>
+  {/if}
   <StatusFooter />
 </div>
+<TutorialLayer />
 
 <style>
   .app-shell {

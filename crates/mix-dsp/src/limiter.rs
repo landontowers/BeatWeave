@@ -32,10 +32,6 @@ impl TruePeakLimiter {
         }
     }
 
-    pub fn set_ceiling_db(&mut self, ceiling_dbtp: f64) {
-        self.ceiling_lin = db_to_lin(ceiling_dbtp);
-    }
-
     pub fn latency_samples(&self) -> usize {
         self.delay_l.len()
     }
@@ -51,9 +47,9 @@ impl TruePeakLimiter {
             let peak = tp_l.max(tp_r);
 
             if peak > self.envelope {
-                self.envelope = peak + self.attack_coeff * (self.envelope - peak);
+                self.envelope = crate::flush_denormal(peak + self.attack_coeff * (self.envelope - peak));
             } else {
-                self.envelope = peak + self.release_coeff * (self.envelope - peak);
+                self.envelope = crate::flush_denormal(peak + self.release_coeff * (self.envelope - peak));
             }
 
             let gain = if self.envelope > self.ceiling_lin && self.envelope > 1e-12 {
@@ -128,15 +124,8 @@ mod tests {
         }
         limiter.process(&mut block);
 
-        let max_out = block
-            .left
-            .iter()
-            .chain(block.right.iter())
-            .fold(0.0_f64, |m, &x| m.max(x.abs()));
-        assert!(
-            max_out <= ceiling + 1e-9,
-            "limiter exceeded ceiling: {max_out} > {ceiling}"
-        );
+        let max_out = block.left.iter().chain(block.right.iter()).fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(max_out <= ceiling + 1e-9, "limiter exceeded ceiling: {max_out} > {ceiling}");
     }
 
     #[test]

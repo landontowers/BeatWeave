@@ -1,6 +1,6 @@
 # DJ Set Mixing Scripter — GUI Architecture & Design Document
 
-> **Status:** Detailed Design (Post-Backend MVP)  
+> **Status:** v1 GUI Reference (superseded in parts by [V2_DESIGN.md](V2_DESIGN.md); v2 adds `v2.rs`, `SetlistView`, `setlistStore`, `transportStore`, `selectionStore`, and `.djmix.zip` bundle export/import)  
 > **Scope:** Tauri v2 desktop host (`mix-tauri`), Svelte 5 + TypeScript frontend (`ui/`), Canvas 2D waveform/automation timeline, bidirectional `.mix` DSL sync, and transition auditioning workflows.  
 > **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [BACKEND_DESIGN.md](BACKEND_DESIGN.md)
 
@@ -53,7 +53,7 @@ The planned `notify` watcher, CodeMirror pane and template popovers below are no
 
 | Command | Payload | Returns | Purpose |
 | :--- | :--- | :--- | :--- |
-| `open_project` | `{ path: string }` | `ProjectSnapshotDto` | Loads `.mix`, analyzes/caches FLACs, compiles IR, starts file watcher. |
+| `open_project` | `{ path: string }` | `ProjectSnapshotDto` | Loads `.mix`, analyzes/caches FLACs, compiles IR. |
 | `update_script_text` | `{ text: string, save: boolean }` | `ProjectSnapshotDto` | Re-parses & compiles edited `.mix` text; optionally writes to disk. |
 | `apply_ast_patch` | `{ patch: AstPatchDto }` | `ProjectSnapshotDto` | Patches a keyframe/span/template arg in `.mix` (`UpdateKeyframe`, `DeleteKeyframe`, `DeleteStatements`, `ReplaceSpan`, `UnrollTemplate`), compiles, and saves only if it compiled. |
 | `add_effect_keyframe` | `{ deck: string, beat: number, path: string, value: string }` | `ProjectSnapshotDto` | Adds a `set <path> = <value>` keyframe at mix `beat`. It joins the owning song on `deck`, timed on the song's grid (see BACKEND_DESIGN §5.4); with no song there it is a deck-wide statement; `tempo` is always mix-wide. |
@@ -70,21 +70,19 @@ The planned `notify` watcher, CodeMirror pane and template popovers below are no
 | `remove_song_placement` / `set_placement_pitch_mode` | `{ placement_id, … }` | `ProjectSnapshotDto` | Deletes a song with its effects / changes only its `pitch_mode`. |
 | `unroll_template` | `{ call_id: number }` | `ProjectSnapshotDto` | Expands `apply template(...)` into explicit `ramp` statements in `.mix`. |
 | `analyze_track` | `{ path: string }` | `TrackAsset` | Runs `AnalysisCache::load_or_analyze` for a newly dropped FLAC file. |
-| `get_waveform_peaks` | `{ track_id: string, start_sample: number, end_sample: number, buckets: number }` | `PeakBucket[]` | Returns downsampled min/max/RMS buckets for the visible viewport. |
+| `get_waveform_peaks` | `{ track_id: string, start_sample: number, end_sample: number, buckets: number }` | `Uint8Array` (RGBA texels) | Returns downsampled RGBA8 peak texels (`low`, `midHigh`, `envelope`, `rms`). |
 | `play_range` | `{ start_sec: number, end_sec?: number, loop_range: boolean, options: RenderOptionsDto }` | `void` | Starts/restarts non-blocking `cpal` preview playback. |
 | `pause_playback` | `{}` | `void` | Pauses active preview playback. |
 | `seek_playback` | `{ sec: number }` | `void` | Seeks preview playhead (re-renders slice or jumps within buffer). |
 | `stop_playback` | `{}` | `void` | Stops playback and resets cursor to loop/range start. |
 | `set_debug_flags` | `{ click_track: boolean, solo_deck?: string }` | `void` | Updates live audition debug flags. |
-| `render_bundle` | `{ name: string, from_sec?: number, to_sec?: number, options: RenderOptionsDto, export_cue: boolean, export_json: boolean, export_txt: boolean }` | `{ job_id: string, export_dir: string }` | Renders full mix or slice into `exports/<name>/` (`.flac` + `.mix` + metadata). |
+| `render_bundle` | `{ name: string, from_sec?: number, to_sec?: number, options: RenderOptionsDto, export_cue: boolean }` | `string` (`export_dir`) | Renders full mix or slice into `exports/<name>/` (`.flac` + optional `.cue`/tracklists). |
 | `cancel_job` | `{ job_id: string }` | `void` | Cancels an in-progress FLAC render job. |
 
-Also implemented: `new_project`, `open_last_project`, `set_deck_count`, `add_song_to_deck`
+Also implemented: `set_deck_count`, `add_song_to_deck`
 (writes the track path relative to the script when it can), `set_track_bpm`, `set_tempo_mode`,
-`set_echo_time`, `set_fx_default`, `clear_analysis_cache`, `beat_to_seconds` and `get_cursor`
-(the UI polls the cursor instead of a Channel). Not built yet: `unroll_template` as its own
-command (it is reachable as an `apply_ast_patch`), `analyze_track`, `seek_playback`,
-`set_debug_flags` and `cancel_job`.
+`set_fx_default`, `clear_analysis_cache`, `beat_to_seconds`, `cancel_export`, and `get_cursor`
+(the UI polls the cursor instead of a Channel), plus all `v2.rs` setlist/transition/bundle commands. Not built yet: `unroll_template` as its own command (reachable via `apply_ast_patch`), `analyze_track`, `seek_playback`, `set_debug_flags`.
 
 ### 3.2 Events & Channels (Backend → Frontend)
 

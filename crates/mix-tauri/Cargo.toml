@@ -2,6 +2,7 @@
 name = "mix-tauri"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [build-dependencies]
@@ -12,8 +13,22 @@ mix-types = { path = "../mix-types" }
 mix-analysis = { path = "../mix-analysis" }
 mix-stems = { path = "../mix-stems" }
 mix-dsl = { path = "../mix-dsl" }
+mix-library = { path = "../mix-library" }
 mix-engine = { path = "../mix-engine" }
+mix-set = { path = "../mix-set" }
+mix-app = { path = "../mix-app" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[features]
+# Serve the UI built into the binary from ui/dist. Without it the window loads the Vite dev server
+# at localhost:1420 instead, and stays white when none is running. On by default so a plain
+# `cargo build`/`cargo run` makes a working app; the dev loop turns it off (see the README).
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+tempfile.workspace = true

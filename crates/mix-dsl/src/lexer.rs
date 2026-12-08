@@ -36,6 +36,40 @@ pub struct Token {
     pub span: Span,
 }
 
+/// `s` written as a string literal the lexer reads back unchanged: `\\`, `"`, newline, carriage
+/// return and tab are escaped, and any other control character becomes a space. Nothing in it can
+/// end the line, so it is safe in a `#` comment too.
+pub fn quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    out.push_str(&escape_str(s));
+    out.push('"');
+    out
+}
+
+/// The inside of [`quote_str`]'s literal, without the quotes.
+pub fn escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `s` on one line: line breaks and other control characters become spaces. For text written
+/// into a `#` comment, a CUE sheet or a tracklist line.
+pub fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
     let bytes = src.as_bytes();
     let mut i = 0;
@@ -124,7 +158,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         let ch = src[i + 1..].chars().next().unwrap();
-                        val.push(ch);
+                        val.push(match ch {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            other => other,
+                        });
                         i += 1 + ch.len_utf8();
                     } else if bytes[i] == b'"' {
                         i += 1;
@@ -137,21 +176,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
                     }
                 }
                 if !closed {
-                    return Err(DslError::Lex {
-                        pos: start,
-                        msg: "unterminated string literal".into(),
-                    });
+                    return Err(DslError::Lex { pos: start, msg: "unterminated string literal".into() });
                 }
-                tokens.push(Token {
-                    kind: TokenKind::StringLit(val),
-                    span: Span { start, end: i },
-                });
+                tokens.push(Token { kind: TokenKind::StringLit(val), span: Span { start, end: i } });
             }
             c if c.is_ascii_digit() => {
                 // Could be a number (124.0) or mm:ss.sss timecode (03:10.000s)
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b':')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b':') {
                     i += 1;
                 }
                 let raw = &src[start..i];
@@ -160,51 +191,32 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, DslError> {
                     if i < bytes.len() && bytes[i] == b's' {
                         i += 1;
                     }
-                    let secs = parse_mmss(raw).ok_or_else(|| DslError::Lex {
-                        pos: start,
-                        msg: format!("invalid timecode '{raw}'"),
-                    })?;
-                    tokens.push(Token {
-                        kind: TokenKind::TimecodeSec(secs),
-                        span: Span { start, end: i },
-                    });
+                    let secs = parse_mmss(raw)
+                        .ok_or_else(|| DslError::Lex { pos: start, msg: format!("invalid timecode '{raw}'") })?;
+                    tokens.push(Token { kind: TokenKind::TimecodeSec(secs), span: Span { start, end: i } });
                 } else {
-                    let num: f64 = raw.parse().map_err(|_| DslError::Lex {
-                        pos: start,
-                        msg: format!("invalid number '{raw}'"),
-                    })?;
-                    tokens.push(Token {
-                        kind: TokenKind::Number(num),
-                        span: Span { start, end: i },
-                    });
+                    let num: f64 = raw
+                        .parse()
+                        .ok()
+                        .filter(|n: &f64| n.is_finite())
+                        .ok_or_else(|| DslError::Lex { pos: start, msg: format!("invalid number '{raw}'") })?;
+                    tokens.push(Token { kind: TokenKind::Number(num), span: Span { start, end: i } });
                 }
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                tokens.push(Token {
-                    kind: TokenKind::Ident(src[start..i].to_string()),
-                    span: Span { start, end: i },
-                });
+                tokens.push(Token { kind: TokenKind::Ident(src[start..i].to_string()), span: Span { start, end: i } });
             }
             _ => {
                 let ch = src[start..].chars().next().unwrap();
-                return Err(DslError::Lex {
-                    pos: start,
-                    msg: format!("unexpected character '{ch}'"),
-                });
+                return Err(DslError::Lex { pos: start, msg: format!("unexpected character '{ch}'") });
             }
         }
     }
 
-    tokens.push(Token {
-        kind: TokenKind::Eof,
-        span: Span {
-            start: src.len(),
-            end: src.len(),
-        },
-    });
+    tokens.push(Token { kind: TokenKind::Eof, span: Span { start: src.len(), end: src.len() } });
     Ok(tokens)
 }
 
@@ -237,6 +249,18 @@ mod tests {
     }
 
     #[test]
+    fn quoted_strings_read_back_unchanged_and_stay_on_one_line() {
+        for s in ["plain", "a \"quote\" and a \\ back", "two\nlines\r\tand tab", "bell\u{7}"] {
+            let quoted = quote_str(s);
+            assert!(!quoted.contains('\n') && !quoted.contains('\r'), "{quoted}");
+            let toks = tokenize(&quoted).unwrap();
+            let expected = s.replace('\u{7}', " ");
+            assert!(matches!(toks[0].kind, TokenKind::StringLit(ref v) if *v == expected), "{quoted}");
+        }
+        assert_eq!(one_line("a\nb\rc"), "a b c");
+    }
+
+    #[test]
     fn rejects_unterminated_string_and_bad_char() {
         assert!(tokenize("\"unclosed").is_err());
         assert!(tokenize("@").is_err());
@@ -247,7 +271,9 @@ mod tests {
         let toks = tokenize(r#"set { title = "hi there" } ramp (1 + 2 * 3 - 4 / 2) at 01:02:03.500s"#).unwrap();
         assert!(toks.iter().any(|t| matches!(&t.kind, TokenKind::StringLit(s) if s == "hi there")));
         assert!(toks.iter().any(|t| matches!(t.kind, TokenKind::TimecodeSec(sec) if (sec - 3723.5).abs() < 1e-6)));
-        for expected in [TokenKind::LParen, TokenKind::RParen, TokenKind::Plus, TokenKind::Star, TokenKind::Minus, TokenKind::Slash] {
+        for expected in
+            [TokenKind::LParen, TokenKind::RParen, TokenKind::Plus, TokenKind::Star, TokenKind::Minus, TokenKind::Slash]
+        {
             assert!(toks.iter().any(|t| t.kind == expected), "missing {expected:?}");
         }
         assert!(tokenize("01:02:03:04s").is_err());
@@ -256,8 +282,9 @@ mod tests {
     #[test]
     fn preserves_utf8_characters_in_string_literals() {
         let toks = tokenize(r#"track t1 "../Angèle - What You Want (Café).flac" {}"#).unwrap();
-        assert!(toks.iter().any(
-            |t| matches!(&t.kind, TokenKind::StringLit(s) if s == "../Angèle - What You Want (Café).flac")
-        ));
+        assert!(
+            toks.iter()
+                .any(|t| matches!(&t.kind, TokenKind::StringLit(s) if s == "../Angèle - What You Want (Café).flac"))
+        );
     }
 }

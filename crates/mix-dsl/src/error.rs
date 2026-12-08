@@ -6,18 +6,10 @@ pub enum DslError {
     Lex { pos: usize, msg: String },
 
     #[error("parse error at bytes {start}..{end}: {msg}")]
-    Parse {
-        start: usize,
-        end: usize,
-        msg: String,
-    },
+    Parse { start: usize, end: usize, msg: String },
 
     #[error("compile error at bytes {start}..{end}: {msg}")]
-    Compile {
-        start: usize,
-        end: usize,
-        msg: String,
-    },
+    Compile { start: usize, end: usize, msg: String },
 
     #[error("patch error: {0}")]
     Patch(String),

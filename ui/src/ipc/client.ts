@@ -3,33 +3,159 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AstPatchPayload,
   BeatPosition,
+  BundleExported,
+  BundleImported,
   CopiedSong,
+  FxSettingSchema,
   LibrarySnapshot,
-  PeakBucket,
+  LibraryImported,
+  LibraryOrganized,
+  LibraryProgress,
+  OrganizeAction,
+  PeakTexels,
   PlaybackCursor,
   ProjectSnapshot,
   RenderOptions,
+  SetlistEdit,
+  SetlistImported,
+  SetlistView,
+  StemKind,
+  TransitionSaved,
+  RendersFolded,
+  SetlistExported,
 } from './types';
 
+/** The error an export ends with when {@link backendIpc.cancelExport} stops it. */
+export const EXPORT_CANCELLED = 'the export was cancelled';
+
 export const backendIpc = {
+  // v2: setlists and saved transitions
+
+  setlistNew(path: string, name: string): Promise<SetlistView> {
+    return invoke('setlist_new', { path, name });
+  },
+
+  setlistOpen(path: string): Promise<SetlistView> {
+    return invoke('setlist_open', { path });
+  },
+
+  /** Imports a v1 mix as a new setlist, saving its transitions to the library. */
+  setlistImport(mixPath: string, setlistPath: string): Promise<SetlistImported> {
+    return invoke('setlist_import', { mixPath, setlistPath });
+  },
+
+  /** The open setlist, else the last one opened. */
+  setlistCurrent(): Promise<SetlistView | null> {
+    return invoke('setlist_current');
+  },
+
+  setlistEdit(edit: SetlistEdit): Promise<SetlistView> {
+    return invoke('setlist_edit', { edit });
+  },
+
+  setlistUndo(): Promise<SetlistView> {
+    return invoke('setlist_undo');
+  },
+
+  setlistRedo(): Promise<SetlistView> {
+    return invoke('setlist_redo');
+  },
+
+  /** A song's album art as a small JPEG data URL, or null when it has none. */
+  songArt(hash: string, path: string): Promise<string | null> {
+    return invoke('song_art', { hash, path });
+  },
+
+  /** The song's art at cover size, for the Now Playing card. */
+  songCover(hash: string, path: string): Promise<string | null> {
+    return invoke('song_cover', { hash, path });
+  },
+
+  /** Writes the setlist's generated mix; returns its path for `openProject`. */
+  setlistPreview(): Promise<string> {
+    return invoke('setlist_preview');
+  },
+
+  /** Opens transition `joint` (0 = first song into the second) as a working mix; returns its path. */
+  transitionEdit(joint: number): Promise<string> {
+    return invoke('transition_edit', { joint });
+  },
+
+  /** Saves the transition being edited, over itself or (with a name) as a new variant. */
+  transitionSave(variantName: string | null): Promise<TransitionSaved> {
+    return invoke('transition_save', { variantName });
+  },
+
+  /** Turns the setlist's rendered songs into clips of the transitions around them (one undo step). */
+  setlistFoldRenders(): Promise<RendersFolded> {
+    return invoke('setlist_fold_renders');
+  },
+
+  /** Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with `cueSheet`. */
+  setlistExport(name: string, cueSheet: boolean): Promise<SetlistExported> {
+    return invoke('setlist_export', { name, cueSheet });
+  },
+
+  /** Packages the open setlist and all its audio, transitions, clips, grids, and optional stems into `.djmix.zip`. */
+  setlistExportBundle(destPath: string, includeStems = false): Promise<BundleExported> {
+    return invoke('setlist_export_bundle', { destPath, includeStems });
+  },
+
+  /** Unpacks a `.djmix.zip` bundle into `destDir`, restores everything, adds songs to library, and opens the setlist. */
+  setlistImportBundle(bundlePath: string, destDir: string): Promise<BundleImported> {
+    return invoke('setlist_import_bundle', { bundlePath, destDir });
+  },
+
+  /** Stops the export that is rendering (setlist or mix); it then fails with {@link EXPORT_CANCELLED}. */
+  cancelExport(): Promise<void> {
+    return invoke('cancel_export');
+  },
+
+  /** The mix export's progress (`renderBundle`), 0 to 1. */
+  onRenderProgress(cb: (fraction: number) => void): Promise<UnlistenFn> {
+    return listen<number>('render-progress', (e) => cb(e.payload));
+  },
+
+  /** The export's progress, 0 to 1. */
+  onSetlistExportProgress(cb: (fraction: number) => void): Promise<UnlistenFn> {
+    return listen<number>('setlist-export-progress', (e) => cb(e.payload));
+  },
+
+  /** Shows a file or folder in Finder (or the system's file manager). */
+  revealPath(path: string): Promise<void> {
+    return invoke('reveal_path', { path });
+  },
+
+  transitionResize(script: string, length: number, keepEnd: boolean): Promise<string> {
+    return invoke('transition_resize', { script, length, keepEnd });
+  },
+
+  transitionCancel(): Promise<void> {
+    return invoke('transition_cancel');
+  },
+
+  transitionSetDefault(id: string): Promise<SetlistView> {
+    return invoke('transition_set_default', { id });
+  },
+
+  transitionRename(id: string, name: string): Promise<SetlistView> {
+    return invoke('transition_rename', { id, name });
+  },
+
+  transitionDelete(id: string): Promise<SetlistView> {
+    return invoke('transition_delete', { id });
+  },
+
   openProject(path: string): Promise<ProjectSnapshot> {
     return invoke('open_project', { path });
-  },
-
-  newProject(path: string): Promise<ProjectSnapshot> {
-    return invoke('new_project', { path });
-  },
-
-  openLastProject(): Promise<ProjectSnapshot | null> {
-    return invoke('open_last_project');
   },
 
   setDeckCount(count: number): Promise<ProjectSnapshot> {
     return invoke('set_deck_count', { count });
   },
 
-  setEchoTime(beats: number): Promise<ProjectSnapshot> {
-    return invoke('set_echo_time', { beats });
+  getFxSettings(): Promise<FxSettingSchema[]> {
+    return invoke('get_fx_settings');
   },
 
   setFxDefault(key: string, value: number): Promise<ProjectSnapshot> {
@@ -126,6 +252,18 @@ export const backendIpc = {
     return invoke('combine_split_placements', { leftId, rightId });
   },
 
+  combineSplitChains(chains: number[][]): Promise<ProjectSnapshot> {
+    return invoke('combine_split_chains', { chains });
+  },
+
+  setClipStemMute(placementId: number, stem: StemKind, mute: boolean): Promise<ProjectSnapshot> {
+    return invoke('set_clip_stem_mute', { placementId, stem, mute });
+  },
+
+  toggleClipStemSolo(placementId: number, stem: StemKind): Promise<ProjectSnapshot> {
+    return invoke('toggle_clip_stem_solo', { placementId, stem });
+  },
+
   /** Renders songs, as they sound with their effects, into one new file that replaces them. */
   bouncePlacements(placementIds: number[]): Promise<ProjectSnapshot> {
     return invoke('bounce_placements', { placementIds });
@@ -191,18 +329,20 @@ export const backendIpc = {
     return invoke('apply_ast_patch', { patch });
   },
 
-  getWaveformPeaks(
+  async getWaveformPeaks(
     trackId: string,
     startSample: number,
     endSample: number,
     buckets: number,
-  ): Promise<PeakBucket[]> {
-    return invoke('get_waveform_peaks', {
+  ): Promise<PeakTexels> {
+    // Raw bytes, 4 per bucket (see `PeakTexels`): an ArrayBuffer from Tauri, a plain array from a mock.
+    const raw = await invoke<ArrayBuffer | number[]>('get_waveform_peaks', {
       trackId,
       startSample,
       endSample,
       buckets,
     });
+    return raw instanceof ArrayBuffer ? new Uint8Array(raw) : Uint8Array.from(raw);
   },
 
   playRange(
@@ -210,8 +350,10 @@ export const backendIpc = {
     endSec: number | null,
     loopRange: boolean,
     options: RenderOptions,
+    /** Where a loop goes back to, when playback starts partway through it. */
+    loopStartSec: number | null = null,
   ): Promise<void> {
-    return invoke('play_range', { startSec, endSec, loopRange, options });
+    return invoke('play_range', { startSec, endSec, loopRange, loopStartSec, options });
   },
 
   pausePlayback(paused: boolean): Promise<void> {
@@ -234,8 +376,13 @@ export const backendIpc = {
     return invoke('get_library');
   },
 
-  importLibraryPaths(paths: string[]): Promise<LibrarySnapshot> {
-    return invoke('import_library_paths', { paths });
+  /** Imports files and folders into library folder `folder` (the top level when null). */
+  importLibraryPaths(paths: string[], folder: string | null = null): Promise<LibraryImported> {
+    return invoke('import_library_paths', { paths, folder });
+  },
+
+  libraryOrganize(action: OrganizeAction): Promise<LibraryOrganized> {
+    return invoke('library_organize', { action });
   },
 
   removeLibraryTrack(path: string): Promise<LibrarySnapshot> {
@@ -280,5 +427,9 @@ export const backendIpc = {
 
   onLibraryUpdated(cb: (snap: LibrarySnapshot) => void): Promise<UnlistenFn> {
     return listen<LibrarySnapshot>('library-updated', (e) => cb(e.payload));
+  },
+
+  onLibraryProgress(cb: (progress: LibraryProgress) => void): Promise<UnlistenFn> {
+    return listen<LibraryProgress>('library-progress', (e) => cb(e.payload));
   },
 };

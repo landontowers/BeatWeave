@@ -1,7 +1,8 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mix_types::MixError;
 use rubato::{
-    Resampler, SincFixedIn, SincFixedOut, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
+    Resampler, SincFixedIn, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 
 /// Vinyl-style variable-speed stereo resampler (pitch shifts proportionally with tempo).
@@ -20,23 +21,14 @@ impl VinylResampler {
             oversampling_factor: 128,
             window: WindowFunction::BlackmanHarris2,
         };
-        let inner = SincFixedOut::<f64>::new(
-            initial_ratio.clamp(0.25, 4.0),
-            4.0,
-            params,
-            output_block_size,
-            2,
-        )
-        .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
+        let inner = SincFixedOut::<f64>::new(initial_ratio.clamp(0.25, 4.0), 4.0, params, output_block_size, 2)
+            .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
 
         let max_in = inner.input_frames_max();
         Ok(Self {
             inner,
             scratch_in: [Vec::with_capacity(max_in), Vec::with_capacity(max_in)],
-            scratch_out: [
-                vec![0.0; output_block_size],
-                vec![0.0; output_block_size],
-            ],
+            scratch_out: [vec![0.0; output_block_size], vec![0.0; output_block_size]],
         })
     }
 
@@ -83,21 +75,23 @@ impl VinylResampler {
 }
 
 /// Fixed-ratio stereo sample-rate converter for a stream of blocks, e.g. from a mix's sample rate
-/// to the audio device's. Each call converts one block of up to `chunk_size` frames; a shorter
-/// final block is zero-padded.
+/// to the audio device's. Input of any length is queued and converted in whole chunks of
+/// `chunk_size` frames; frames short of a chunk wait for the next call, so a short block (the
+/// last one before a loop wraps) never has silence inserted after it (`AUD-15`). Call
+/// [`Self::flush`] at the real end of the stream to convert what is left.
 pub struct StreamResampler {
     inner: SincFixedIn<f64>,
     chunk_size: usize,
-    input: [Vec<f64>; 2],
+    /// Input frames not yet converted (fewer than `chunk_size` between calls).
+    pending: [Vec<f64>; 2],
+    chunk_out: [Vec<f64>; 2],
     output: [Vec<f64>; 2],
 }
 
 impl StreamResampler {
     pub fn new(src_rate: u32, dst_rate: u32, chunk_size: usize) -> Result<Self, MixError> {
         if src_rate == 0 || dst_rate == 0 || chunk_size == 0 {
-            return Err(MixError::DspInit(
-                "stream resampler needs non-zero rates and chunk size".into(),
-            ));
+            return Err(MixError::DspInit("stream resampler needs non-zero rates and chunk size".into()));
         }
         let params = SincInterpolationParameters {
             sinc_len: 128,
@@ -106,35 +100,71 @@ impl StreamResampler {
             oversampling_factor: 128,
             window: WindowFunction::BlackmanHarris2,
         };
-        let inner = SincFixedIn::<f64>::new(
-            dst_rate as f64 / src_rate as f64,
-            1.0,
-            params,
-            chunk_size,
-            2,
-        )
-        .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
+        let inner = SincFixedIn::<f64>::new(dst_rate as f64 / src_rate as f64, 1.0, params, chunk_size, 2)
+            .map_err(|e| MixError::DspInit(format!("rubato init failed: {e}")))?;
         let out_max = inner.output_frames_max();
         Ok(Self {
             inner,
             chunk_size,
-            input: [vec![0.0; chunk_size], vec![0.0; chunk_size]],
-            output: [vec![0.0; out_max], vec![0.0; out_max]],
+            pending: [Vec::with_capacity(2 * chunk_size), Vec::with_capacity(2 * chunk_size)],
+            chunk_out: [vec![0.0; out_max], vec![0.0; out_max]],
+            output: [Vec::with_capacity(2 * out_max), Vec::with_capacity(2 * out_max)],
         })
     }
 
-    /// Converts one block, returning the resampled `(left, right)` frames.
+    /// Maximum number of output frames one [`Self::process`] call of up to `chunk_size` input
+    /// frames (or one [`Self::flush`]) can emit.
+    pub fn max_output_frames(&self) -> usize {
+        self.chunk_out[0].len()
+    }
+
+    /// Queues one block and converts every whole chunk queued, returning the resampled
+    /// `(left, right)` frames (none when less than a chunk is queued).
     pub fn process(&mut self, left: &[f64], right: &[f64]) -> Result<(&[f64], &[f64]), MixError> {
-        let n = left.len().min(right.len()).min(self.chunk_size);
-        for (buf, src) in self.input.iter_mut().zip([left, right]) {
-            buf[..n].copy_from_slice(&src[..n]);
-            buf[n..].fill(0.0);
+        let n = left.len().min(right.len());
+        self.output[0].clear();
+        self.output[1].clear();
+        self.pending[0].extend_from_slice(&left[..n]);
+        self.pending[1].extend_from_slice(&right[..n]);
+        let mut start = 0;
+        while self.pending[0].len() - start >= self.chunk_size {
+            let end = start + self.chunk_size;
+            let (_, written) = self
+                .inner
+                .process_into_buffer(
+                    &[&self.pending[0][start..end], &self.pending[1][start..end]],
+                    &mut self.chunk_out,
+                    None,
+                )
+                .map_err(|e| MixError::DspProcess(format!("rubato process error: {e}")))?;
+            self.output[0].extend_from_slice(&self.chunk_out[0][..written]);
+            self.output[1].extend_from_slice(&self.chunk_out[1][..written]);
+            start = end;
         }
-        let (_, written) = self
-            .inner
-            .process_into_buffer(&self.input, &mut self.output, None)
-            .map_err(|e| MixError::DspProcess(format!("rubato process error: {e}")))?;
-        Ok((&self.output[0][..written], &self.output[1][..written]))
+        self.pending[0].drain(..start);
+        self.pending[1].drain(..start);
+        Ok((&self.output[0], &self.output[1]))
+    }
+
+    /// Converts the frames still queued (zero-padded to a chunk): only at the end of a stream.
+    pub fn flush(&mut self) -> Result<(&[f64], &[f64]), MixError> {
+        self.output[0].clear();
+        self.output[1].clear();
+        if !self.pending[0].is_empty() {
+            let (_, written) = self
+                .inner
+                .process_partial_into_buffer(
+                    Some(&[&self.pending[0][..], &self.pending[1][..]]),
+                    &mut self.chunk_out,
+                    None,
+                )
+                .map_err(|e| MixError::DspProcess(format!("rubato partial process error: {e}")))?;
+            self.output[0].extend_from_slice(&self.chunk_out[0][..written]);
+            self.output[1].extend_from_slice(&self.chunk_out[1][..written]);
+            self.pending[0].clear();
+            self.pending[1].clear();
+        }
+        Ok((&self.output[0], &self.output[1]))
     }
 }
 
@@ -145,10 +175,31 @@ pub fn resample_stereo(
     left: &[f64],
     right: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>), MixError> {
+    resample_stereo_inner(src_rate, dst_rate, left, right, None, |v| v, |v| v)
+}
+
+/// Converts a stereo `f32` buffer from `src_rate` to `dst_rate`, aborting early if `cancel` is set.
+pub fn resample_stereo_f32_cancellable(
+    src_rate: u32,
+    dst_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<f32>, Vec<f32>), MixError> {
+    resample_stereo_inner(src_rate, dst_rate, left, right, cancel, f64::from, |v| v as f32)
+}
+
+fn resample_stereo_inner<T: Copy>(
+    src_rate: u32,
+    dst_rate: u32,
+    left: &[T],
+    right: &[T],
+    cancel: Option<&AtomicBool>,
+    to_f64: impl Fn(T) -> f64,
+    from_f64: impl Fn(f64) -> T,
+) -> Result<(Vec<T>, Vec<T>), MixError> {
     if left.len() != right.len() {
-        return Err(MixError::DspProcess(
-            "left and right channel lengths must match for resampling".into(),
-        ));
+        return Err(MixError::DspProcess("left and right channel lengths must match for resampling".into()));
     }
     if src_rate == dst_rate || left.is_empty() {
         return Ok((left.to_vec(), right.to_vec()));
@@ -176,14 +227,17 @@ pub fn resample_stereo(
     let mut pos = 0_usize;
 
     while out_l.len() < expected_out {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(MixError::DspProcess("resampling cancelled".into()));
+        }
         let need = resampler.input_frames_next();
         in_buf[0].clear();
         in_buf[1].clear();
 
         let avail = left.len().saturating_sub(pos);
         let take = avail.min(need);
-        in_buf[0].extend_from_slice(&left[pos..pos + take]);
-        in_buf[1].extend_from_slice(&right[pos..pos + take]);
+        in_buf[0].extend(left[pos..pos + take].iter().copied().map(&to_f64));
+        in_buf[1].extend(right[pos..pos + take].iter().copied().map(&to_f64));
         if take < need {
             in_buf[0].resize(need, 0.0);
             in_buf[1].resize(need, 0.0);
@@ -194,8 +248,8 @@ pub fn resample_stereo(
             .process_into_buffer(&in_buf, &mut out_buf, None)
             .map_err(|e| MixError::DspProcess(format!("rubato src process failed: {e}")))?;
 
-        out_l.extend_from_slice(&out_buf[0][..got]);
-        out_r.extend_from_slice(&out_buf[1][..got]);
+        out_l.extend(out_buf[0][..got].iter().copied().map(&from_f64));
+        out_r.extend(out_buf[1][..got].iter().copied().map(&from_f64));
     }
 
     out_l.truncate(expected_out);
@@ -216,8 +270,7 @@ mod tests {
         let in_r = vec![-0.25; need];
         let mut out_l = vec![0.0; 512];
         let mut out_r = vec![0.0; 512];
-        r.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
-            .expect("process");
+        r.process_block(&in_l, &in_r, &mut out_l, &mut out_r).expect("process");
         let delay = r.output_delay();
         assert!(delay > 0 && delay < 256, "unexpected output_delay {delay}");
         r.set_resample_ratio(0.95).expect("set ratio");
@@ -241,9 +294,7 @@ mod tests {
         assert_eq!(out_r.len(), dst_sr as usize);
 
         // Verify 1 kHz tone amplitude is preserved in steady-state middle
-        let peak = out_l[4000..44_000]
-            .iter()
-            .fold(0.0_f64, |m, &x| m.max(x.abs()));
+        let peak = out_l[4000..44_000].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
         assert!((peak - 0.5).abs() < 0.02, "expected ~0.5 peak, got {peak}");
     }
 }
@@ -276,11 +327,54 @@ mod stream_tests {
     }
 
     #[test]
-    fn stream_resampler_pads_short_final_block() {
+    fn stream_resampler_flushes_a_short_final_block() {
         let mut rs = StreamResampler::new(48_000, 44_100, 256).unwrap();
-        let (l, r) = rs.process(&[0.5; 100], &[0.5; 100]).unwrap();
+        let (l, _) = rs.process(&[0.5; 100], &[0.5; 100]).unwrap();
+        assert!(l.is_empty(), "less than a chunk waits for more input");
+        let (l, r) = rs.flush().unwrap();
         assert_eq!(l.len(), r.len());
         assert!(!l.is_empty() && l.len() <= 256);
     }
-}
 
+    /// A short block (the last before a loop wraps) is followed by the next block's audio with
+    /// no inserted silence: feeding a sine in uneven blocks gives exactly the output of feeding
+    /// it in whole chunks (`AUD-15`).
+    #[test]
+    fn short_blocks_insert_no_silence() {
+        let (src, dst, chunk) = (44_100_u32, 48_000_u32, 512_usize);
+        let total = chunk * 60;
+        let sine: Vec<f64> =
+            (0..total).map(|i| 0.5 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / src as f64).sin()).collect();
+        let run = |sizes: &mut dyn Iterator<Item = usize>| -> Vec<f64> {
+            let mut rs = StreamResampler::new(src, dst, chunk).unwrap();
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < total {
+                let n = sizes.next().unwrap().min(total - at);
+                let max = rs.max_output_frames();
+                let (l, _) = rs.process(&sine[at..at + n], &sine[at..at + n]).unwrap();
+                assert!(l.len() <= max);
+                out.extend_from_slice(l);
+                at += n;
+            }
+            out
+        };
+        let whole = run(&mut std::iter::repeat(chunk));
+        // Loop-like: full blocks, then a short one, then full blocks from the new position.
+        let uneven = run(&mut [512, 512, 300, 512, 512, 7, 512, 212].into_iter().cycle());
+        let common = whole.len().min(uneven.len());
+        assert!(whole.len().abs_diff(uneven.len()) <= 1200, "{} vs {}", whole.len(), uneven.len());
+        let worst = whole[..common].iter().zip(&uneven[..common]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-12, "uneven blocks changed the audio by {worst}");
+
+        // And the steady part has no gap: never more than a few samples near zero in a row.
+        let steady = &uneven[1024..common];
+        let mut run_len = 0;
+        let mut longest = 0;
+        for &s in steady {
+            run_len = if s.abs() < 1e-3 { run_len + 1 } else { 0 };
+            longest = longest.max(run_len);
+        }
+        assert!(longest <= 2, "a run of {longest} near-silent samples");
+    }
+}

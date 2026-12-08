@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use burn::backend::ndarray::NdArray;
-use burn::backend::wgpu::{graphics::AutoGraphicsApi, init_setup, RuntimeOptions, Wgpu};
-use cubecl::config::{autotune::AutotuneConfig, cache::CacheConfig, GlobalConfig};
+use burn::backend::wgpu::{RuntimeOptions, Wgpu, graphics::AutoGraphicsApi, init_setup};
+use cubecl::config::{GlobalConfig, autotune::AutotuneConfig, cache::CacheConfig};
 use demucs_core::listener::{ForwardEvent, ForwardListener};
 use demucs_core::model::metadata::StemId;
 use demucs_core::{Demucs, ModelOptions};
@@ -49,10 +49,7 @@ impl ExecutionProviderKind {
 }
 
 enum LoadedBackend {
-    Gpu {
-        provider: ExecutionProviderKind,
-        model: Demucs<Wgpu>,
-    },
+    Gpu { provider: ExecutionProviderKind, model: Demucs<Wgpu> },
     Cpu(Demucs<NdArray<f32>>),
 }
 
@@ -81,36 +78,35 @@ pub struct StemEngine {
 
 impl StemEngine {
     pub fn new(cache_root: impl Into<PathBuf>) -> Self {
-        Self {
-            cache_root: cache_root.into(),
-            loaded: Mutex::new(None),
+        Self { cache_root: cache_root.into(), loaded: Mutex::new(None) }
+    }
+
+    /// The loaded model. A split that panicked while holding it may have left the model in any
+    /// state, so after a panic the model is dropped and the next split loads a fresh one.
+    fn backend(&self) -> std::sync::MutexGuard<'_, Option<LoadedBackend>> {
+        match self.loaded.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                self.loaded.clear_poison();
+                guard
+            }
         }
     }
 
-    pub fn active_provider(&self) -> Option<ExecutionProviderKind> {
-        self.loaded.lock().ok().and_then(|g| {
-            g.as_ref().map(|b| match b {
-                LoadedBackend::Gpu { provider, .. } => *provider,
-                LoadedBackend::Cpu(_) => ExecutionProviderKind::CpuSimd,
-            })
-        })
-    }
-
-    fn ensure_loaded<F>(&self, on_progress: &mut F) -> Result<()>
+    fn ensure_loaded<F>(&self, mut on_progress: &mut F) -> Result<()>
     where
         F: FnMut(StemSplitProgress),
     {
         {
-            let guard = self
-                .loaded
-                .lock()
-                .map_err(|_| StemsError::Runtime("stem engine lock poisoned".into()))?;
+            let guard = self.backend();
             if guard.is_some() {
                 return Ok(());
             }
         }
 
-        let weights_path = ensure_htdemucs_weights(&self.cache_root, |p| on_progress(p))?;
+        let weights_path = ensure_htdemucs_weights(&self.cache_root, &mut on_progress)?;
         let bytes = std::fs::read(&weights_path)?;
 
         let backend = if std::env::var_os("DJMS_STEMS_FORCE_CPU").is_none() {
@@ -119,57 +115,36 @@ impl StemEngine {
             match Self::init_gpu_backend(&bytes, gpu_kind, on_progress) {
                 Ok(b) => b,
                 Err(_) => {
-                    on_progress(StemSplitProgress::LoadingModel {
-                        provider: ExecutionProviderKind::CpuSimd,
-                    });
+                    on_progress(StemSplitProgress::LoadingModel { provider: ExecutionProviderKind::CpuSimd });
                     Self::init_cpu_backend(&bytes)?
                 }
             }
         } else {
-            on_progress(StemSplitProgress::LoadingModel {
-                provider: ExecutionProviderKind::CpuSimd,
-            });
+            on_progress(StemSplitProgress::LoadingModel { provider: ExecutionProviderKind::CpuSimd });
             Self::init_cpu_backend(&bytes)?
         };
 
-        let mut guard = self
-            .loaded
-            .lock()
-            .map_err(|_| StemsError::Runtime("stem engine lock poisoned".into()))?;
-        *guard = Some(backend);
+        *self.backend() = Some(backend);
         Ok(())
     }
 
-    fn init_gpu_backend<F>(
-        bytes: &[u8],
-        provider: ExecutionProviderKind,
-        on_progress: &mut F,
-    ) -> Result<LoadedBackend>
+    fn init_gpu_backend<F>(bytes: &[u8], provider: ExecutionProviderKind, on_progress: &mut F) -> Result<LoadedBackend>
     where
         F: FnMut(StemSplitProgress),
     {
         let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<LoadedBackend> {
-            let _ = GlobalConfig::set(GlobalConfig {
-                autotune: AutotuneConfig {
-                    cache: CacheConfig::Global,
-                    ..Default::default()
-                },
+            GlobalConfig::set(GlobalConfig {
+                autotune: AutotuneConfig { cache: CacheConfig::Global, ..Default::default() },
                 ..Default::default()
             });
             let device = Default::default();
-            init_setup::<AutoGraphicsApi>(
-                &device,
-                RuntimeOptions {
-                    tasks_max: 128,
-                    ..Default::default()
-                },
-            );
+            init_setup::<AutoGraphicsApi>(&device, RuntimeOptions { tasks_max: 128, ..Default::default() });
             let model = Demucs::<Wgpu>::from_bytes(ModelOptions::FourStem, bytes, device)
                 .map_err(|e| StemsError::Demucs(e.to_string()))?;
 
             let autotune_dir = CacheConfig::Global.root().join("autotune");
-            let has_autotune_cache = autotune_dir.is_dir()
-                && std::fs::read_dir(&autotune_dir).is_ok_and(|mut d| d.next().is_some());
+            let has_autotune_cache =
+                autotune_dir.is_dir() && std::fs::read_dir(&autotune_dir).is_ok_and(|mut d| d.next().is_some());
             if !has_autotune_cache {
                 on_progress(StemSplitProgress::WarmingShaders { provider });
                 pollster::block_on(model.warmup());
@@ -202,50 +177,36 @@ impl StemEngine {
         F: FnMut(StemSplitProgress),
     {
         if left.len() != right.len() || left.is_empty() {
-            return Err(StemsError::InvalidAudio(
-                "input audio is empty or L/R channel lengths differ".into(),
-            ));
+            return Err(StemsError::InvalidAudio("input audio is empty or L/R channel lengths differ".into()));
         }
 
         self.ensure_loaded(&mut on_progress)?;
 
         let expected_len = left.len();
-        let mut guard = self
-            .loaded
-            .lock()
-            .map_err(|_| StemsError::Runtime("stem engine lock poisoned".into()))?;
-        let backend = guard
-            .as_mut()
-            .ok_or_else(|| StemsError::Runtime("stem backend not initialized".into()))?;
+        let mut guard = self.backend();
+        let backend = guard.as_mut().ok_or_else(|| StemsError::Runtime("stem backend not initialized".into()))?;
 
         let (provider, raw_stems) = match backend {
             LoadedBackend::Gpu { provider, model } => {
                 let p = *provider;
-                let mut bridge = ProgressBridge {
-                    provider: p,
-                    on_progress: &mut on_progress,
-                };
-                match pollster::block_on(model.separate_with_listener(
-                    left,
-                    right,
-                    sample_rate,
-                    &mut bridge,
-                )) {
-                    Ok(stems) if stems_are_finite(&stems) => (p, stems),
-                    Ok(_) | Err(_) => {
-                        // Fall back cleanly to CPU SIMD if GPU produced non-finite values or failed.
-                        let weights_path =
-                            ensure_htdemucs_weights(&self.cache_root, |ev| on_progress(ev))?;
+                let mut bridge = ProgressBridge { provider: p, on_progress: &mut on_progress };
+                // A GPU driver can panic mid-split; treat that like any other GPU failure.
+                let gpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pollster::block_on(model.separate_with_listener(left, right, sample_rate, &mut bridge))
+                }));
+                match gpu {
+                    Ok(Ok(stems)) if stems_are_finite(&stems) => (p, stems),
+                    _ => {
+                        // Fall back cleanly to CPU SIMD if GPU produced non-finite values, failed or panicked.
+                        let weights_path = ensure_htdemucs_weights(&self.cache_root, &mut on_progress)?;
                         let bytes = std::fs::read(&weights_path)?;
                         let cpu = Self::init_cpu_backend(&bytes)?;
                         *backend = cpu;
                         let LoadedBackend::Cpu(cpu_model) = backend else {
                             unreachable!();
                         };
-                        let mut cpu_bridge = ProgressBridge {
-                            provider: ExecutionProviderKind::CpuSimd,
-                            on_progress: &mut on_progress,
-                        };
+                        let mut cpu_bridge =
+                            ProgressBridge { provider: ExecutionProviderKind::CpuSimd, on_progress: &mut on_progress };
                         let stems = pollster::block_on(cpu_model.separate_with_listener(
                             left,
                             right,
@@ -258,17 +219,10 @@ impl StemEngine {
                 }
             }
             LoadedBackend::Cpu(model) => {
-                let mut bridge = ProgressBridge {
-                    provider: ExecutionProviderKind::CpuSimd,
-                    on_progress: &mut on_progress,
-                };
-                let stems = pollster::block_on(model.separate_with_listener(
-                    left,
-                    right,
-                    sample_rate,
-                    &mut bridge,
-                ))
-                .map_err(|e| StemsError::Demucs(e.to_string()))?;
+                let mut bridge =
+                    ProgressBridge { provider: ExecutionProviderKind::CpuSimd, on_progress: &mut on_progress };
+                let stems = pollster::block_on(model.separate_with_listener(left, right, sample_rate, &mut bridge))
+                    .map_err(|e| StemsError::Demucs(e.to_string()))?;
                 (ExecutionProviderKind::CpuSimd, stems)
             }
         };
@@ -299,10 +253,7 @@ impl StemEngine {
 
         for (idx, pair) in result.iter().enumerate() {
             if !pair[0].iter().all(|v| v.is_finite()) || !pair[1].iter().all(|v| v.is_finite()) {
-                return Err(StemsError::Runtime(format!(
-                    "non-finite output in {} stem",
-                    StemKind::ALL[idx].as_str()
-                )));
+                return Err(StemsError::Runtime(format!("non-finite output in {} stem", StemKind::ALL[idx].as_str())));
             }
         }
 
@@ -312,9 +263,7 @@ impl StemEngine {
 
 fn stems_are_finite(stems: &[demucs_core::Stem]) -> bool {
     !stems.is_empty()
-        && stems
-            .iter()
-            .all(|s| s.left.iter().all(|v| v.is_finite()) && s.right.iter().all(|v| v.is_finite()))
+        && stems.iter().all(|s| s.left.iter().all(|v| v.is_finite()) && s.right.iter().all(|v| v.is_finite()))
 }
 
 #[cfg(test)]
@@ -325,8 +274,16 @@ mod tests {
     #[test]
     #[ignore = "downloads 84MB weights and tests hardware Vulkan/Metal separation"]
     fn benchmark_htdemucs_wgpu_separation() {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let cache_root = PathBuf::from(home).join(".cache").join("djmixscripter");
+        // Opt-in only: `--include-ignored` alone must stay offline and off the GPU.
+        if std::env::var_os("DJMIX_GPU_TESTS").is_none_or(|v| v != "1") {
+            eprintln!("skipped: set DJMIX_GPU_TESTS=1 to run");
+            return;
+        }
+        // Never the user's cache: creating ~/.cache/djmixscripter switches the macOS app to it.
+        // DJMIX_STEMS_TEST_CACHE keeps the downloaded weights between runs.
+        let cache_root = std::env::var_os("DJMIX_STEMS_TEST_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("djmix-stems-bench"));
         let engine = StemEngine::new(&cache_root);
 
         let sr = 48_000u32;

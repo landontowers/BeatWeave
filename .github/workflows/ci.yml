@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux system prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake libasound2-dev \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libxdo-dev
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      # mix-tauri embeds ui/dist at compile time, so the UI must be built before any cargo step.
+      - name: UI checks, tests and build
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run check
+          npm --prefix ui test
+          npm --prefix ui run build
+
+      - name: Formatting and Clippy
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Tests must never touch the user's library, caches or data. Run them with a throwaway
+      # HOME and fail if anything was written there.
+      - name: Rust tests with a throwaway HOME
+        run: |
+          SANDBOX="$RUNNER_TEMP/home"; mkdir -p "$SANDBOX"
+          CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" HOME="$SANDBOX" \
+            XDG_CACHE_HOME= XDG_DATA_HOME= \
+            cargo test --workspace --locked
+          if [ -n "$(find "$SANDBOX" -mindepth 1 | head -1)" ]; then
+            echo "Tests wrote into HOME:"; find "$SANDBOX"; exit 1
+          fi

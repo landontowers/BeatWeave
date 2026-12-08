@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mix_types::{CompiledMix, ParamTarget, TrackPlacement};
+use mix_types::{CompiledMix, ParamTarget, StemKind, TrackPlacement};
 
 use crate::ast::*;
 use crate::error::DslError;
@@ -78,16 +78,32 @@ pub fn add_effect_keyframe_with_mode(
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
     let edit = if path == "tempo" {
+        for seg in mix.tempo_map.segments() {
+            let Some(end) = seg.end_beat else {
+                continue;
+            };
+            let is_ramp = (seg.start_bpm - seg.end_bpm).abs() > 1e-6;
+            if is_ramp && beat >= seg.start_beat - 0.01 && beat < end + 0.01 {
+                return Err(DslError::Patch(format!(
+                    "cannot add tempo point at beat {}: overlaps tempo ramp ({}..{})",
+                    fmt_beats(beat),
+                    fmt_beats(seg.start_beat),
+                    fmt_beats(end),
+                )));
+            }
+            if !is_ramp && (end - seg.start_beat) <= 0.02 && beat >= seg.start_beat - 0.01 && beat < end + 0.01 {
+                return Err(DslError::Patch(format!(
+                    "cannot add tempo point at beat {}: overlaps existing tempo point at {}",
+                    fmt_beats(beat),
+                    fmt_beats(seg.start_beat),
+                )));
+            }
+        }
         timeline_insert_edit(src, &ast, &[format!("{kw} tempo = {value} at {}", fmt_beats(beat))])
     } else if let Some((placement, play)) = owner_song(mix, &index, deck, beat) {
-        let clamped_beat =
-            beat.clamp(placement.set_start_beat, placement.set_start_beat + placement.duration_beats);
+        let clamped_beat = beat.clamp(placement.set_start_beat, placement.set_start_beat + placement.duration_beats);
         let song_beat = clamped_beat - zero_beat(placement);
-        song_insert_edit(
-            src,
-            play,
-            &[format!("{kw} {path} = {value} at {}", fmt_signed_beats(song_beat))],
-        )
+        song_insert_edit(src, play, &[format!("{kw} {path} = {value} at {}", fmt_signed_beats(song_beat))])
     } else {
         return Err(DslError::Patch(format!(
             "cannot place effect `{path}` on deck {deck} at beat {}: no song on deck there",
@@ -105,22 +121,17 @@ fn format_target(target: &TargetExpr) -> String {
     match target {
         TargetExpr::Tempo => "tempo".into(),
         TargetExpr::Crossfader => "crossfader".into(),
-        TargetExpr::DeckField {
-            deck: ExprOrIdent::Ident(d),
-            path,
-        } => format!("deck[{d}].{}", path.join(".")),
-        TargetExpr::BusField {
-            bus: ExprOrIdent::Ident(b),
-            path,
-        } => format!("bus[{b}].{}", path.join(".")),
+        TargetExpr::DeckField { deck: ExprOrIdent::Ident(d), path } => format!("deck[{d}].{}", path.join(".")),
+        TargetExpr::BusField { bus: ExprOrIdent::Ident(b), path } => format!("bus[{b}].{}", path.join(".")),
         TargetExpr::SongField { path } => path.join("."),
     }
 }
 
 fn set_param_val_at_text(src: &str, sp: &SetParamStmt) -> Result<String, DslError> {
-    let at = sp.at.as_ref().ok_or_else(|| {
-        DslError::Patch("cannot connect statement without an explicit `at` time".into())
-    })?;
+    let at = sp
+        .at
+        .as_ref()
+        .ok_or_else(|| DslError::Patch("cannot connect statement without an explicit `at` time".into()))?;
     Ok(src[sp.value.span.start..at.span.end].to_string())
 }
 
@@ -133,9 +144,8 @@ pub fn insert_ramp_point(
 ) -> Result<String, DslError> {
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
-    let stmt = index.stmts.get(&stmt_id).ok_or_else(|| {
-        DslError::Patch(format!("ramp statement {stmt_id} not found"))
-    })?;
+    let stmt =
+        index.stmts.get(&stmt_id).ok_or_else(|| DslError::Patch(format!("ramp statement {stmt_id} not found")))?;
     let TimelineStmt::Ramp(ramp) = &stmt.node else {
         return Err(DslError::Patch(format!("statement {stmt_id} is not a `ramp`")));
     };
@@ -144,9 +154,7 @@ pub fn insert_ramp_point(
     } else if let Some(leg) = ramp.legs.iter().find(|l| l.to_val.id == after_node_id) {
         leg_end(leg)
     } else {
-        return Err(DslError::Patch(format!(
-            "keyframe node {after_node_id} not found inside ramp {stmt_id}"
-        )));
+        return Err(DslError::Patch(format!("keyframe node {after_node_id} not found inside ramp {stmt_id}")));
     };
     apply_edits(src, vec![Edit::insert(insert_at, format!(" to {val_at_time}"))])
 }
@@ -167,45 +175,21 @@ pub fn delete_keyframe(src: &str, origin: &mix_types::AstOrigin) -> Result<Strin
             origin.stmt_id
         ))
     })?;
-    if let TimelineStmt::Ramp(ramp) = &stmt.node {
-        if ramp.legs.len() >= 2 {
-            if origin.node_id == ramp.from_val.id {
-                let mut edits = vec![Edit::replace(
-                    Span {
-                        start: ramp.from_val.span.start,
-                        end: ramp.legs[0].to_val.span.start,
-                    },
-                    "",
-                )];
-                if let Some(c) = &ramp.legs[0].curve {
-                    edits.push(Edit::replace(
-                        Span {
-                            start: ramp.legs[0].to_at.span.end,
-                            end: c.span.end,
-                        },
-                        "",
-                    ));
-                }
-                return apply_edits(src, edits);
+    if let TimelineStmt::Ramp(ramp) = &stmt.node
+        && ramp.legs.len() >= 2
+    {
+        if origin.node_id == ramp.from_val.id {
+            let mut edits =
+                vec![Edit::replace(Span { start: ramp.from_val.span.start, end: ramp.legs[0].to_val.span.start }, "")];
+            if let Some(c) = &ramp.legs[0].curve {
+                edits.push(Edit::replace(Span { start: ramp.legs[0].to_at.span.end, end: c.span.end }, ""));
             }
-            if let Some(idx) = ramp.legs.iter().position(|l| l.to_val.id == origin.node_id) {
-                let prev_end = if idx == 0 {
-                    ramp.from_at.span.end
-                } else {
-                    leg_end(&ramp.legs[idx - 1])
-                };
-                let this_end = leg_end(&ramp.legs[idx]);
-                return apply_edits(
-                    src,
-                    vec![Edit::replace(
-                        Span {
-                            start: prev_end,
-                            end: this_end,
-                        },
-                        "",
-                    )],
-                );
-            }
+            return apply_edits(src, edits);
+        }
+        if let Some(idx) = ramp.legs.iter().position(|l| l.to_val.id == origin.node_id) {
+            let prev_end = if idx == 0 { ramp.from_at.span.end } else { leg_end(&ramp.legs[idx - 1]) };
+            let this_end = leg_end(&ramp.legs[idx]);
+            return apply_edits(src, vec![Edit::replace(Span { start: prev_end, end: this_end }, "")]);
         }
     }
     delete_statements(src, &[origin.stmt_id])
@@ -220,84 +204,60 @@ pub fn set_segment_curve(
     curve_spec: Option<&str>,
 ) -> Result<String, DslError> {
     if left.template_call_id.is_some() || right.template_call_id.is_some() {
-        return Err(DslError::Patch(
-            "cannot edit curve inside an unexpanded template; unroll template first".into(),
-        ));
+        return Err(DslError::Patch("cannot edit curve inside an unexpanded template; unroll template first".into()));
     }
-    let clean_curve = curve_spec
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "linear");
-    let suffix = clean_curve
-        .map(|s| format!(" curve {s}"))
-        .unwrap_or_default();
+    let clean_curve = curve_spec.map(str::trim).filter(|s| !s.is_empty() && *s != "linear");
+    let suffix = clean_curve.map(|s| format!(" curve {s}")).unwrap_or_default();
 
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
 
     if left.stmt_id == right.stmt_id {
-        let stmt = index.stmts.get(&left.stmt_id).ok_or_else(|| {
-            DslError::Patch(format!("statement {} not found", left.stmt_id))
-        })?;
+        let stmt = index
+            .stmts
+            .get(&left.stmt_id)
+            .ok_or_else(|| DslError::Patch(format!("statement {} not found", left.stmt_id)))?;
         let TimelineStmt::Ramp(ramp) = &stmt.node else {
-            return Err(DslError::Patch(format!(
-                "statement {} is not a `ramp`",
-                left.stmt_id
-            )));
+            return Err(DslError::Patch(format!("statement {} is not a `ramp`", left.stmt_id)));
         };
-        let target_leg = if ramp.from_val.id == left.node_id
-            && ramp.legs.first().is_some_and(|l| l.to_val.id == right.node_id)
-        {
-            Some(&ramp.legs[0])
-        } else {
-            ramp.legs
-                .windows(2)
-                .find(|w| w[0].to_val.id == left.node_id && w[1].to_val.id == right.node_id)
-                .map(|w| &w[1])
-        };
+        let target_leg =
+            if ramp.from_val.id == left.node_id && ramp.legs.first().is_some_and(|l| l.to_val.id == right.node_id) {
+                Some(&ramp.legs[0])
+            } else {
+                ramp.legs
+                    .windows(2)
+                    .find(|w| w[0].to_val.id == left.node_id && w[1].to_val.id == right.node_id)
+                    .map(|w| &w[1])
+            };
         let leg = target_leg.ok_or_else(|| {
-            DslError::Patch(format!(
-                "segment ({}, {}) not found in ramp {}",
-                left.node_id, right.node_id, left.stmt_id
-            ))
+            DslError::Patch(format!("segment ({}, {}) not found in ramp {}", left.node_id, right.node_id, left.stmt_id))
         })?;
-        let edit = Edit::replace(
-            Span {
-                start: leg.to_at.span.end,
-                end: leg_end(leg),
-            },
-            &suffix,
-        );
+        let edit = Edit::replace(Span { start: leg.to_at.span.end, end: leg_end(leg) }, &suffix);
         return apply_edits(src, vec![edit]);
     }
 
-    let left_stmt = index.stmts.get(&left.stmt_id).ok_or_else(|| {
-        DslError::Patch(format!("left statement {} not found", left.stmt_id))
-    })?;
-    let right_stmt = index.stmts.get(&right.stmt_id).ok_or_else(|| {
-        DslError::Patch(format!("right statement {} not found", right.stmt_id))
-    })?;
+    let left_stmt = index
+        .stmts
+        .get(&left.stmt_id)
+        .ok_or_else(|| DslError::Patch(format!("left statement {} not found", left.stmt_id)))?;
+    let right_stmt = index
+        .stmts
+        .get(&right.stmt_id)
+        .ok_or_else(|| DslError::Patch(format!("right statement {} not found", right.stmt_id)))?;
     if index.parent.get(&left.stmt_id) != index.parent.get(&right.stmt_id) {
-        return Err(DslError::Patch(
-            "cannot shape curve across different enclosing scopes".into(),
-        ));
+        return Err(DslError::Patch("cannot shape curve across different enclosing scopes".into()));
     }
     match (&left_stmt.node, &right_stmt.node) {
-        (TimelineStmt::SetParam(sp_l), TimelineStmt::SetParam(sp_r))
-            if !sp_l.isolated && !sp_r.isolated =>
-        {
+        (TimelineStmt::SetParam(sp_l), TimelineStmt::SetParam(sp_r)) if !sp_l.isolated && !sp_r.isolated => {
             let target = format_target(&sp_l.target);
             let l_txt = set_param_val_at_text(src, sp_l)?;
             let r_txt = set_param_val_at_text(src, sp_r)?;
-            let mut edits = vec![Edit::replace(
-                left_stmt.span,
-                &format!("ramp {target} from {l_txt} to {r_txt}{suffix}"),
-            )];
+            let mut edits =
+                vec![Edit::replace(left_stmt.span, &format!("ramp {target} from {l_txt} to {r_txt}{suffix}"))];
             edits.extend(deletion_edits(src, &index, &[right_stmt.id])?);
             apply_edits(src, edits)
         }
-        _ => Err(DslError::Patch(
-            "can only curve a ramp segment or connected `set` pair".into(),
-        )),
+        _ => Err(DslError::Patch("can only curve a ramp segment or connected `set` pair".into())),
     }
 }
 
@@ -318,19 +278,28 @@ pub fn connect_keyframes(
     }
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
-    let left_stmt = index.stmts.get(&left.stmt_id).ok_or_else(|| {
-        DslError::Patch(format!("left statement {} not found", left.stmt_id))
-    })?;
-    let right_stmt = index.stmts.get(&right.stmt_id).ok_or_else(|| {
-        DslError::Patch(format!("right statement {} not found", right.stmt_id))
-    })?;
+    let left_stmt = index
+        .stmts
+        .get(&left.stmt_id)
+        .ok_or_else(|| DslError::Patch(format!("left statement {} not found", left.stmt_id)))?;
+    let right_stmt = index
+        .stmts
+        .get(&right.stmt_id)
+        .ok_or_else(|| DslError::Patch(format!("right statement {} not found", right.stmt_id)))?;
 
+    // `Nb` and `bar X.Y` inside a song count from that song's own zero, and at the timeline level
+    // from the mix's. The edits below copy one statement's time text into the other, which would
+    // put it on the wrong grid unless both sit in the same song (or both outside every song).
+    if index.owning_song(left.stmt_id) != index.owning_song(right.stmt_id) {
+        return Err(DslError::Patch(
+            "cannot connect keyframes that belong to different songs (or to a song and the timeline)".into(),
+        ));
+    }
     if index.parent.get(&left.stmt_id) != index.parent.get(&right.stmt_id) {
         let uses_rel = |s: &Spanned<TimelineStmt>| match &s.node {
-            TimelineStmt::SetParam(sp) => matches!(
-                sp.at.as_ref().map(|t| &t.node),
-                None | Some(TimeExpr::RelativeBeats(_))
-            ),
+            TimelineStmt::SetParam(sp) => {
+                matches!(sp.at.as_ref().map(|t| &t.node), None | Some(TimeExpr::RelativeBeats(_)))
+            }
             TimelineStmt::Ramp(r) => {
                 matches!(r.from_at.node, TimeExpr::RelativeBeats(_))
                     || r.legs.iter().any(|l| matches!(l.to_at.node, TimeExpr::RelativeBeats(_)))
@@ -350,23 +319,14 @@ pub fn connect_keyframes(
                 let target = format_target(&sp_l.target);
                 let l_txt = set_param_val_at_text(src, sp_l)?;
                 let r_txt = set_param_val_at_text(src, sp_r)?;
-                let mut edits = vec![Edit::replace(
-                    left_stmt.span,
-                    &format!("ramp {target} from {l_txt} to {r_txt}"),
-                )];
+                let mut edits = vec![Edit::replace(left_stmt.span, &format!("ramp {target} from {l_txt} to {r_txt}"))];
                 edits.extend(deletion_edits(src, &index, &[right_stmt.id])?);
                 apply_edits(src, edits)
             } else if !sp_l.isolated && sp_r.isolated {
-                let kw_span = Span {
-                    start: right_stmt.span.start,
-                    end: right_stmt.span.start + "point".len(),
-                };
+                let kw_span = Span { start: right_stmt.span.start, end: right_stmt.span.start + "point".len() };
                 apply_edits(src, vec![Edit::replace(kw_span, "set")])
             } else if sp_l.isolated && !sp_r.isolated {
-                let kw_span = Span {
-                    start: left_stmt.span.start,
-                    end: left_stmt.span.start + "point".len(),
-                };
+                let kw_span = Span { start: left_stmt.span.start, end: left_stmt.span.start + "point".len() };
                 apply_edits(src, vec![Edit::replace(kw_span, "set")])
             } else {
                 Ok(src.to_string())
@@ -375,9 +335,7 @@ pub fn connect_keyframes(
         (TimelineStmt::Ramp(r_l), TimelineStmt::SetParam(sp_r)) => {
             let last_leg = r_l.legs.last().ok_or_else(|| DslError::Patch("empty ramp".into()))?;
             if last_leg.to_val.id != left.node_id {
-                return Err(DslError::Patch(
-                    "can only append to the last point of an existing ramp".into(),
-                ));
+                return Err(DslError::Patch("can only append to the last point of an existing ramp".into()));
             }
             let r_txt = set_param_val_at_text(src, sp_r)?;
             let mut edits = vec![Edit::insert(left_stmt.span.end, format!(" to {r_txt}"))];
@@ -386,18 +344,14 @@ pub fn connect_keyframes(
         }
         (TimelineStmt::SetParam(sp_l), TimelineStmt::Ramp(r_r)) => {
             if r_r.from_val.id != right.node_id {
-                return Err(DslError::Patch(
-                    "can only prepend to the first point of an existing ramp".into(),
-                ));
+                return Err(DslError::Patch("can only prepend to the first point of an existing ramp".into()));
             }
             let l_txt = set_param_val_at_text(src, sp_l)?;
             let mut edits = vec![Edit::insert(r_r.from_val.span.start, format!("{l_txt} to "))];
             edits.extend(deletion_edits(src, &index, &[left_stmt.id])?);
             apply_edits(src, edits)
         }
-        _ => Err(DslError::Patch(
-            "connecting those statement types is not supported".into(),
-        )),
+        _ => Err(DslError::Patch("connecting those statement types is not supported".into())),
     }
 }
 
@@ -416,9 +370,10 @@ pub fn extend_from_point(
     }
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
-    let stmt = index.stmts.get(&anchor.stmt_id).ok_or_else(|| {
-        DslError::Patch(format!("anchor statement {} not found", anchor.stmt_id))
-    })?;
+    let stmt = index
+        .stmts
+        .get(&anchor.stmt_id)
+        .ok_or_else(|| DslError::Patch(format!("anchor statement {} not found", anchor.stmt_id)))?;
     match &stmt.node {
         TimelineStmt::SetParam(sp) => {
             let val_at = set_param_val_at_text(src, sp)?;
@@ -434,14 +389,9 @@ pub fn extend_from_point(
             if beat_is_after && r.legs.last().is_some_and(|l| l.to_val.id == anchor.node_id) {
                 apply_edits(src, vec![Edit::insert(stmt.span.end, format!(" to {replacement}"))])
             } else if !beat_is_after && r.from_val.id == anchor.node_id {
-                apply_edits(
-                    src,
-                    vec![Edit::insert(r.from_val.span.start, format!("{replacement} to "))],
-                )
+                apply_edits(src, vec![Edit::insert(r.from_val.span.start, format!("{replacement} to "))])
             } else {
-                Err(DslError::Patch(
-                    "can only extend from the start or end point of a ramp".into(),
-                ))
+                Err(DslError::Patch("can only extend from the start or end point of a ramp".into()))
             }
         }
         _ => Err(DslError::Patch("cannot extend from this statement type".into())),
@@ -472,10 +422,7 @@ pub fn move_songs(src: &str, mix: &CompiledMix, moves: &[SongMove]) -> Result<St
 
     for m in moves {
         if !seen_placements.insert(m.placement_id) {
-            return Err(DslError::Patch(format!(
-                "duplicate placement id {} in batch move",
-                m.placement_id
-            )));
+            return Err(DslError::Patch(format!("duplicate placement id {} in batch move", m.placement_id)));
         }
         let placement = find_placement(mix, m.placement_id)?;
         let (play_stmt, play) = index.play_for(placement)?;
@@ -509,26 +456,12 @@ pub fn move_song(
     new_deck: &str,
     new_start: f64,
 ) -> Result<String, DslError> {
-    move_songs(
-        src,
-        mix,
-        &[SongMove {
-            placement_id,
-            new_deck: new_deck.to_string(),
-            new_start,
-        }],
-    )
+    move_songs(src, mix, &[SongMove { placement_id, new_deck: new_deck.to_string(), new_start }])
 }
 
 /// Sets a song's start and cue point and length. Effects stay on the song's grid, so a trim
 /// that moves start and cue together leaves every effect where it was.
-pub fn set_song_bounds(
-    src: &str,
-    play_id: NodeId,
-    start: f64,
-    cue_in: f64,
-    duration: f64,
-) -> Result<String, DslError> {
+pub fn set_song_bounds(src: &str, play_id: NodeId, start: f64, cue_in: f64, duration: f64) -> Result<String, DslError> {
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
     let (play_stmt, play) = index.play(play_id)?;
@@ -551,11 +484,7 @@ pub fn set_song_props(src: &str, play_id: NodeId, props: &[(&str, String)]) -> R
 
 /// Sets or clears a per-song `target_bpm` override (`None` removes the override so the song
 /// inherits Master `initial_bpm`).
-pub fn set_song_target_bpm(
-    src: &str,
-    play_id: NodeId,
-    target_bpm: Option<f64>,
-) -> Result<String, DslError> {
+pub fn set_song_target_bpm(src: &str, play_id: NodeId, target_bpm: Option<f64>) -> Result<String, DslError> {
     if let Some(bpm) = target_bpm {
         let clamped = bpm.clamp(40.0, 240.0);
         return set_song_props(src, play_id, &[("target_bpm", format!("{clamped:.2}"))]);
@@ -569,11 +498,7 @@ pub fn set_song_target_bpm(
         .filter(|a| a.key == "target_bpm")
         .map(|a| {
             let (start, end) = removal_range(src, a.span);
-            Edit {
-                start,
-                end,
-                text: String::new(),
-            }
+            Edit { start, end, text: String::new() }
         })
         .collect();
     apply_edits(src, edits)
@@ -581,12 +506,7 @@ pub fn set_song_target_bpm(
 
 /// Updates a track's source `bpm` and rescales `cue_in`, `duration`, and `at` on every
 /// non-template placement of that track so downbeat alignment and audio bounds stay intact.
-pub fn set_track_bpm(
-    src: &str,
-    mix: &CompiledMix,
-    track_id: &str,
-    new_bpm: f64,
-) -> Result<String, DslError> {
+pub fn set_track_bpm(src: &str, mix: &CompiledMix, track_id: &str, new_bpm: f64) -> Result<String, DslError> {
     let new_bpm = new_bpm.clamp(40.0, 240.0);
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
@@ -595,34 +515,29 @@ pub fn set_track_bpm(
     let mut found = false;
     let mut ast_old_bpm: Option<f64> = None;
     for item in &ast.items {
-        if let TopItem::Track(t) = &item.node {
-            if t.id == track_id {
-                found = true;
-                if let Some(b_assign) = t.props.iter().find(|a| a.key == "bpm") {
-                    if let Expr::Number(v, _) = b_assign.value.node {
-                        ast_old_bpm = Some(v);
-                    }
-                    edits.push(Edit::replace(b_assign.value.span, &format!("{new_bpm:.2}")));
-                } else {
-                    edits.push(Edit::insert(
-                        item.span.end - 1,
-                        format!("  bpm = {new_bpm:.2}\n"),
-                    ));
+        if let TopItem::Track(t) = &item.node
+            && t.id == track_id
+        {
+            found = true;
+            if let Some(b_assign) = t.props.iter().find(|a| a.key == "bpm") {
+                if let Expr::Number(v, _) = b_assign.value.node {
+                    ast_old_bpm = Some(v);
                 }
-                break;
+                edits.push(Edit::replace(b_assign.value.span, &format!("{new_bpm:.2}")));
+            } else if let Some(block) = t.block {
+                edits.push(Edit::insert(block.end - 1, format!("  bpm = {new_bpm:.2}\n")));
+            } else {
+                // `track a "a.flac"` has no block to add the property to: give it one.
+                edits.push(Edit::insert(item.span.end, format!(" {{ bpm = {new_bpm:.2} }}")));
             }
+            break;
         }
     }
     if !found {
         return Err(DslError::Patch(format!("track '{track_id}' not found")));
     }
 
-    let old_bpm = mix
-        .tracks
-        .get(track_id)
-        .map(|a| a.beatgrid.bpm)
-        .or(ast_old_bpm)
-        .unwrap_or(new_bpm);
+    let old_bpm = mix.tracks.get(track_id).map(|a| a.beatgrid.bpm).or(ast_old_bpm).unwrap_or(new_bpm);
 
     if old_bpm > 0.0 && (new_bpm - old_bpm).abs() > 1e-6 {
         let scale = new_bpm / old_bpm;
@@ -673,9 +588,7 @@ pub struct SongPart {
 /// Cuts a song into `parts`, moving each effect into the part listed for it. Every part keeps
 /// the song's grid, so effects play where they did unless a part itself is moved later.
 pub fn split_song(src: &str, play_id: NodeId, parts: &[SongPart]) -> Result<String, DslError> {
-    let (first, rest) = parts
-        .split_first()
-        .ok_or_else(|| DslError::Patch("split needs at least one part".into()))?;
+    let (first, rest) = parts.split_first().ok_or_else(|| DslError::Patch("split needs at least one part".into()))?;
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
     let (play_stmt, play) = index.play(play_id)?;
@@ -684,10 +597,7 @@ pub fn split_song(src: &str, play_id: NodeId, parts: &[SongPart]) -> Result<Stri
     edits.extend(prop_edits(
         src,
         play_stmt,
-        &[
-            ("cue_in", fmt_signed_beats(first.cue_in)),
-            ("duration", fmt_beats(first.duration.max(0.0625))),
-        ],
+        &[("cue_in", fmt_signed_beats(first.cue_in)), ("duration", fmt_beats(first.duration.max(0.0625)))],
     ));
 
     let moved: Vec<NodeId> = rest.iter().flat_map(|p| p.effects.iter().copied()).collect();
@@ -769,6 +679,349 @@ pub fn combine_split_songs(
     apply_edits(src, edits)
 }
 
+/// Checks that `left` and `right` form a valid contiguous split pair and returns their combined
+/// duration in beats.
+pub fn validate_split_pair(left: &TrackPlacement, right: &TrackPlacement) -> Result<f64, DslError> {
+    if left.deck != right.deck || left.track_id != right.track_id {
+        return Err(DslError::Patch(
+            "only contiguous split clips of the same song on the same deck can combine".into(),
+        ));
+    }
+    if left.pitch_mode != right.pitch_mode || left.sync_mode != right.sync_mode {
+        return Err(DslError::Patch("clips must share stretch and sync settings to combine".into()));
+    }
+    let target_bpm_matches = match (left.target_bpm, right.target_bpm) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+        _ => false,
+    };
+    if !target_bpm_matches || (left.gain_trim_db - right.gain_trim_db).abs() >= 1e-4 {
+        return Err(DslError::Patch("clips must share BPM and gain trim to combine".into()));
+    }
+    let seam_gap = ((left.set_start_beat + left.duration_beats) - right.set_start_beat).abs();
+    let cue_gap = ((left.track_cue_in_beat + left.duration_beats) - right.track_cue_in_beat).abs();
+    if seam_gap >= 0.02 || cue_gap >= 0.02 {
+        return Err(DslError::Patch("clips are not aligned at a continuous split seam".into()));
+    }
+    Ok((right.set_start_beat + right.duration_beats) - left.set_start_beat)
+}
+
+/// Recombines multiple chains of contiguous split placement IDs in one atomic script edit.
+pub fn combine_split_chains(src: &str, mix: &CompiledMix, chains: &[Vec<u64>]) -> Result<String, DslError> {
+    let mut chain_specs = Vec::with_capacity(chains.len());
+    for chain in chains {
+        if chain.len() < 2 {
+            return Err(DslError::Patch("each split chain must contain at least two clips".into()));
+        }
+        let first = find_placement(mix, chain[0])?;
+        let mut right_starts = Vec::with_capacity(chain.len() - 1);
+        for id in &chain[1..] {
+            right_starts.push(find_placement(mix, *id)?.set_start_beat);
+        }
+        chain_specs.push((first.deck.clone(), first.track_id.clone(), first.set_start_beat, right_starts));
+    }
+
+    let mut text = src.to_string();
+    let mut cur_mix = mix.clone();
+    let mut merged = 0usize;
+
+    for (deck, track_id, left_start, right_starts) in chain_specs {
+        for right_start in right_starts {
+            let left = cur_mix
+                .placements
+                .iter()
+                .find(|p| p.deck == deck && p.track_id == track_id && (p.set_start_beat - left_start).abs() < 0.02)
+                .ok_or_else(|| DslError::Patch("left split clip no longer present while combining".into()))?;
+            let right = cur_mix
+                .placements
+                .iter()
+                .find(|p| p.deck == deck && p.track_id == track_id && (p.set_start_beat - right_start).abs() < 0.02)
+                .ok_or_else(|| DslError::Patch("right split clip no longer present while combining".into()))?;
+            let combined_dur = validate_split_pair(left, right)?;
+            let left_play = match &left.origin {
+                Some(o) if o.template_call_id.is_none() => o.stmt_id,
+                _ => {
+                    return Err(DslError::Patch(
+                        "this song is played from a template: unroll the template first".into(),
+                    ));
+                }
+            };
+            let right_play = match &right.origin {
+                Some(o) if o.template_call_id.is_none() => o.stmt_id,
+                _ => {
+                    return Err(DslError::Patch(
+                        "this song is played from a template: unroll the template first".into(),
+                    ));
+                }
+            };
+            text = combine_split_songs(&text, left_play, right_play, combined_dur)?;
+            let ast = parse_script(&text)?;
+            cur_mix = crate::compile_script(&ast, &mix.tracks)?;
+            merged += 1;
+        }
+    }
+
+    if merged == 0 {
+        return Err(DslError::Patch("no combinable split clips found".into()));
+    }
+    Ok(text)
+}
+
+fn own_stem_stmt_ids(mix: &CompiledMix, placement_id: u64, stem: StemKind) -> Vec<NodeId> {
+    let Some(p) = mix.placements.iter().find(|p| p.id == placement_id) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for auto in &mix.automations {
+        if let ParamTarget::DeckStem { deck, stem: s } = &auto.target
+            && deck == &p.deck
+            && *s == stem
+        {
+            for kf in &auto.keyframes {
+                if let Some(o) = &kf.origin
+                    && o.song == Some(placement_id)
+                    && o.template_call_id.is_none()
+                    && !ids.contains(&o.stmt_id)
+                {
+                    ids.push(o.stmt_id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn clip_stem_muted(mix: &CompiledMix, placement_id: u64, stem: StemKind) -> bool {
+    let Some(p) = mix.placements.iter().find(|p| p.id == placement_id) else {
+        return false;
+    };
+    let Some(auto) = mix
+        .automations
+        .iter()
+        .find(|a| matches!(&a.target, ParamTarget::DeckStem { deck, stem: s } if deck == &p.deck && *s == stem))
+    else {
+        return false;
+    };
+    let mut found = false;
+    for kf in &auto.keyframes {
+        if kf.origin.as_ref().and_then(|o| o.song) == Some(placement_id) {
+            found = true;
+            if kf.value > 0.01 {
+                return false;
+            }
+        }
+    }
+    found
+}
+
+fn insert_stem_mutes(
+    src: &str,
+    tracks: &HashMap<String, mix_types::TrackAsset>,
+    inserts: &[(u64, Vec<StemKind>, f64, f64)],
+) -> Result<String, DslError> {
+    if inserts.is_empty() {
+        return Ok(src.to_string());
+    }
+    let ast = parse_script(src)?;
+    let mix = crate::compile_script(&ast, tracks)?;
+    let index = StmtIndex::new(&ast);
+    let mut edits = Vec::with_capacity(inserts.len());
+    for (pid, stems, from_beat, to_beat) in inserts {
+        let p = find_placement(&mix, *pid)?;
+        let (play_stmt, _) = index.play_for(p)?;
+        let start = from_beat.clamp(p.set_start_beat, p.set_start_beat + p.duration_beats) - zero_beat(p);
+        let end = to_beat.clamp(p.set_start_beat, p.set_start_beat + p.duration_beats) - zero_beat(p);
+        let mut lines = Vec::with_capacity(stems.len() * 2);
+        for stem in stems {
+            lines.push(format!("set stem.{} = 0% at {}", stem.as_str(), fmt_signed_beats(start)));
+            lines.push(format!("set stem.{} = 0% at {}", stem.as_str(), fmt_signed_beats(end)));
+        }
+        edits.push(song_insert_edit(src, play_stmt, &lines));
+    }
+    apply_edits(src, edits)
+}
+
+/// Replaces existing stem statements for `changes` on `placement_id`, muting (`true`) or unmuting
+/// (`false`) each listed stem across the placement's span in one atomic text edit.
+pub fn set_clip_stem_mutes(
+    src: &str,
+    mix: &CompiledMix,
+    placement_id: u64,
+    changes: &[(StemKind, bool)],
+) -> Result<String, DslError> {
+    let p = find_placement(mix, placement_id)?;
+    let ast = parse_script(src)?;
+    StmtIndex::new(&ast).play_for(p)?;
+
+    let mut delete_ids = Vec::new();
+    let mut mute_stems = Vec::new();
+    for (stem, mute) in changes {
+        for id in own_stem_stmt_ids(mix, placement_id, *stem) {
+            if !delete_ids.contains(&id) {
+                delete_ids.push(id);
+            }
+        }
+        if *mute {
+            mute_stems.push(*stem);
+        }
+    }
+
+    let mut text = if delete_ids.is_empty() { src.to_string() } else { delete_statements(src, &delete_ids)? };
+    if !mute_stems.is_empty() {
+        text = insert_stem_mutes(
+            &text,
+            &mix.tracks,
+            &[(placement_id, mute_stems, p.set_start_beat, p.set_start_beat + p.duration_beats)],
+        )?;
+    }
+    Ok(text)
+}
+
+/// Solos `stem` on `placement_id` (muting the other three stems), or unmutes all stems if `stem`
+/// is already the sole unmuted stem, in one atomic edit.
+pub fn toggle_clip_stem_solo(
+    src: &str,
+    mix: &CompiledMix,
+    placement_id: u64,
+    stem: StemKind,
+) -> Result<String, DslError> {
+    let is_already_soloed = !clip_stem_muted(mix, placement_id, stem)
+        && StemKind::ALL.into_iter().filter(|s| *s != stem).all(|s| clip_stem_muted(mix, placement_id, s));
+    let changes: [(StemKind, bool); 4] = StemKind::ALL.map(|s| (s, !is_already_soloed && s != stem));
+    set_clip_stem_mutes(src, mix, placement_id, &changes)
+}
+
+struct StemKeys {
+    min_beat: f64,
+    max_beat: f64,
+    all_silent: bool,
+    stmt_ids: Vec<NodeId>,
+}
+
+fn own_stem_keys_map(mix: &CompiledMix, pid: u64) -> Option<HashMap<StemKind, StemKeys>> {
+    let p = mix.placements.iter().find(|x| x.id == pid)?;
+    let mut out: HashMap<StemKind, StemKeys> = HashMap::new();
+    for auto in &mix.automations {
+        let ParamTarget::DeckStem { deck, stem } = &auto.target else { continue };
+        if deck != &p.deck {
+            continue;
+        }
+        for kf in &auto.keyframes {
+            let Some(o) = &kf.origin else { continue };
+            if o.song != Some(pid) {
+                continue;
+            }
+            let entry = out.entry(*stem).or_insert_with(|| StemKeys {
+                min_beat: f64::INFINITY,
+                max_beat: f64::NEG_INFINITY,
+                all_silent: true,
+                stmt_ids: Vec::new(),
+            });
+            entry.min_beat = entry.min_beat.min(kf.time.beat);
+            entry.max_beat = entry.max_beat.max(kf.time.beat);
+            if kf.value > 0.01 {
+                entry.all_silent = false;
+            }
+            if o.template_call_id.is_none() && !entry.stmt_ids.contains(&o.stmt_id) {
+                entry.stmt_ids.push(o.stmt_id);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn shaped_stems(keys: &HashMap<StemKind, StemKeys>) -> Vec<StemKind> {
+    StemKind::ALL.into_iter().filter(|s| keys.get(s).is_some_and(|k| !k.all_silent)).collect()
+}
+
+fn auto_mutes_for(keys: &HashMap<StemKind, StemKeys>, shaped: &[StemKind]) -> Vec<StemKind> {
+    if shaped.len() != 1 {
+        return Vec::new();
+    }
+    let lone_stem = shaped[0];
+    let lone = &keys[&lone_stem];
+    StemKind::ALL
+        .into_iter()
+        .filter(|s| {
+            *s != lone_stem
+                && keys.get(s).is_some_and(|k| {
+                    k.all_silent
+                        && (k.min_beat - lone.min_beat).abs() <= 1e-6
+                        && (k.max_beat - lone.max_beat).abs() <= 1e-6
+                })
+        })
+        .collect()
+}
+
+/// Mirrors `stemIsolationSteps`: after an effect edit took `before` to `after`, automatically
+/// mutes the other stems when exactly one stem has an effect, or lifts those automatic mutes once
+/// a second stem gets an effect (or the lone effect is removed).
+pub fn isolate_stems(src: &str, before: &CompiledMix, after: &CompiledMix) -> Result<Option<String>, DslError> {
+    let mut delete_ids: Vec<NodeId> = Vec::new();
+    let mut inserts: Vec<(u64, Vec<StemKind>, f64, f64)> = Vec::new();
+
+    for p in &after.placements {
+        let Some(was_keys) = own_stem_keys_map(before, p.id) else { continue };
+        let Some(now_keys) = own_stem_keys_map(after, p.id) else { continue };
+        let was_shaped = shaped_stems(&was_keys);
+        let now_shaped = shaped_stems(&now_keys);
+        let was_auto = auto_mutes_for(&was_keys, &was_shaped);
+        let was_lone = (was_shaped.len() == 1).then(|| was_shaped[0]);
+        let now_lone = (now_shaped.len() == 1).then(|| now_shaped[0]);
+
+        if let Some(lone) = now_lone {
+            let now_k = &now_keys[&lone];
+            let same_lone = was_lone == Some(lone)
+                && was_keys.get(&lone).is_some_and(|wk| {
+                    (wk.min_beat - now_k.min_beat).abs() <= 1e-6 && (wk.max_beat - now_k.max_beat).abs() <= 1e-6
+                });
+            if same_lone || (now_k.max_beat - now_k.min_beat) <= 1e-6 {
+                continue;
+            }
+            let stems: Vec<StemKind> = StemKind::ALL
+                .into_iter()
+                .filter(|t| {
+                    *t != lone
+                        && (!now_keys.contains_key(t)
+                            || (was_auto.contains(t) && now_keys.get(t).is_some_and(|k| k.all_silent)))
+                })
+                .collect();
+            if stems.is_empty() {
+                continue;
+            }
+            for t in &stems {
+                if let Some(k) = now_keys.get(t) {
+                    for id in &k.stmt_ids {
+                        if !delete_ids.contains(id) {
+                            delete_ids.push(*id);
+                        }
+                    }
+                }
+            }
+            inserts.push((p.id, stems, now_k.min_beat, now_k.max_beat));
+        } else if was_lone.is_some() && !was_auto.is_empty() {
+            for t in &was_auto {
+                if let Some(k) = now_keys.get(t)
+                    && k.all_silent
+                {
+                    for id in &k.stmt_ids {
+                        if !delete_ids.contains(id) {
+                            delete_ids.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if delete_ids.is_empty() && inserts.is_empty() {
+        return Ok(None);
+    }
+    let mut text = if delete_ids.is_empty() { src.to_string() } else { delete_statements(src, &delete_ids)? };
+    text = insert_stem_mutes(&text, &after.tracks, &inserts)?;
+    Ok(Some(text))
+}
+
 /// A rendered audio file that takes the place of several songs (see [`replace_songs_with_track`]).
 #[derive(Debug, Clone)]
 pub struct BouncedTrack<'a> {
@@ -787,11 +1040,7 @@ pub struct BouncedTrack<'a> {
 
 /// Replaces songs (with their effects, which the file has baked in) by one `play` of a new
 /// `track`: the declaration goes before the timeline, the `play` at the timeline's end.
-pub fn replace_songs_with_track(
-    src: &str,
-    play_ids: &[NodeId],
-    track: &BouncedTrack,
-) -> Result<String, DslError> {
+pub fn replace_songs_with_track(src: &str, play_ids: &[NodeId], track: &BouncedTrack) -> Result<String, DslError> {
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
     for id in play_ids {
@@ -838,7 +1087,7 @@ struct NewPlay<'a> {
 /// Edits adding a `track` declaration (before the timeline) and a `play` of it (at the
 /// timeline's end).
 fn new_song_edits(src: &str, ast: &MixScript, song: &NewPlay) -> [Edit; 2] {
-    let path = song.path.replace('\\', "\\\\").replace('"', "\\\"");
+    let path = crate::lexer::escape_str(song.path);
     let props: String = song.props.iter().map(|p| format!("  {p}\n")).collect();
     let decl = format!("track {} \"{path}\" {{\n{props}}}\n\n", song.track_id);
     let decl_at = ast
@@ -879,10 +1128,7 @@ pub struct NewSong<'a> {
 
 impl NewSong<'_> {
     fn track_props(&self) -> Vec<String> {
-        let mut props = vec![
-            format!("bpm = {:.2}", self.bpm),
-            format!("downbeat = {:.3}s", self.downbeat_sec),
-        ];
+        let mut props = vec![format!("bpm = {:.2}", self.bpm), format!("downbeat = {:.3}s", self.downbeat_sec)];
         if let Some(h) = self.hash {
             props.push(format!("hash = \"{h}\""));
         }
@@ -915,11 +1161,7 @@ fn song_end(p: &TrackPlacement) -> f64 {
 /// trimmed (it can be dragged back out). Songs that start and end within `after` (layers,
 /// stems) stay put. The new song goes on the first deck other than `after`'s that is free for
 /// its whole span, so it can later be dragged into an overlap with `after`.
-pub fn plan_insert_after(
-    mix: &CompiledMix,
-    after: u64,
-    length_beats: f64,
-) -> Result<InsertPlan, DslError> {
+pub fn plan_insert_after(mix: &CompiledMix, after: u64, length_beats: f64) -> Result<InsertPlan, DslError> {
     const EPS: f64 = 1e-6;
     let prev = find_placement(mix, after)?;
     let start = song_end(prev);
@@ -927,11 +1169,7 @@ pub fn plan_insert_after(
     let next = mix
         .placements
         .iter()
-        .filter(|p| {
-            p.id != prev.id
-                && p.set_start_beat > prev.set_start_beat + EPS
-                && song_end(p) > start + EPS
-        })
+        .filter(|p| p.id != prev.id && p.set_start_beat > prev.set_start_beat + EPS && song_end(p) > start + EPS)
         .min_by(|a, b| a.set_start_beat.total_cmp(&b.set_start_beat));
 
     let (shift, duration, moved): (f64, f64, Vec<&TrackPlacement>) = match next {
@@ -947,9 +1185,7 @@ pub fn plan_insert_after(
                 .placements
                 .iter()
                 .filter(|p| {
-                    p.id != prev.id
-                        && p.set_start_beat >= next.set_start_beat - EPS
-                        && song_end(p) > start + EPS
+                    p.id != prev.id && p.set_start_beat >= next.set_start_beat - EPS && song_end(p) > start + EPS
                 })
                 .collect();
             (shift, duration, moved)
@@ -958,9 +1194,10 @@ pub fn plan_insert_after(
     let end = start + duration;
     let stays = |p: &&TrackPlacement| !moved.iter().any(|m| m.id == p.id);
     let free = |deck: &str| {
-        !mix.placements.iter().filter(stays).any(|p| {
-            p.deck == deck && p.set_start_beat < end - EPS && song_end(p) > start + EPS
-        })
+        !mix.placements
+            .iter()
+            .filter(stays)
+            .any(|p| p.deck == deck && p.set_start_beat < end - EPS && song_end(p) > start + EPS)
     };
     let deck = mix
         .decks
@@ -974,11 +1211,7 @@ pub fn plan_insert_after(
     let moves = if shift > EPS {
         moved
             .iter()
-            .map(|p| SongMove {
-                placement_id: p.id,
-                new_deck: p.deck.clone(),
-                new_start: p.set_start_beat + shift,
-            })
+            .map(|p| SongMove { placement_id: p.id, new_deck: p.deck.clone(), new_start: p.set_start_beat + shift })
             .collect()
     } else {
         Vec::new()
@@ -988,12 +1221,7 @@ pub fn plan_insert_after(
 
 /// Inserts `song` right after song `after` (see [`plan_insert_after`]), starting at its first
 /// downbeat. Every song keeps its effects.
-pub fn insert_song_after(
-    src: &str,
-    mix: &CompiledMix,
-    after: u64,
-    song: &NewSong,
-) -> Result<String, DslError> {
+pub fn insert_song_after(src: &str, mix: &CompiledMix, after: u64, song: &NewSong) -> Result<String, DslError> {
     let plan = plan_insert_after(mix, after, song.length_beats)?;
     let moved = move_songs(src, mix, &plan.moves)?;
     let ast = parse_script(&moved)?;
@@ -1018,12 +1246,7 @@ pub fn insert_song_after(
 /// new song is shorter), and the old song's stretch mode. The old song's effects leave with it.
 /// When the old song showed its intro before its first downbeat, the new song's first downbeat
 /// goes on the same beat, so the slot stays on the bar grid.
-pub fn replace_song(
-    src: &str,
-    mix: &CompiledMix,
-    placement_id: u64,
-    song: &NewSong,
-) -> Result<String, DslError> {
+pub fn replace_song(src: &str, mix: &CompiledMix, placement_id: u64, song: &NewSong) -> Result<String, DslError> {
     let old = find_placement(mix, placement_id)?;
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
@@ -1101,9 +1324,8 @@ pub fn copy_songs(src: &str, mix: &CompiledMix, placement_ids: &[u64]) -> Result
                 .ok_or_else(|| DslError::Patch("copied song not found after adopting its effects".into()))?;
             dedent(&scratch, span)
         };
-        let decl = track_decl(&ast, &placement.track_id).ok_or_else(|| {
-            DslError::Patch(format!("track '{}' is not declared", placement.track_id))
-        })?;
+        let decl = track_decl(&ast, &placement.track_id)
+            .ok_or_else(|| DslError::Patch(format!("track '{}' is not declared", placement.track_id)))?;
         copied.push(CopiedSong {
             track_id: placement.track_id.clone(),
             file: mix
@@ -1166,22 +1388,16 @@ pub fn paste_songs(
         }
         let wanted = normalized_props(song.track_props.iter().map(String::as_str));
         let same = |d: &&&TrackDecl| {
-            mix.tracks
-                .get(&d.id)
-                .is_some_and(|t| t.path == std::path::Path::new(&song.file))
+            mix.tracks.get(&d.id).is_some_and(|t| t.path == std::path::Path::new(&song.file))
                 && normalized_props(d.props.iter().map(|a| &src[a.span.start..a.span.end])) == wanted
         };
-        let reused = declared
-            .iter()
-            .filter(same)
-            .min_by_key(|d| d.id != song.track_id)
-            .map(|d| d.id.clone());
+        let reused = declared.iter().filter(same).min_by_key(|d| d.id != song.track_id).map(|d| d.id.clone());
         let id = match reused {
             Some(id) => id,
             None => {
                 let id = free_id(&taken, &song.track_id);
                 taken.insert(id.clone());
-                let path = script_path(&song.file).replace('\\', "\\\\").replace('"', "\\\"");
+                let path = crate::lexer::escape_str(&script_path(&song.file));
                 let props: String = song.track_props.iter().map(|p| format!("  {p}\n")).collect();
                 decls.push_str(&format!("track {id} \"{path}\" {{\n{props}}}\n\n"));
                 id
@@ -1206,9 +1422,7 @@ pub fn paste_songs(
             let start = at + song.start - base;
             let end = start + song.duration;
             mix.placements.iter().any(|p| {
-                p.deck == deck
-                    && p.set_start_beat < end - EDGE_EPS_BEATS
-                    && song_end(p) > start + EDGE_EPS_BEATS
+                p.deck == deck && p.set_start_beat < end - EDGE_EPS_BEATS && song_end(p) > start + EDGE_EPS_BEATS
             })
         })
     };
@@ -1309,11 +1523,7 @@ fn dedent(src: &str, span: Span) -> String {
 
 /// The mix beat at which each of a song's effect statements starts (its earliest keyframe),
 /// keyed by the statement's id. Statements with no keyframes are left out.
-pub fn song_effect_starts(
-    src: &str,
-    mix: &CompiledMix,
-    placement_id: u64,
-) -> Result<HashMap<NodeId, f64>, DslError> {
+pub fn song_effect_starts(src: &str, mix: &CompiledMix, placement_id: u64) -> Result<HashMap<NodeId, f64>, DslError> {
     let ast = parse_script(src)?;
     let index = StmtIndex::new(&ast);
     let placement = find_placement(mix, placement_id)?;
@@ -1350,10 +1560,7 @@ struct StmtIndex<'a> {
 
 impl<'a> StmtIndex<'a> {
     fn new(ast: &'a MixScript) -> Self {
-        let mut index = Self {
-            stmts: HashMap::new(),
-            parent: HashMap::new(),
-        };
+        let mut index = Self { stmts: HashMap::new(), parent: HashMap::new() };
         for item in &ast.items {
             if let TopItem::Timeline(stmts) = &item.node {
                 index.add(stmts, None);
@@ -1386,27 +1593,27 @@ impl<'a> StmtIndex<'a> {
         }
     }
 
-    fn play_for(
-        &self,
-        placement: &TrackPlacement,
-    ) -> Result<(&'a Spanned<TimelineStmt>, &'a PlayStmt), DslError> {
+    fn play_for(&self, placement: &TrackPlacement) -> Result<(&'a Spanned<TimelineStmt>, &'a PlayStmt), DslError> {
         match &placement.origin {
             Some(o) if o.template_call_id.is_none() => self.play(o.stmt_id),
-            _ => Err(DslError::Patch(
-                "this song is played from a template: unroll the template first".into(),
-            )),
+            _ => Err(DslError::Patch("this song is played from a template: unroll the template first".into())),
         }
     }
 
     /// Whether the statement sits inside a song's block.
-    fn in_song(&self, mut id: NodeId) -> bool {
+    fn in_song(&self, id: NodeId) -> bool {
+        self.owning_song(id).is_some()
+    }
+
+    /// The `play` statement whose block holds the statement, at any depth.
+    fn owning_song(&self, mut id: NodeId) -> Option<NodeId> {
         while let Some(Some(parent)) = self.parent.get(&id) {
             if matches!(self.stmts[parent].node, TimelineStmt::Play(_)) {
-                return true;
+                return Some(*parent);
             }
             id = *parent;
         }
-        false
+        None
     }
 }
 
@@ -1419,19 +1626,11 @@ struct Edit {
 
 impl Edit {
     fn replace(span: Span, text: &str) -> Self {
-        Self {
-            start: span.start,
-            end: span.end,
-            text: text.to_string(),
-        }
+        Self { start: span.start, end: span.end, text: text.to_string() }
     }
 
     fn insert(at: usize, text: String) -> Self {
-        Self {
-            start: at,
-            end: at,
-            text,
-        }
+        Self { start: at, end: at, text }
     }
 }
 
@@ -1442,10 +1641,7 @@ fn apply_edits(src: &str, mut edits: Vec<Edit>) -> Result<String, DslError> {
     let mut limit = usize::MAX;
     for e in edits {
         if e.start > e.end || e.end > limit || e.end > src.len() {
-            return Err(DslError::Patch(format!(
-                "overlapping or out-of-range edit at {}..{}",
-                e.start, e.end
-            )));
+            return Err(DslError::Patch(format!("overlapping or out-of-range edit at {}..{}", e.start, e.end)));
         }
         out.replace_range(e.start..e.end, &e.text);
         limit = e.start;
@@ -1506,19 +1702,14 @@ fn deletion_edits(src: &str, index: &StmtIndex, ids: &[NodeId]) -> Result<Vec<Ed
 /// whitespace or a trailing `#` comment, otherwise the statement and the blanks after it.
 fn removal_range(src: &str, span: Span) -> (usize, usize) {
     let line_start = line_start(src, span.start);
-    let line_end = src[span.end..]
-        .find('\n')
-        .map_or(src.len(), |i| span.end + i + 1);
+    let line_end = src[span.end..].find('\n').map_or(src.len(), |i| span.end + i + 1);
     let before = &src[line_start..span.start];
     let after = &src[span.end..line_end];
     let after_code = after.split('#').next().unwrap_or("");
     if before.trim().is_empty() && after_code.trim().is_empty() {
         (line_start, line_end)
     } else {
-        let blanks = src[span.end..]
-            .bytes()
-            .take_while(|b| *b == b' ' || *b == b'\t')
-            .count();
+        let blanks = src[span.end..].bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
         (span.start, span.end + blanks)
     }
 }
@@ -1529,23 +1720,13 @@ fn line_start(src: &str, pos: usize) -> usize {
 
 fn line_indent(src: &str, pos: usize) -> String {
     let start = line_start(src, pos);
-    src[start..]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
+    src[start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
 }
 
 /// The indentation of the first thing inside a `play` block, or the play's own plus two.
 fn child_indent(src: &str, play_stmt: &Spanned<TimelineStmt>) -> String {
-    let TimelineStmt::Play(play) = &play_stmt.node else {
-        unreachable!("child_indent on a non-play statement")
-    };
-    let first = play
-        .props
-        .iter()
-        .map(|a| a.span.start)
-        .chain(play.effects.iter().map(|e| e.span.start))
-        .min();
+    let TimelineStmt::Play(play) = &play_stmt.node else { unreachable!("child_indent on a non-play statement") };
+    let first = play.props.iter().map(|a| a.span.start).chain(play.effects.iter().map(|e| e.span.start)).min();
     if let Some(pos) = first
         && src[line_start(src, pos)..pos].trim().is_empty()
     {
@@ -1554,11 +1735,62 @@ fn child_indent(src: &str, play_stmt: &Spanned<TimelineStmt>) -> String {
     format!("{}  ", line_indent(src, play_stmt.span.start))
 }
 
+/// Formats `"{val} at {beat}"` for a statement at `stmt_id`, converting mix beat `mix_beat` into the
+/// owning song's beat grid (and clamping to the song's span) when inside a `play` block.
+pub fn format_keyframe_text(
+    src: &str,
+    mix: Option<&CompiledMix>,
+    stmt_id: NodeId,
+    song_hint: Option<u64>,
+    val: &str,
+    mix_beat: f64,
+) -> Result<String, DslError> {
+    if val.trim().is_empty() {
+        return Err(DslError::Patch("keyframe value cannot be empty".into()));
+    }
+    if !mix_beat.is_finite() {
+        return Err(DslError::Patch("keyframe beat must be finite".into()));
+    }
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let mut cur = stmt_id;
+    let mut play_stmt_id = None;
+    loop {
+        if let Some(stmt) = index.stmts.get(&cur)
+            && matches!(stmt.node, TimelineStmt::Play(_))
+        {
+            play_stmt_id = Some(cur);
+            break;
+        }
+        match index.parent.get(&cur).and_then(|p| *p) {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+
+    if let Some(play_id) = play_stmt_id {
+        let compiled_owned;
+        let resolved_mix = match mix {
+            Some(m) => m,
+            None => {
+                compiled_owned = crate::compile_script(&ast, &HashMap::new())?;
+                &compiled_owned
+            }
+        };
+        if let Some(p) = resolved_mix.placements.iter().find(|p| {
+            song_hint.is_some_and(|pid| p.id == pid) || p.origin.as_ref().is_some_and(|o| o.stmt_id == play_id)
+        }) {
+            let clamped = mix_beat.clamp(p.set_start_beat, p.set_start_beat + p.duration_beats);
+            let song_beat = clamped - zero_beat(p);
+            return Ok(format!("{val} at {}", fmt_signed_beats(song_beat)));
+        }
+    }
+    Ok(format!("{val} at {}", fmt_beats(mix_beat)))
+}
+
 /// Inserts lines at the end of a song's block, creating the block if it has none.
 fn song_insert_edit(src: &str, play_stmt: &Spanned<TimelineStmt>, lines: &[String]) -> Edit {
-    let TimelineStmt::Play(play) = &play_stmt.node else {
-        unreachable!("song_insert_edit on a non-play statement")
-    };
+    let TimelineStmt::Play(play) = &play_stmt.node else { unreachable!("song_insert_edit on a non-play statement") };
     let indent = line_indent(src, play_stmt.span.start);
     let child = child_indent(src, play_stmt);
     let body: String = lines.iter().map(|l| format!("{child}{l}\n")).collect();
@@ -1578,11 +1810,7 @@ fn song_insert_edit(src: &str, play_stmt: &Spanned<TimelineStmt>, lines: &[Strin
 
 /// Inserts lines at the end of the (last) `timeline` block, creating one if there is none.
 fn timeline_insert_edit(src: &str, ast: &MixScript, lines: &[String]) -> Edit {
-    let timeline = ast
-        .items
-        .iter()
-        .rev()
-        .find(|item| matches!(item.node, TopItem::Timeline(_)));
+    let timeline = ast.items.iter().rev().find(|item| matches!(item.node, TopItem::Timeline(_)));
     match timeline {
         Some(item) => {
             let TopItem::Timeline(stmts) = &item.node else { unreachable!() };
@@ -1610,9 +1838,7 @@ fn timeline_insert_edit(src: &str, ast: &MixScript, lines: &[String]) -> Edit {
 /// Edits that set `key = value` properties on a song: replacing existing values, adding the
 /// rest after its last property.
 fn prop_edits(src: &str, play_stmt: &Spanned<TimelineStmt>, props: &[(&str, String)]) -> Vec<Edit> {
-    let TimelineStmt::Play(play) = &play_stmt.node else {
-        unreachable!("prop_edits on a non-play statement")
-    };
+    let TimelineStmt::Play(play) = &play_stmt.node else { unreachable!("prop_edits on a non-play statement") };
     let mut edits = Vec::new();
     let mut missing = Vec::new();
     for (key, value) in props {
@@ -1638,10 +1864,7 @@ fn prop_edits(src: &str, play_stmt: &Spanned<TimelineStmt>, props: &[(&str, Stri
 }
 
 fn find_placement(mix: &CompiledMix, id: u64) -> Result<&TrackPlacement, DslError> {
-    mix.placements
-        .iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| DslError::Patch(format!("song placement {id} not found")))
+    mix.placements.iter().find(|p| p.id == id).ok_or_else(|| DslError::Patch(format!("song placement {id} not found")))
 }
 
 /// Mix beat of a song's beat 0, the origin of its effects' times.
@@ -1695,10 +1918,7 @@ fn adoptable_deck_effects(
     song: &TrackPlacement,
 ) -> (Vec<NodeId>, Vec<String>) {
     let zero = zero_beat(song);
-    let (lo, hi) = (
-        song.set_start_beat - EDGE_EPS_BEATS,
-        song.set_start_beat + song.duration_beats + EDGE_EPS_BEATS,
-    );
+    let (lo, hi) = (song.set_start_beat - EDGE_EPS_BEATS, song.set_start_beat + song.duration_beats + EDGE_EPS_BEATS);
     // Every keyframe of each statement, with whether it is adoptable.
     let mut per_stmt: HashMap<NodeId, (bool, Vec<(u64, f64)>)> = HashMap::new();
     for track in &mix.automations {
@@ -1732,32 +1952,20 @@ fn adoptable_deck_effects(
             },
             TimelineStmt::Ramp(r) => match &r.target {
                 TargetExpr::DeckField { path, .. } => beat_of(r.from_val.id).and_then(|b0| {
-                    let mut out = format!(
-                        "ramp {} from {} at {}",
-                        path.join("."),
-                        text_of(&r.from_val),
-                        song_time(b0),
-                    );
+                    let mut out =
+                        format!("ramp {} from {} at {}", path.join("."), text_of(&r.from_val), song_time(b0),);
                     for leg in &r.legs {
                         let b = beat_of(leg.to_val.id)?;
-                        let curve = leg
-                            .curve
-                            .as_ref()
-                            .map(|c| format!(" curve {}", c.node))
-                            .unwrap_or_default();
-                        out.push_str(&format!(
-                            " to {} at {}{curve}",
-                            text_of(&leg.to_val),
-                            song_time(b),
-                        ));
+                        let curve = leg.curve.as_ref().map(|c| format!(" curve {}", c.node)).unwrap_or_default();
+                        out.push_str(&format!(" to {} at {}{curve}", text_of(&leg.to_val), song_time(b),));
                     }
                     Some(out)
                 }),
                 _ => None,
             },
-            TimelineStmt::UsePreset(up) => kfs
-                .first()
-                .map(|(_, b)| format!("use preset {} at {}", up.preset_name, song_time(*b))),
+            TimelineStmt::UsePreset(up) => {
+                kfs.first().map(|(_, b)| format!("use preset {} at {}", up.preset_name, song_time(*b)))
+            }
             _ => None,
         };
         if let Some(text) = text {
@@ -1826,6 +2034,36 @@ timeline {
     }
 
     #[test]
+    fn track_bpm_on_a_track_without_a_block_adds_one() {
+        // CORE-7: mid-file and at the end of the file.
+        for src in [
+            "track a \"a.flac\"\ntimeline {\n  play a on deck A at 0b { duration = 16b }\n}\n",
+            "timeline {\n}\ntrack a \"a.flac\"",
+        ] {
+            let mix = compile(src);
+            let out = set_track_bpm(src, &mix, "a", 128.0).unwrap();
+            let ast = parse_script(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+            let decl = track_decl(&ast, "a").unwrap();
+            assert_eq!(decl.path, "a.flac", "{out}");
+            let bpm = decl.props.iter().find(|p| p.key == "bpm").expect("bpm set");
+            assert!(matches!(bpm.value.node, Expr::Number(v, _) if (v - 128.0).abs() < 1e-9), "{out}");
+        }
+    }
+
+    #[test]
+    fn connecting_points_in_two_different_songs_is_refused() {
+        // CORE-6: `b`'s 36b is mix beat 68; copied into `a`'s block it would become mix beat 36.
+        let src = "track a \"a.flac\" {}\ntrack b \"b.flac\" {}\ntimeline {\n  play a on deck A at 0b {\n    duration = 64b\n    point eq.low = 0% at 60b\n  }\n  play b on deck A at 64b {\n    cue_in = 32b\n    duration = 64b\n    point eq.low = 100% at 36b\n  }\n  point deck[A].eq.low = 50% at 70b\n}\n";
+        let mix = compile(src);
+        let kfs = &mix.automations.iter().find(|a| a.target == low("A")).unwrap().keyframes;
+        let origin =
+            |beat: f64| kfs.iter().find(|k| (k.time.beat - beat).abs() < 1e-9).unwrap().origin.clone().unwrap();
+        assert!(connect_keyframes(src, &origin(60.0), &origin(68.0)).is_err());
+        // A song's point and a timeline point are on different grids too.
+        assert!(connect_keyframes(src, &origin(68.0), &origin(70.0)).is_err());
+    }
+
+    #[test]
     fn song_effects_compile_on_the_songs_grid_and_deck() {
         let src = with_template(SCRIPT);
         let mix = compile(&src);
@@ -1875,10 +2113,7 @@ timeline {
         assert_eq!(keyframes(&after, &echo_a()), vec![(28.0, 0.5)]);
         // The deck B fader moves inside song two (50b, and +4b after bar 16.1 = 64b) came
         // along to deck A, 152 beats later; the eq ramp reaching past the song stayed.
-        assert_eq!(
-            keyframes(&after, &ParamTarget::DeckFader { deck: "A".into() }),
-            vec![(202.0, 0.0), (216.0, 1.0)]
-        );
+        assert_eq!(keyframes(&after, &ParamTarget::DeckFader { deck: "A".into() }), vec![(202.0, 0.0), (216.0, 1.0)]);
         assert!(keyframes(&after, &ParamTarget::DeckFader { deck: "B".into() }).is_empty());
         assert_eq!(keyframes(&after, &low("B")), vec![(100.0, 0.0), (120.0, 1.0)]);
         // The emptied `at` block is gone; the adopted lines read on the song's grid.
@@ -1927,16 +2162,8 @@ timeline {
         assert_eq!(keyframes(&after, &echo_a()), vec![(28.0, 0.5)]);
         assert_eq!(keyframes(&after, &low("A")), vec![(48.0, 1.0), (56.0, 0.0)]);
         let second = after.placements.iter().find(|p| p.set_start_beat == 40.0).unwrap();
-        let ramp_owner = after
-            .automations
-            .iter()
-            .find(|a| a.target == low("A"))
-            .unwrap()
-            .keyframes[0]
-            .origin
-            .as_ref()
-            .unwrap()
-            .song;
+        let ramp_owner =
+            after.automations.iter().find(|a| a.target == low("A")).unwrap().keyframes[0].origin.as_ref().unwrap().song;
         assert_eq!(ramp_owner, Some(second.id));
         assert_eq!(second.pitch_mode, mix_types::PitchMode::VinylWarp);
     }
@@ -1947,7 +2174,12 @@ timeline {
         let mix = compile(&src);
         // Inside song one (deck A, 0..64): written on its grid (mix 10 = song beat 42).
         let a = add_effect_keyframe(&src, &mix, "A", 10.0, "eq.high", "20%").unwrap();
-        assert!(a.contains("    ramp eq.low from 100% at 80b to 0% at 88b curve s_curve\n    set eq.high = 20% at 42b\n  }"), "{a}");
+        assert!(
+            a.contains(
+                "    ramp eq.low from 100% at 80b to 0% at 88b curve s_curve\n    set eq.high = 20% at 42b\n  }"
+            ),
+            "{a}"
+        );
         // After song one ends (empty deck space on A): rejected.
         let tail = add_effect_keyframe(&src, &mix, "A", 70.0, "send.echo", "0%");
         assert!(matches!(tail, Err(DslError::Patch(_))), "expected rejection after song ends, got {tail:?}");
@@ -1955,7 +2187,8 @@ timeline {
         let c = add_effect_keyframe(&src, &mix, "C", 10.0, "fader", "50%");
         assert!(matches!(c, Err(DslError::Patch(_))), "expected rejection on empty deck, got {c:?}");
         // Gap before a delayed song starts: rejected.
-        let delayed = "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 16b {\n    duration = 32b\n  }\n}\n";
+        let delayed =
+            "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 16b {\n    duration = 32b\n  }\n}\n";
         let before = add_effect_keyframe(delayed, &compile(delayed), "A", 8.0, "eq.low", "50%");
         assert!(matches!(before, Err(DslError::Patch(_))), "expected rejection before song starts, got {before:?}");
         // Exact song boundary (within EDGE_EPS_BEATS) still attaches cleanly and clamps to song bounds.
@@ -1967,7 +2200,10 @@ timeline {
         // A song without a block gets one.
         let bare = "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 0b\n}\n";
         let out = add_effect_keyframe(bare, &compile(bare), "A", 4.0, "fader", "0%").unwrap();
-        assert_eq!(out, "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 0b {\n    set fader = 0% at 4b\n  }\n}\n");
+        assert_eq!(
+            out,
+            "track one \"one.flac\" {}\ntimeline {\n  play one on deck A at 0b {\n    set fader = 0% at 4b\n  }\n}\n"
+        );
         compile(&out);
     }
 
@@ -1985,11 +2221,7 @@ timeline {
                 .unwrap()
                 .0
         };
-        let out = delete_statements(
-            &src,
-            &[id_of("set send.echo"), id_of("set deck[B].fader = 100%")],
-        )
-        .unwrap();
+        let out = delete_statements(&src, &[id_of("set send.echo"), id_of("set deck[B].fader = 100%")]).unwrap();
         assert!(!out.contains("echo throw"), "trailing comment goes with its line: {out}");
         assert!(!out.contains("at bar 16.1"), "emptied at block remains: {out}");
         assert!(out.contains("    pitch_mode = vinyl_warp\n    ramp eq.low"), "{out}");
@@ -2015,7 +2247,8 @@ timeline {
         let mix = compile(&src);
         let p1 = play_id(&mix, 1);
 
-        let updated = set_song_props(&src, p1, &[("pitch_mode", "key_lock".into()), ("gain_trim", "-2.5dB".into())]).unwrap();
+        let updated =
+            set_song_props(&src, p1, &[("pitch_mode", "key_lock".into()), ("gain_trim", "-2.5dB".into())]).unwrap();
         assert!(updated.contains("pitch_mode = key_lock"), "{updated}");
         assert!(updated.contains("gain_trim = -2.5dB"), "{updated}");
         let after = compile(&updated);
@@ -2024,18 +2257,21 @@ timeline {
 
         // Empty parts or foreign effect id in split_song returns Err
         assert!(split_song(&src, p1, &[]).is_err());
-        assert!(split_song(
-            &src,
-            p1,
-            &[
-                SongPart { start: 0.0, cue_in: 32.0, duration: 32.0, effects: vec![] },
-                SongPart { start: 32.0, cue_in: 64.0, duration: 32.0, effects: vec![999_999] },
-            ]
-        )
-        .is_err());
+        assert!(
+            split_song(
+                &src,
+                p1,
+                &[
+                    SongPart { start: 0.0, cue_in: 32.0, duration: 32.0, effects: vec![] },
+                    SongPart { start: 32.0, cue_in: 64.0, duration: 32.0, effects: vec![999_999] },
+                ]
+            )
+            .is_err()
+        );
 
         // Template-spawned song cannot be edited before unrolling
-        let tpl_src = "track one \"one.flac\" {}\ntemplate put() { play one on deck A at 0b }\ntimeline { apply put() }\n";
+        let tpl_src =
+            "track one \"one.flac\" {}\ntemplate put() { play one on deck A at 0b }\ntimeline { apply put() }\n";
         let tpl_mix = compile(tpl_src);
         let tpl_id = tpl_mix.placements[0].id;
         assert!(move_song(tpl_src, &tpl_mix, tpl_id, "C", 0.0).is_err());
@@ -2071,15 +2307,17 @@ timeline {
         assert_eq!(keyframes(&moved, &fader_a), vec![(66.0, 0.0), (80.0, 1.0)]);
 
         // Duplicate placement id in batch is rejected atomically.
-        assert!(move_songs(
-            &src,
-            &mix,
-            &[
-                SongMove { placement_id: 1, new_deck: "A".into(), new_start: 8.0 },
-                SongMove { placement_id: 1, new_deck: "B".into(), new_start: 16.0 },
-            ],
-        )
-        .is_err());
+        assert!(
+            move_songs(
+                &src,
+                &mix,
+                &[
+                    SongMove { placement_id: 1, new_deck: "A".into(), new_start: 8.0 },
+                    SongMove { placement_id: 1, new_deck: "B".into(), new_start: 16.0 },
+                ],
+            )
+            .is_err()
+        );
 
         // Setting and clearing a per-song target_bpm override preserves effects cleanly.
         let p2 = play_id(&mix, 2);
@@ -2100,7 +2338,9 @@ timeline {
         let trimmed_mix = compile(&trimmed_intro);
         let with_intro_fx = add_effect_keyframe(&trimmed_intro, &trimmed_mix, "A", 3.5, "fader", "50%").unwrap();
         assert!(with_intro_fx.contains("set fader = 50% at -0.5b"), "{with_intro_fx}");
-        assert!((keyframes(&compile(&with_intro_fx), &ParamTarget::DeckFader { deck: "A".into() })[0].0 - 3.5).abs() < 1e-6);
+        assert!(
+            (keyframes(&compile(&with_intro_fx), &ParamTarget::DeckFader { deck: "A".into() })[0].0 - 3.5).abs() < 1e-6
+        );
 
         // Changing a track's source BPM rescales cue_in, duration, and start across all placements
         // (including split parts) so downbeat alignment and audio bounds remain exact.
@@ -2132,12 +2372,8 @@ timeline {
         // Shaping an existing ramp segment updates or clears `curve s_curve(tension)` cleanly.
         let ramp_src = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntimeline {\n  play one on deck A at 0b {\n    duration = 16b\n    ramp fader from 0% at 0b to 100% at 8b to 0% at 16b\n  }\n}\n";
         let ramp_mix = compile(ramp_src);
-        let kfs = &ramp_mix
-            .automations
-            .iter()
-            .find(|a| matches!(a.target, ParamTarget::DeckFader { .. }))
-            .unwrap()
-            .keyframes;
+        let kfs =
+            &ramp_mix.automations.iter().find(|a| matches!(a.target, ParamTarget::DeckFader { .. })).unwrap().keyframes;
         let curved = set_segment_curve(
             ramp_src,
             kfs[0].origin.as_ref().unwrap(),
@@ -2145,10 +2381,7 @@ timeline {
             Some("s_curve(2.75)"),
         )
         .unwrap();
-        assert!(
-            curved.contains("ramp fader from 0% at 0b to 100% at 8b curve s_curve(2.75) to 0% at 16b"),
-            "{curved}"
-        );
+        assert!(curved.contains("ramp fader from 0% at 0b to 100% at 8b curve s_curve(2.75) to 0% at 16b"), "{curved}");
         let curved_mix = compile(&curved);
         let curved_kfs = &curved_mix
             .automations
@@ -2156,10 +2389,7 @@ timeline {
             .find(|a| matches!(a.target, ParamTarget::DeckFader { .. }))
             .unwrap()
             .keyframes;
-        assert_eq!(
-            curved_kfs[0].curve,
-            mix_types::CurveType::SCurveWeighted { tension: 2.75 }
-        );
+        assert_eq!(curved_kfs[0].curve, mix_types::CurveType::SCurveWeighted { tension: 2.75 });
         let flattened = set_segment_curve(
             &curved,
             curved_kfs[0].origin.as_ref().unwrap(),
@@ -2174,11 +2404,7 @@ timeline {
         let split_mix = compile(split_src);
         let p_id = play_id(&split_mix, 1);
         let starts = song_effect_starts(split_src, &split_mix, 1).unwrap();
-        let right_fx: Vec<NodeId> = starts
-            .iter()
-            .filter(|(_, b)| **b >= 16.0)
-            .map(|(id, _)| *id)
-            .collect();
+        let right_fx: Vec<NodeId> = starts.iter().filter(|(_, b)| **b >= 16.0).map(|(id, _)| *id).collect();
         let cut = split_song(
             split_src,
             p_id,
@@ -2200,16 +2426,9 @@ timeline {
         let merged_mix = compile(&merged);
         assert_eq!(merged_mix.placements.len(), 1);
         assert!((merged_mix.placements[0].duration_beats - 32.0).abs() < 1e-6);
+        assert_eq!(keyframes(&merged_mix, &ParamTarget::DeckFader { deck: "A".into() }).len(), 2);
         assert_eq!(
-            keyframes(&merged_mix, &ParamTarget::DeckFader { deck: "A".into() }).len(),
-            2
-        );
-        assert_eq!(
-            keyframes(
-                &merged_mix,
-                &ParamTarget::DeckEq { deck: "A".into(), band: mix_types::EqBand::Low }
-            )
-            .len(),
+            keyframes(&merged_mix, &ParamTarget::DeckEq { deck: "A".into(), band: mix_types::EqBand::Low }).len(),
             2
         );
     }
@@ -2251,11 +2470,24 @@ timeline {
 
         // Only songs can be replaced.
         let fx_id = mix.automations[0].keyframes[0].origin.as_ref().unwrap().stmt_id;
-        assert!(replace_songs_with_track(src, &[fx_id], &BouncedTrack {
-            track_id: "x", path: "x.flac", bpm: 120.0, downbeat_sec: 0.0, lufs: -14.0,
-            deck: "A", start: 0.0, cue_in: 0.0, duration: 4.0,
-        })
-        .is_err());
+        assert!(
+            replace_songs_with_track(
+                src,
+                &[fx_id],
+                &BouncedTrack {
+                    track_id: "x",
+                    path: "x.flac",
+                    bpm: 120.0,
+                    downbeat_sec: 0.0,
+                    lufs: -14.0,
+                    deck: "A",
+                    start: 0.0,
+                    cue_in: 0.0,
+                    duration: 4.0,
+                }
+            )
+            .is_err()
+        );
     }
 
     const SET: &str = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntrack two \"two.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntimeline {\n  play one on deck A at 0b {\n    duration = 64b\n  }\n  play two on deck B at 48b {\n    duration = 64b\n    ramp fader from 100% at 56b to 0% at 64b\n  }\n  play one on deck A at 70b {\n    duration = 20b\n  }\n  play two on deck A at 96b {\n    cue_in = -2b\n    duration = 64b\n    ramp eq.low from 0% at 0b to 100% at 8b\n  }\n  play one on deck B at 144b {\n    duration = 64b\n  }\n}\n";
@@ -2307,7 +2539,10 @@ timeline {
             vec![(104.0, 1.0), (112.0, 0.0)],
             "song 2's fade-out stays where it was"
         );
-        assert!(out.contains("track fresh \"fresh.flac\" {\n  bpm = 120.00\n  downbeat = 0.500s\n  hash = \"abc123\"\n}"), "{out}");
+        assert!(
+            out.contains("track fresh \"fresh.flac\" {\n  bpm = 120.00\n  downbeat = 0.500s\n  hash = \"abc123\"\n}"),
+            "{out}"
+        );
 
         // After the last song: nothing moves and the whole song plays.
         let last = plan_insert_after(&mix, 5, 70.0).unwrap();
@@ -2324,7 +2559,11 @@ timeline {
         assert_eq!(copied.len(), 2);
         assert_eq!((copied[0].deck.as_str(), copied[0].start), ("B", 48.0), "earliest first");
         assert_eq!(copied[0].track_props, vec!["bpm = 120.00", "downbeat = 0.000s"]);
-        assert!(copied[1].play_text.starts_with("play two on deck A at 96b {\n  cue_in = -2b"), "{}", copied[1].play_text);
+        assert!(
+            copied[1].play_text.starts_with("play two on deck A at 96b {\n  cue_in = -2b"),
+            "{}",
+            copied[1].play_text
+        );
         assert!(copied[1].play_text.ends_with("\n}"), "{}", copied[1].play_text);
 
         // At beat 400 nothing is in the way: same decks, same spacing, same effects.
@@ -2357,9 +2596,13 @@ timeline {
         assert_eq!(decks, vec!["A", "B"]);
 
         // Into another script: the file is declared again under a free id.
-        let other = "track two \"elsewhere.flac\" {}\ntimeline {\n  play two on deck A at 0b {\n    duration = 8b\n  }\n}\n";
+        let other =
+            "track two \"elsewhere.flac\" {}\ntimeline {\n  play two on deck A at 0b {\n    duration = 8b\n  }\n}\n";
         let out = paste_songs(other, &compile(other), &copied[..1], 16.0, None, &|f| format!("../{f}")).unwrap();
-        assert!(out.contains("track two_2 \"../two.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\n\ntimeline"), "{out}");
+        assert!(
+            out.contains("track two_2 \"../two.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\n\ntimeline"),
+            "{out}"
+        );
         let pasted = compile(&out).placements.into_iter().find(|p| p.track_id == "two_2").unwrap();
         assert_eq!((pasted.deck.as_str(), pasted.set_start_beat), ("B", 16.0));
     }
@@ -2394,6 +2637,81 @@ timeline {
         // A song starting at its downbeat: same start, cut to the old end.
         let out = replace_song(SET, &mix, 5, &new_song(400.0)).unwrap();
         let fresh = compile(&out).placements.into_iter().find(|p| p.track_id == "fresh").unwrap();
-        assert_eq!((fresh.deck.as_str(), fresh.set_start_beat, fresh.track_cue_in_beat, fresh.duration_beats), ("B", 144.0, 0.0, 64.0));
+        assert_eq!(
+            (fresh.deck.as_str(), fresh.set_start_beat, fresh.track_cue_in_beat, fresh.duration_beats),
+            ("B", 144.0, 0.0, 64.0)
+        );
+    }
+
+    #[test]
+    fn atomic_stem_solo_mute_and_isolation_run_in_one_edit() {
+        let src = r#"
+track t "t.flac" { bpm = 120 }
+timeline {
+  play t on deck A at 0b {
+    cue_in = 0b
+    duration = 64b
+  }
+}
+"#;
+        let mix = compile(src);
+        let soloed = toggle_clip_stem_solo(src, &mix, 1, StemKind::Vocals).unwrap();
+        let solo_mix = compile(&soloed);
+        assert!(!clip_stem_muted(&solo_mix, 1, StemKind::Vocals));
+        assert!(clip_stem_muted(&solo_mix, 1, StemKind::Drums));
+        assert!(clip_stem_muted(&solo_mix, 1, StemKind::Bass));
+        assert!(clip_stem_muted(&solo_mix, 1, StemKind::Other));
+
+        let unsoloed = toggle_clip_stem_solo(&soloed, &solo_mix, 1, StemKind::Vocals).unwrap();
+        let clean_mix = compile(&unsoloed);
+        for stem in StemKind::ALL {
+            assert!(!clip_stem_muted(&clean_mix, 1, stem));
+        }
+
+        // Adding a lone stem effect triggers automatic isolation mutes over [8, 24] in one pass.
+        let with_effect =
+            add_effect_keyframe_with_mode(&unsoloed, &clean_mix, "A", 8.0, "stem.vocals", "100%", true).unwrap();
+        let after_one =
+            add_effect_keyframe_with_mode(&with_effect, &compile(&with_effect), "A", 24.0, "stem.vocals", "100%", true)
+                .unwrap();
+        let isolated = isolate_stems(&after_one, &clean_mix, &compile(&after_one)).unwrap().unwrap();
+        let iso_mix = compile(&isolated);
+        assert!(clip_stem_muted(&iso_mix, 1, StemKind::Drums));
+        assert!(clip_stem_muted(&iso_mix, 1, StemKind::Bass));
+        assert!(clip_stem_muted(&iso_mix, 1, StemKind::Other));
+
+        // Shaping a second stem lifts the automatic mutes atomically.
+        let with_drums =
+            add_effect_keyframe_with_mode(&isolated, &iso_mix, "A", 12.0, "stem.drums", "50%", true).unwrap();
+        let lifted = isolate_stems(&with_drums, &iso_mix, &compile(&with_drums)).unwrap().unwrap();
+        let lifted_mix = compile(&lifted);
+        assert!(!clip_stem_muted(&lifted_mix, 1, StemKind::Bass));
+        assert!(!clip_stem_muted(&lifted_mix, 1, StemKind::Other));
+    }
+
+    #[test]
+    fn combine_split_chains_merges_multi_part_splits_atomically() {
+        let src = r#"
+track t "t.flac" { bpm = 120 }
+timeline {
+  play t on deck A at 0b {
+    cue_in = 0b
+    duration = 16b
+  }
+  play t on deck A at 16b {
+    cue_in = 16b
+    duration = 16b
+  }
+  play t on deck A at 32b {
+    cue_in = 32b
+    duration = 32b
+  }
+}
+"#;
+        let mix = compile(src);
+        let merged = combine_split_chains(src, &mix, &[vec![1, 2, 3]]).unwrap();
+        let after = compile(&merged);
+        assert_eq!(after.placements.len(), 1);
+        assert_eq!(after.placements[0].duration_beats, 64.0);
     }
 }

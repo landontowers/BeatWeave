@@ -2,6 +2,7 @@
 name = "mix-analysis"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -10,6 +11,9 @@ mix-dsp = { path = "../mix-dsp" }
 serde.workspace = true
 serde_json.workspace = true
 claxon.workspace = true
-flacenc.workspace = true
+libflac-sys.workspace = true
 stratum-dsp.workspace = true
 blake3.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

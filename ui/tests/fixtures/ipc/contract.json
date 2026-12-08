@@ -1,0 +1,218 @@
+{
+  "astPatches": [
+    {
+      "kind": "ReplaceSpan",
+      "byte_start": 10,
+      "byte_end": 25,
+      "replacement": "volume(0.8)"
+    },
+    {
+      "kind": "UpdateKeyframe",
+      "origin": {
+        "node_id": 10,
+        "byte_start": 40,
+        "byte_end": 55,
+        "template_call_id": null,
+        "stmt_id": 3,
+        "song": 1
+      },
+      "replacement": "1.0 at beat 8"
+    },
+    {
+      "kind": "DeleteKeyframe",
+      "origin": {
+        "node_id": 11,
+        "byte_start": 56,
+        "byte_end": 70,
+        "template_call_id": 2,
+        "stmt_id": 3,
+        "song": null
+      }
+    },
+    {
+      "kind": "InsertRampPoint",
+      "stmt_id": 4,
+      "after_node_id": 12,
+      "replacement": "to 0.5 at beat 16"
+    },
+    {
+      "kind": "ConnectKeyframes",
+      "left": {
+        "node_id": 13,
+        "byte_start": 80,
+        "byte_end": 95,
+        "template_call_id": null,
+        "stmt_id": 5,
+        "song": 1
+      },
+      "right": {
+        "node_id": 14,
+        "byte_start": 96,
+        "byte_end": 110,
+        "template_call_id": null,
+        "stmt_id": 6,
+        "song": 1
+      }
+    },
+    {
+      "kind": "SetSegmentCurve",
+      "left": {
+        "node_id": 13,
+        "byte_start": 80,
+        "byte_end": 95,
+        "template_call_id": null,
+        "stmt_id": 5,
+        "song": 1
+      },
+      "right": {
+        "node_id": 14,
+        "byte_start": 96,
+        "byte_end": 110,
+        "template_call_id": null,
+        "stmt_id": 6,
+        "song": 1
+      },
+      "curve": "s-curve"
+    },
+    {
+      "kind": "ExtendFromPoint",
+      "anchor": {
+        "node_id": 15,
+        "byte_start": 120,
+        "byte_end": 135,
+        "template_call_id": null,
+        "stmt_id": 7,
+        "song": 2
+      },
+      "replacement": "to 0.0 at beat 32",
+      "beat_is_after": true
+    },
+    {
+      "kind": "UpdateKeyframe",
+      "origin": {
+        "node_id": 10,
+        "byte_start": 40,
+        "byte_end": 55,
+        "template_call_id": null,
+        "stmt_id": 3,
+        "song": 1
+      },
+      "value": "75%",
+      "beat": 24
+    },
+    {
+      "kind": "DeleteStatements",
+      "ids": [7, 8]
+    },
+    {
+      "kind": "UnrollTemplate",
+      "call_id": 2
+    }
+  ],
+  "setlistEdits": [
+    { "kind": "insert", "index": 0, "flac_paths": ["/music/a.flac", "/music/b.flac"] },
+    { "kind": "remove", "uid": 1 },
+    { "kind": "replace", "uid": 2, "flac_path": "/music/c.flac" },
+    { "kind": "move_range", "first": 0, "last": 1, "before": null },
+    { "kind": "set_joint", "uid": 1, "choice": "auto" },
+    { "kind": "set_master_bpm", "bpm": 126.0 },
+    { "kind": "set_song_bpm", "uid": 2, "bpm": null },
+    { "kind": "rename", "name": "Friday Set" }
+  ],
+  "organizeActions": [
+    { "kind": "create_folder", "name": "House", "parent": null },
+    { "kind": "rename_folder", "id": "f1", "name": "Deep House" },
+    { "kind": "move_folder", "id": "f1", "parent": "f0" },
+    { "kind": "delete_folder", "id": "f1" },
+    { "kind": "move_songs", "hashes": ["aa", "bb"], "folder": "f1" },
+    { "kind": "create_crate", "name": "Opener" },
+    { "kind": "rename_crate", "id": "c1", "name": "Warmup" },
+    { "kind": "delete_crate", "id": "c1" },
+    { "kind": "add_to_crate", "id": "c1", "hashes": ["aa"] },
+    { "kind": "remove_from_crate", "id": "c1", "hashes": ["aa"] }
+  ],
+  "renderOptions": {
+    "block_size": 1024,
+    "click_track": false,
+    "solo_deck": "A",
+    "muted_decks": ["B"]
+  },
+  "setlistViewKeys": {
+    "root": [
+      "can_redo",
+      "can_undo",
+      "editing",
+      "error",
+      "joints",
+      "live_rules",
+      "master_bpm",
+      "name",
+      "path",
+      "songs",
+      "total_beats",
+      "total_sec",
+      "warnings"
+    ],
+    "song": [
+      "artist",
+      "body_bpm",
+      "bpm",
+      "bpm_override",
+      "deck",
+      "duration_beats",
+      "duration_sec",
+      "file",
+      "found",
+      "hash",
+      "path",
+      "rendered",
+      "start_beat",
+      "start_sec",
+      "title",
+      "uid"
+    ],
+    "joint": [
+      "at_beat",
+      "at_sec",
+      "choice",
+      "from_uid",
+      "kind",
+      "pinned_id",
+      "to_uid",
+      "transition",
+      "variants"
+    ],
+    "transition": [
+      "clips",
+      "effects",
+      "entry",
+      "exit",
+      "id",
+      "is_default",
+      "length",
+      "name",
+      "revision"
+    ],
+    "editing": [
+      "from_uid",
+      "id",
+      "kind",
+      "name",
+      "setlist",
+      "to_uid",
+      "workspace"
+    ],
+    "live_rules": [
+      "lock_min_beats",
+      "lock_min_sec",
+      "started_guard_beats"
+    ]
+  },
+  "peakTexels": {
+    "buckets": [
+      { "min": -0.5, "max": 1.0, "rms": 0.4, "low": 1.0, "mid_high": 0.5 },
+      { "min": -3.0, "max": 0.1, "rms": 2.5, "low": 0.0, "mid_high": -0.2 }
+    ],
+    "bytes": [128, 64, 128, 51, 0, 0, 255, 255]
+  }
+}

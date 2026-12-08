@@ -2,6 +2,7 @@
 name = "mix-engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -13,3 +14,7 @@ mix-dsl = { path = "../mix-dsl" }
 serde.workspace = true
 serde_json.workspace = true
 cpal.workspace = true
+
+[dev-dependencies]
+mix-set = { path = "../mix-set" }
+tempfile.workspace = true

@@ -1,15 +1,17 @@
-import { backendIpc } from '../ipc/client';
+import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
 import { findCombinableChains, findPlacementsStraddlingBeat } from '../lib/clipSplitSeam';
+import { modKey } from '../lib/platform';
+import { isolationStatusNote } from '../lib/stemIsolation';
 import type {
   AstPatchPayload,
-  CopiedSong,
-  LibraryEntry,
+  CompiledMix,
   LibrarySnapshot,
-  PeakBucket,
+  PeakTexels,
   ProjectSnapshot,
-  RenderOptions,
   StemKind,
 } from '../ipc/types';
+import { selectionStore } from './selection.svelte';
+import { transportStore } from './transport.svelte';
 
 export type ManipulationKind =
   | 'all'
@@ -46,97 +48,40 @@ export type ManipulationKind =
   | 'riser.mix';
 
 class ProjectStore {
-  snapshot = $state<ProjectSnapshot | null>(null);
-  peaksByTrack = $state<Record<string, PeakBucket[]>>({});
+  // Raw (not deeply reactive): each is replaced whole, never changed in place, and a deep
+  // proxy over a mix's waveforms costs ~100 MB and seconds per song.
+  snapshot = $state.raw<ProjectSnapshot | null>(null);
+  peaksByTrack = $state.raw<Record<string, PeakTexels>>({});
   error = $state<string | null>(null);
-  statusMessage = $state<string>('Create or open a .mix file to begin');
-  isPlaying = $state(false);
-  isPaused = $state(false);
+  statusMessage = $state<string>('');
   isExporting = $state(false);
-  cursorSec = $state(0);
-  cursorBeat = $state(0);
-  currentBpm = $state(128.0);
-  loopRange = $state(false);
-  clickTrack = $state(false);
-  soloDeck = $state<string | null>(null);
-  mutedDecks = $state<string[]>([]);
+  /** The mix export's progress, 0 to 1, while one renders. */
+  exportProgress = $state<number | null>(null);
+  lastExportDir = $state<string | null>(null);
   activeManipulation = $state<ManipulationKind>('all');
-  selectedPlacementIds = $state<number[]>([]);
-  loopSelectMode = $state(false);
-  loopRegion = $state<{ placementId: number; startBeat: number; endBeat: number } | null>(null);
-  loopCount = $state(4);
-  inBeat = $state<number | null>(null);
-  outBeat = $state<number | null>(null);
   undoStack = $state<string[]>([]);
   redoStack = $state<string[]>([]);
-  library = $state<LibrarySnapshot>({
-    tracks: [],
-    total: 0,
-    pending: 0,
-    analyzing: null,
-    ready: 0,
-    failed: 0,
-    stem_splitting: null,
-    stem_queued: 0,
-  });
 
-  private cursorTimer: number | null = null;
   private peakSourceKeys: Record<string, string> = {};
-  private unlistenLibrary: (() => void) | null = null;
+  private peakGeneration = 0;
 
-  get selectedPlacementId(): number | null {
-    return this.selectedPlacementIds.length > 0
-      ? this.selectedPlacementIds[this.selectedPlacementIds.length - 1]
-      : null;
-  }
-
-  set selectedPlacementId(id: number | null) {
-    this.selectedPlacementIds = id === null ? [] : [id];
-  }
-
-  isPlacementSelected(id: number): boolean {
-    return this.selectedPlacementIds.includes(id);
-  }
-
-  selectPlacement(id: number, mode: 'replace' | 'add' | 'toggle' = 'replace') {
-    if (mode === 'replace') {
-      this.selectedPlacementIds = [id];
-    } else if (mode === 'add') {
-      if (!this.selectedPlacementIds.includes(id)) {
-        this.selectedPlacementIds = [...this.selectedPlacementIds, id];
-      }
-    } else {
-      this.selectedPlacementIds = this.selectedPlacementIds.includes(id)
-        ? this.selectedPlacementIds.filter((x) => x !== id)
-        : [...this.selectedPlacementIds, id];
-    }
+  constructor() {
+    transportStore.configure({
+      onStatus: (message) => {
+        this.statusMessage = message;
+      },
+      onError: (err) => {
+        this.error = err;
+      },
+    });
   }
 
   selectAllPlacements() {
     if (!this.snapshot) return;
-    this.selectedPlacementIds = this.snapshot.compiled.placements.map((p) => p.id);
-    if (this.selectedPlacementIds.length > 0) {
-      this.statusMessage = `Selected all ${this.selectedPlacementIds.length} songs`;
+    selectionStore.replaceSelection(this.snapshot.compiled.placements.map((p) => p.id));
+    if (selectionStore.selectedPlacementIds.length > 0) {
+      this.statusMessage = `Selected all ${selectionStore.selectedPlacementIds.length} songs`;
     }
-  }
-
-  clearPlacementSelection() {
-    this.selectedPlacementIds = [];
-    this.loopSelectMode = false;
-    this.loopRegion = null;
-  }
-
-  get renderOptions(): RenderOptions {
-    return {
-      block_size: 512,
-      click_track: this.clickTrack,
-      solo_deck: this.soloDeck,
-      muted_decks: this.mutedDecks,
-    };
-  }
-
-  get hasValidInOut(): boolean {
-    return this.inBeat !== null && this.outBeat !== null && this.outBeat - this.inBeat >= 0.25;
   }
 
   async openProject(path: string) {
@@ -146,121 +91,13 @@ class ProjectStore {
       const snap = await backendIpc.openProject(path);
       this.undoStack = [];
       this.redoStack = [];
-      this.selectedPlacementId = null;
-      this.loopSelectMode = false;
-      this.loopRegion = null;
-      this.inBeat = null;
-      this.outBeat = null;
+      selectionStore.clearPlacementSelection();
+      transportStore.setInOutRange(null, null);
       await this.applySnapshot(snap);
       this.statusMessage = `Loaded ${path}${this.trackLocationNote(snap)}`;
     } catch (e) {
       this.error = String(e);
       this.statusMessage = 'Load failed';
-    }
-  }
-
-  async newProject(path: string) {
-    this.error = null;
-    this.statusMessage = `Creating ${path}...`;
-    try {
-      const snap = await backendIpc.newProject(path);
-      this.undoStack = [];
-      this.redoStack = [];
-      this.selectedPlacementId = null;
-      this.loopSelectMode = false;
-      this.loopRegion = null;
-      this.inBeat = null;
-      this.outBeat = null;
-      await this.applySnapshot(snap);
-      this.statusMessage = `Created ${path}`;
-    } catch (e) {
-      this.error = String(e);
-      this.statusMessage = 'Create failed';
-    }
-  }
-
-  async openLastProject() {
-    try {
-      const snap = await backendIpc.openLastProject();
-      if (!snap) return;
-      this.undoStack = [];
-      this.redoStack = [];
-      this.selectedPlacementId = null;
-      this.loopSelectMode = false;
-      this.loopRegion = null;
-      await this.applySnapshot(snap);
-      this.statusMessage = `Loaded ${snap.script_path ?? 'last mix'}${this.trackLocationNote(snap)}`;
-    } catch {
-      // Ignore startup auto-load failures cleanly
-    }
-  }
-
-  async initLibrary() {
-    try {
-      if (!this.unlistenLibrary) {
-        this.unlistenLibrary = await backendIpc.onLibraryUpdated((snap) => {
-          this.library = snap;
-          void this.relinkMissingTracks();
-        });
-      }
-      this.library = await backendIpc.getLibrary();
-    } catch {
-      // Running outside Tauri WebView
-    }
-  }
-
-  disposeLibraryListener() {
-    this.unlistenLibrary?.();
-    this.unlistenLibrary = null;
-  }
-
-  async importLibraryPaths(paths: string[]) {
-    if (paths.length === 0) return;
-    this.error = null;
-    try {
-      const prevTotal = this.library.total;
-      const snap = await backendIpc.importLibraryPaths(paths);
-      this.library = snap;
-      const added = Math.max(0, snap.total - prevTotal);
-      this.statusMessage =
-        snap.pending > 0
-          ? `Imported ${added || paths.length} track(s); analyzing ${snap.pending} in background`
-          : `Library ready (${snap.total} track(s))`;
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async removeLibraryTrack(path: string) {
-    this.error = null;
-    try {
-      this.library = await backendIpc.removeLibraryTrack(path);
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  libraryEntryForPath(path: string): LibraryEntry | null {
-    return this.library.tracks.find((t) => t.path === path) ?? null;
-  }
-
-  async splitTrackStems(path: string) {
-    this.error = null;
-    try {
-      this.library = await backendIpc.splitTrackStems(path);
-      this.statusMessage = 'Stem separation queued in background…';
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async splitPlacementStems(placementId: number) {
-    this.error = null;
-    try {
-      this.library = await backendIpc.splitPlacementStems(placementId);
-      this.statusMessage = 'Stem separation queued in background…';
-    } catch (e) {
-      this.error = String(e);
     }
   }
 
@@ -276,30 +113,6 @@ class ProjectStore {
     } catch (e) {
       this.error = String(e);
     }
-  }
-
-  private stemStatementIds(placementId: number, stem: StemKind): number[] {
-    const snap = this.snapshot;
-    if (!snap) return [];
-    const p = snap.compiled.placements.find((x) => x.id === placementId);
-    if (!p) return [];
-    const ids = new Set<number>();
-    for (const auto of snap.compiled.automations) {
-      const t = auto.target;
-      if (
-        typeof t === 'object' &&
-        'DeckStem' in t &&
-        t.DeckStem.deck === p.deck &&
-        t.DeckStem.stem === stem
-      ) {
-        for (const kf of auto.keyframes) {
-          if (kf.origin && kf.origin.song === placementId && kf.origin.template_call_id === null) {
-            ids.add(kf.origin.stmt_id);
-          }
-        }
-      }
-    }
-    return [...ids];
   }
 
   clipStemMuted(placementId: number, stem: StemKind): boolean {
@@ -322,80 +135,36 @@ class ProjectStore {
   async setClipStemMute(placementId: number, stem: StemKind, mute: boolean) {
     const snap = this.snapshot;
     if (!snap) return;
-    const p = snap.compiled.placements.find((x) => x.id === placementId);
-    if (!p) return;
     this.error = null;
     const prev = snap.script_text;
     try {
-      const ids = this.stemStatementIds(placementId, stem);
-      let curSnap = snap;
-      if (ids.length > 0) {
-        curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
-      }
-      if (mute) {
-        curSnap = await backendIpc.addEffectKeyframe(
-          p.deck,
-          p.set_start_beat,
-          `stem.${stem}`,
-          '0%',
-          true,
-        );
-        curSnap = await backendIpc.addEffectKeyframe(
-          p.deck,
-          p.set_start_beat + p.duration_beats,
-          `stem.${stem}`,
-          '0%',
-          true,
-        );
-      }
-      if (prev !== curSnap.script_text) this.pushUndo(prev);
-      await this.applySnapshot(curSnap);
+      const next = await backendIpc.setClipStemMute(placementId, stem, mute);
+      if (prev !== next.script_text) this.pushUndo(prev);
+      await this.applySnapshot(next);
     } catch (e) {
       this.error = String(e);
     }
   }
 
+  /**
+   * After a multi-step edit failed partway: the steps that worked are in the engine, so show
+   * them, as one undo step, rather than a script the engine no longer has.
+   */
+  private async adoptPartial(prev: string, start: ProjectSnapshot, reached: ProjectSnapshot) {
+    if (reached === start || reached.script_text === prev) return;
+    this.pushUndo(prev);
+    await this.applySnapshot(reached);
+  }
+
   async toggleClipStemSolo(placementId: number, stem: StemKind) {
     const snap = this.snapshot;
     if (!snap) return;
-    const p = snap.compiled.placements.find((x) => x.id === placementId);
-    if (!p) return;
-    const allStems: StemKind[] = ['vocals', 'drums', 'bass', 'other'];
-    const isAlreadySoloed =
-      !this.clipStemMuted(placementId, stem) &&
-      allStems.filter((s) => s !== stem).every((s) => this.clipStemMuted(placementId, s));
-
     this.error = null;
     const prev = snap.script_text;
     try {
-      let curSnap = snap;
-      for (const s of allStems) {
-        const ids = this.stemStatementIds(placementId, s);
-        if (ids.length > 0) {
-          curSnap = await backendIpc.applyAstPatch({ kind: 'DeleteStatements', ids });
-        }
-      }
-      if (!isAlreadySoloed) {
-        for (const s of allStems) {
-          if (s === stem) continue;
-          curSnap = await backendIpc.addEffectKeyframe(
-            p.deck,
-            p.set_start_beat,
-            `stem.${s}`,
-            '0%',
-            true,
-          );
-          curSnap = await backendIpc.addEffectKeyframe(
-            p.deck,
-            p.set_start_beat + p.duration_beats,
-            `stem.${s}`,
-            '0%',
-            true,
-          );
-        }
-      }
-      if (prev !== curSnap.script_text) this.pushUndo(prev);
-      await this.applySnapshot(curSnap);
+      const next = await backendIpc.toggleClipStemSolo(placementId, stem);
+      if (prev !== next.script_text) this.pushUndo(prev);
+      await this.applySnapshot(next);
     } catch (e) {
       this.error = String(e);
     }
@@ -408,10 +177,7 @@ class ProjectStore {
     try {
       const snap = await backendIpc.setDeckCount(count);
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.mutedDecks = this.mutedDecks.filter((d) => snap.compiled.decks.includes(d));
-      if (this.soloDeck && !snap.compiled.decks.includes(this.soloDeck)) {
-        this.soloDeck = null;
-      }
+      transportStore.pruneDecks(snap.compiled.decks);
       await this.applySnapshot(snap);
       this.statusMessage = `Decks: ${snap.compiled.decks.join(', ')}`;
     } catch (e) {
@@ -431,69 +197,6 @@ class ProjectStore {
     } catch (e) {
       this.error = String(e);
     }
-  }
-
-  async setEchoTime(beats: number) {
-    if (!this.snapshot || !Number.isFinite(beats)) return;
-    this.error = null;
-    const prev = this.snapshot.script_text;
-    try {
-      const snap = await backendIpc.setEchoTime(beats);
-      if (prev !== snap.script_text) this.pushUndo(prev);
-      await this.applySnapshot(snap);
-      this.statusMessage = `Set default echo time to ${beats}b`;
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async toggleSoloDeck(deck: string | null) {
-    this.soloDeck = deck === null || this.soloDeck === deck ? null : deck;
-    if (this.isPlaying) {
-      await this.play(this.cursorSec);
-    }
-  }
-
-  async toggleMuteDeck(deck: string) {
-    if (this.mutedDecks.includes(deck)) {
-      this.mutedDecks = this.mutedDecks.filter((d) => d !== deck);
-    } else {
-      this.mutedDecks = [...this.mutedDecks, deck];
-    }
-    if (this.isPlaying) {
-      await this.play(this.cursorSec);
-    }
-  }
-
-  async toggleClickTrack() {
-    this.clickTrack = !this.clickTrack;
-    if (this.isPlaying) {
-      await this.play(this.cursorSec);
-    }
-  }
-
-  setInPointAtCursor() {
-    const b = Math.max(0, this.cursorBeat);
-    this.inBeat = b;
-    if (this.outBeat === null || this.outBeat <= b) {
-      this.outBeat = b + 16;
-    }
-    this.statusMessage = `Set In–Out range: ${this.inBeat.toFixed(2)}b – ${this.outBeat.toFixed(2)}b`;
-  }
-
-  setOutPointAtCursor() {
-    const b = Math.max(0.25, this.cursorBeat);
-    if (this.inBeat === null || this.inBeat >= b) {
-      this.inBeat = Math.max(0, b - 16);
-    }
-    this.outBeat = b;
-    this.statusMessage = `Set In–Out range: ${this.inBeat.toFixed(2)}b – ${this.outBeat.toFixed(2)}b`;
-  }
-
-  clearInOutRange() {
-    this.inBeat = null;
-    this.outBeat = null;
-    this.statusMessage = 'Cleared In–Out range';
   }
 
   async addSongToDeck(
@@ -553,7 +256,7 @@ class ProjectStore {
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       const added = snap.compiled.placements.find((p) => !oldTracks.has(p.track_id));
-      this.selectedPlacementIds = added ? [added.id] : [];
+      selectionStore.setSelectedPlacement(added ? added.id : null);
       this.libraryAction = null;
       this.statusMessage =
         kind === 'insert'
@@ -567,12 +270,13 @@ class ProjectStore {
 
   /** Copies the selected songs, with their effects. */
   async copySelectedPlacements(): Promise<boolean> {
-    const ids = [...this.selectedPlacementIds];
+    const ids = [...selectionStore.selectedPlacementIds];
     if (!this.snapshot || ids.length === 0) return false;
     this.error = null;
     try {
-      this.clipboard = await backendIpc.copySongs(ids);
-      const n = this.clipboard.length;
+      const copied = await backendIpc.copySongs(ids);
+      selectionStore.setClipboard(copied);
+      const n = copied.length;
       this.statusMessage = `Copied ${n} song${n === 1 ? '' : 's'}`;
       return true;
     } catch (e) {
@@ -583,10 +287,10 @@ class ProjectStore {
 
   /** Copies the selected songs, then removes them. */
   async cutSelectedPlacements() {
-    const ids = [...this.selectedPlacementIds];
+    const ids = [...selectionStore.selectedPlacementIds];
     if (!(await this.copySelectedPlacements())) return;
     await this.removePlacements(ids);
-    const n = this.clipboard.length;
+    const n = selectionStore.clipboard.length;
     this.statusMessage = `Cut ${n} song${n === 1 ? '' : 's'}`;
   }
 
@@ -596,20 +300,20 @@ class ProjectStore {
    * selects them.
    */
   async pasteClipboard(atBeat: number, deck: string | null = null) {
-    if (!this.snapshot || this.clipboard.length === 0) return;
+    if (!this.snapshot || selectionStore.clipboard.length === 0) return;
     const key = (p: { track_id: string; deck: string; set_start_beat: number }) =>
       `${p.track_id}|${p.deck}|${p.set_start_beat.toFixed(3)}`;
     const before = new Set(this.snapshot.compiled.placements.map(key));
     const prev = this.snapshot.script_text;
     this.error = null;
     try {
-      const snap = await backendIpc.pasteSongs(this.clipboard, Math.max(0, atBeat), deck);
+      const snap = await backendIpc.pasteSongs(selectionStore.clipboard, Math.max(0, atBeat), deck);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.selectedPlacementIds = snap.compiled.placements
-        .filter((p) => !before.has(key(p)))
-        .map((p) => p.id);
-      const n = this.clipboard.length;
+      selectionStore.replaceSelection(
+        snap.compiled.placements.filter((p) => !before.has(key(p))).map((p) => p.id),
+      );
+      const n = selectionStore.clipboard.length;
       this.statusMessage = `Pasted ${n} song${n === 1 ? '' : 's'}`;
     } catch (e) {
       this.error = String(e);
@@ -660,12 +364,12 @@ class ProjectStore {
           ? await backendIpc.removeSongPlacement(placementIds[0])
           : await backendIpc.removeSongPlacements(placementIds);
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.selectedPlacementIds = this.selectedPlacementIds.filter((id) => !removedSet.has(id));
-      if (this.loopRegion && removedSet.has(this.loopRegion.placementId)) {
-        this.loopRegion = null;
+      selectionStore.replaceSelection(selectionStore.selectedPlacementIds.filter((id) => !removedSet.has(id)));
+      if (selectionStore.loopRegion && removedSet.has(selectionStore.loopRegion.placementId)) {
+        selectionStore.setLoopRegion(null);
       }
       if (snap.compiled.placements.length === 0) {
-        this.cursorBeat = 0;
+        transportStore.setCursorPreview(0);
       }
       await this.applySnapshot(snap);
       this.statusMessage =
@@ -716,14 +420,14 @@ class ProjectStore {
   }
 
   async splitSelectedAtCursor() {
-    if (!this.snapshot || this.selectedPlacementIds.length === 0) return;
+    if (!this.snapshot || selectionStore.selectedPlacementIds.length === 0) return;
     const selected = this.snapshot.compiled.placements.filter((p) =>
-      this.selectedPlacementIds.includes(p.id),
+      selectionStore.isPlacementSelected(p.id),
     );
-    const targets = findPlacementsStraddlingBeat(selected, this.cursorBeat);
+    const targets = findPlacementsStraddlingBeat(selected, transportStore.cursorBeat);
     if (targets.length === 0) return;
 
-    const splitBeat = this.cursorBeat;
+    const splitBeat = transportStore.cursorBeat;
     const pendingKeys = targets.map((p) => ({
       deck: p.deck,
       track_id: p.track_id,
@@ -733,8 +437,9 @@ class ProjectStore {
 
     this.error = null;
     const prev = this.snapshot.script_text;
+    const start = this.snapshot;
+    let snap = start;
     try {
-      let snap = this.snapshot;
       for (const target of pendingKeys) {
         const match = snap.compiled.placements.find(
           (p) =>
@@ -747,7 +452,7 @@ class ProjectStore {
         snap = await backendIpc.splitSongPlacement(match.id, splitBeat);
       }
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.selectedPlacementId = null;
+      selectionStore.setSelectedPlacement(null);
       await this.applySnapshot(snap);
       this.statusMessage =
         pendingKeys.length > 1
@@ -755,13 +460,12 @@ class ProjectStore {
           : `Split song at ${splitBeat.toFixed(2)}b`;
     } catch (e) {
       this.error = String(e);
+      await this.adoptPartial(prev, start, snap);
     }
   }
 
   /** True while songs are being rendered into a combined file. */
   bouncing = $state(false);
-  /** Songs copied with Copy/Cut, kept across projects until the app closes. */
-  clipboard = $state<CopiedSong[]>([]);
 
   /**
    * Set while the Library is picking a song to insert after, or to replace, a song: its add
@@ -777,9 +481,9 @@ class ProjectStore {
    * songs is rendered into one new file (`bounceSelectedPlacements`).
    */
   async combineSelectedPlacements() {
-    if (!this.snapshot || this.selectedPlacementIds.length < 2) return;
+    if (!this.snapshot || selectionStore.selectedPlacementIds.length < 2) return;
     const selected = this.snapshot.compiled.placements.filter((p) =>
-      this.selectedPlacementIds.includes(p.id),
+      selectionStore.isPlacementSelected(p.id),
     );
     const chains = findCombinableChains(selected);
     if (chains.reduce((n, chain) => n + chain.length, 0) < selected.length) {
@@ -791,33 +495,12 @@ class ProjectStore {
       deck: chain[0].deck,
       track_id: chain[0].track_id,
       leftStart: chain[0].set_start_beat,
-      rightStarts: chain.slice(1).map((p) => p.set_start_beat),
     }));
 
     this.error = null;
     const prev = this.snapshot.script_text;
     try {
-      let snap = this.snapshot;
-      let mergedCount = 0;
-      for (const spec of chainSpecs) {
-        for (const rightStart of spec.rightStarts) {
-          const left = snap.compiled.placements.find(
-            (p) =>
-              p.deck === spec.deck &&
-              p.track_id === spec.track_id &&
-              Math.abs(p.set_start_beat - spec.leftStart) < 0.02,
-          );
-          const right = snap.compiled.placements.find(
-            (p) =>
-              p.deck === spec.deck &&
-              p.track_id === spec.track_id &&
-              Math.abs(p.set_start_beat - rightStart) < 0.02,
-          );
-          if (!left || !right) break;
-          snap = await backendIpc.combineSplitPlacements(left.id, right.id);
-          mergedCount++;
-        }
-      }
+      const snap = await backendIpc.combineSplitChains(chains.map((chain) => chain.map((p) => p.id)));
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       const nextSelected: number[] = [];
@@ -830,9 +513,9 @@ class ProjectStore {
         );
         if (merged) nextSelected.push(merged.id);
       }
-      this.selectedPlacementIds = nextSelected;
+      selectionStore.replaceSelection(nextSelected);
       this.statusMessage =
-        mergedCount > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
+        chainSpecs.length > 0 ? 'Combined selected split clips' : 'No combinable split clips found';
     } catch (e) {
       this.error = String(e);
     }
@@ -840,8 +523,18 @@ class ProjectStore {
 
   /** Renders the selected songs into one new file that takes their place (a mashup). */
   async bounceSelectedPlacements() {
-    if (!this.snapshot || this.bouncing || this.selectedPlacementIds.length < 2) return;
-    const ids = [...this.selectedPlacementIds];
+    if (!this.snapshot || this.bouncing || selectionStore.selectedPlacementIds.length < 2) return;
+    if (this.snapshot.doc_kind === 'TransitionWorkspace') {
+      const onSongDecks = this.snapshot.compiled.placements.some(
+        (p) => selectionStore.isPlacementSelected(p.id) && (p.deck === 'A' || p.deck === 'B'),
+      );
+      if (onSongDecks) {
+        this.error =
+          "Can't combine the transition's songs (decks A and B) into a file: they must stay the two library songs. Copy them to deck C or D first to make a clip from them, or put split parts back end to end.";
+        return;
+      }
+    }
+    const ids = [...selectionStore.selectedPlacementIds];
     const prev = this.snapshot.script_text;
     const oldTracks = new Set(Object.keys(this.snapshot.compiled.tracks));
     this.error = null;
@@ -853,7 +546,7 @@ class ProjectStore {
       await this.applySnapshot(snap);
       // The new song is the one playing a track the mix did not have before.
       const added = snap.compiled.placements.find((p) => !oldTracks.has(p.track_id));
-      this.selectedPlacementIds = added ? [added.id] : [];
+      selectionStore.setSelectedPlacement(added ? added.id : null);
       this.statusMessage = `Combined ${ids.length} songs into ${added?.track_id ?? 'a new file'}`;
     } catch (e) {
       this.error = String(e);
@@ -879,7 +572,7 @@ class ProjectStore {
             p.track_id === left.track_id &&
             Math.abs(p.set_start_beat - left.set_start_beat) < 0.02,
         );
-        this.selectedPlacementId = merged ? merged.id : null;
+        selectionStore.setSelectedPlacement(merged ? merged.id : null);
       }
       this.statusMessage = 'Combined split clips';
     } catch (e) {
@@ -888,17 +581,16 @@ class ProjectStore {
   }
 
   async applyLoopRegion() {
-    if (!this.snapshot || !this.loopRegion) return;
-    const { placementId, startBeat, endBeat } = this.loopRegion;
-    const count = Math.max(2, Math.min(64, Math.round(this.loopCount || 2)));
+    if (!this.snapshot || !selectionStore.loopRegion) return;
+    const { placementId, startBeat, endBeat } = selectionStore.loopRegion;
+    const count = Math.max(2, Math.min(64, Math.round(selectionStore.loopCount || 2)));
     this.error = null;
     const prev = this.snapshot.script_text;
     try {
       const snap = await backendIpc.loopSongRegion(placementId, startBeat, endBeat, count);
       if (prev !== snap.script_text) this.pushUndo(prev);
-      this.loopRegion = null;
-      this.loopSelectMode = false;
-      this.selectedPlacementId = null;
+      selectionStore.setLoopSelectMode(false);
+      selectionStore.setSelectedPlacement(null);
       await this.applySnapshot(snap);
       this.statusMessage = `Looped ${(endBeat - startBeat).toFixed(2)}b region ×${count}`;
     } catch (e) {
@@ -979,10 +671,13 @@ class ProjectStore {
       const snap = await backendIpc.setTempoMode(manualBpm);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
+      const scripted = (text: string) => (text.match(/^\s*(ramp|set)\s+tempo\b/gm) ?? []).length;
+      const dropped = scripted(prev) - scripted(snap.script_text);
       this.statusMessage =
-        manualBpm !== null
+        (manualBpm !== null
           ? `Manual tempo lock: ${manualBpm.toFixed(1)} BPM (auto crossfade off)`
-          : 'Auto tempo crossfade enabled';
+          : 'Auto tempo crossfade enabled') +
+        (dropped > 0 ? ` · removed ${dropped} scripted tempo change${dropped === 1 ? '' : 's'} (${modKey}Z to undo)` : '');
     } catch (e) {
       this.error = String(e);
     }
@@ -1006,13 +701,15 @@ class ProjectStore {
   async patchAst(patch: AstPatchPayload) {
     this.error = null;
     const prev = this.snapshot?.script_text;
+    const before = this.snapshot?.compiled;
     try {
       const snap = await backendIpc.applyAstPatch(patch);
+      this.isolationNote = before ? isolationStatusNote(before, snap.compiled) : null;
       if (prev !== undefined && prev !== snap.script_text) {
         this.pushUndo(prev);
       }
       await this.applySnapshot(snap);
-      this.statusMessage = 'Updated mix timeline';
+      this.statusMessage = this.isolationNote ?? 'Updated mix timeline';
     } catch (e) {
       this.error = String(e);
     }
@@ -1029,11 +726,13 @@ class ProjectStore {
     if (!this.snapshot) return;
     this.error = null;
     const prev = this.snapshot.script_text;
+    const before = this.snapshot.compiled;
     try {
       const snap = await backendIpc.addEffectKeyframe(deck, beat, path, value, connected);
+      this.isolationNote = isolationStatusNote(before, snap.compiled);
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
-      this.statusMessage = `Added ${connected ? '' : 'unconnected '}${path} ${connected ? 'keyframe' : 'point'} @ ${beat.toFixed(2)}b`;
+      this.statusMessage = this.isolationNote ?? `Added ${connected ? '' : 'unconnected '}${path} ${connected ? 'keyframe' : 'point'} @ ${beat.toFixed(2)}b`;
     } catch (e) {
       this.error = String(e);
     }
@@ -1043,7 +742,9 @@ class ProjectStore {
   async clearEffects(ids: number[], summary: string) {
     if (!this.snapshot || ids.length === 0) return;
     await this.patchAst({ kind: 'DeleteStatements', ids });
-    if (!this.error) this.statusMessage = summary;
+    if (!this.error) {
+      this.statusMessage = this.isolationNote ? `${summary} · ${this.isolationNote}` : summary;
+    }
   }
 
   /**
@@ -1058,153 +759,49 @@ class ProjectStore {
     return true;
   }
 
-  async undo() {
-    if (this.undoStack.length === 0 || !this.snapshot) return;
-    const prev = this.undoStack[this.undoStack.length - 1];
-    this.undoStack = this.undoStack.slice(0, -1);
-    this.redoStack = [...this.redoStack, this.snapshot.script_text];
+  private historyBusy = false;
+
+  private async stepHistory(direction: 'undo' | 'redo') {
+    if (this.historyBusy || !this.snapshot) return;
+    const source = direction === 'undo' ? this.undoStack : this.redoStack;
+    if (source.length === 0) return;
+    const targetText = source[source.length - 1];
+    const currentText = this.snapshot.script_text;
+    this.historyBusy = true;
     this.error = null;
     try {
-      const snap = await backendIpc.updateScriptText(prev, true);
+      const snap = await backendIpc.updateScriptText(targetText, true);
+      if (direction === 'undo') {
+        this.undoStack = this.undoStack.slice(0, -1);
+        this.redoStack = [...this.redoStack, currentText];
+        this.statusMessage = 'Undid last edit';
+      } else {
+        this.redoStack = this.redoStack.slice(0, -1);
+        this.undoStack = [...this.undoStack, currentText];
+        this.statusMessage = 'Redid edit';
+      }
       await this.applySnapshot(snap);
-      this.statusMessage = 'Undid last edit';
     } catch (e) {
       this.error = String(e);
+    } finally {
+      this.historyBusy = false;
     }
   }
 
-  async redo() {
-    if (this.redoStack.length === 0 || !this.snapshot) return;
-    const next = this.redoStack[this.redoStack.length - 1];
-    this.redoStack = this.redoStack.slice(0, -1);
-    this.undoStack = [...this.undoStack, this.snapshot.script_text];
-    this.error = null;
-    try {
-      const snap = await backendIpc.updateScriptText(next, true);
-      await this.applySnapshot(snap);
-      this.statusMessage = 'Redid edit';
-    } catch (e) {
-      this.error = String(e);
-    }
+  async undo() {
+    await this.stepHistory('undo');
   }
+
+  async redo() {
+    await this.stepHistory('redo');
+  }
+
+  /** What the last effect edit's automatic stem isolation did, for the status line. */
+  private isolationNote: string | null = null;
 
   private pushUndo(prevText: string) {
     this.undoStack = [...this.undoStack.slice(-99), prevText];
     this.redoStack = [];
-  }
-
-  async play(startSec?: number, endSec?: number | null) {
-    if (!this.snapshot) return;
-    this.error = null;
-    let from = startSec ?? this.cursorSec ?? 0;
-    let to: number | null = endSec !== undefined ? endSec : null;
-
-    if (startSec === undefined && this.loopRange && this.hasValidInOut) {
-      try {
-        const pIn = await backendIpc.beatToSeconds(this.inBeat!);
-        const pOut = await backendIpc.beatToSeconds(this.outBeat!);
-        if (from < pIn.sec || from >= pOut.sec) {
-          from = pIn.sec;
-        }
-        to = pOut.sec;
-      } catch {
-        // fallback to full range
-      }
-    }
-
-    this.statusMessage = `Starting live playback from ${from.toFixed(1)}s...`;
-    try {
-      await backendIpc.playRange(from, to, this.loopRange, this.renderOptions);
-      this.isPlaying = true;
-      this.isPaused = false;
-      this.statusMessage = 'Playing';
-      this.startCursorPolling();
-    } catch (e) {
-      this.error = String(e);
-      this.statusMessage = `Playback error: ${this.error}`;
-    }
-  }
-
-  async seekToBeat(beat: number) {
-    if (!this.snapshot) return;
-    const clampedBeat = Math.max(0, beat);
-    this.cursorBeat = clampedBeat;
-    try {
-      const pos = await backendIpc.beatToSeconds(clampedBeat);
-      this.cursorSec = pos.sec;
-      this.currentBpm = pos.bpm;
-      if (this.isPlaying) {
-        await this.play(pos.sec, null);
-      } else if (this.isPaused) {
-        this.isPaused = false;
-        await backendIpc.stopPlayback();
-      }
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async togglePlayPause() {
-    if (!this.snapshot) return;
-    this.error = null;
-    try {
-      if (this.isPlaying) {
-        await backendIpc.pausePlayback(true);
-        this.isPlaying = false;
-        this.isPaused = true;
-      } else if (this.isPaused) {
-        await backendIpc.pausePlayback(false);
-        this.isPlaying = true;
-        this.isPaused = false;
-        this.startCursorPolling();
-      } else {
-        await this.play();
-      }
-    } catch (e) {
-      this.error = String(e);
-    }
-  }
-
-  async stop() {
-    await backendIpc.stopPlayback();
-    this.isPlaying = false;
-    this.isPaused = false;
-    this.stopCursorPolling();
-  }
-
-  private songBoundaries(): number[] {
-    const snap = this.snapshot;
-    if (!snap) return [0];
-    const pts = new Set<number>([0]);
-    for (const p of snap.compiled.placements) {
-      pts.add(p.set_start_beat);
-      pts.add(p.set_start_beat + p.duration_beats);
-    }
-    return Array.from(pts).sort((a, b) => a - b);
-  }
-
-  async skipToMixStart() {
-    await this.seekToBeat(0);
-  }
-
-  async skipToMixEnd() {
-    const pts = this.songBoundaries();
-    const end = pts[pts.length - 1] ?? 0;
-    await this.seekToBeat(end);
-  }
-
-  async skipPrevSong() {
-    const pts = this.songBoundaries();
-    const cur = this.cursorBeat;
-    const prev = [...pts].reverse().find((b) => b < cur - 0.5);
-    await this.seekToBeat(prev ?? 0);
-  }
-
-  async skipNextSong() {
-    const pts = this.songBoundaries();
-    const cur = this.cursorBeat;
-    const next = pts.find((b) => b > cur + 0.5);
-    await this.seekToBeat(next ?? (pts[pts.length - 1] ?? 0));
   }
 
   async exportBundle(name: string, sliceOnly: boolean, exportCue = true) {
@@ -1212,13 +809,18 @@ class ProjectStore {
     const cleanName = name.trim() || 'mix_export';
     this.error = null;
     this.isExporting = true;
+    this.exportProgress = 0;
+    this.lastExportDir = null;
     this.statusMessage = `Rendering 24-bit FLAC for "${cleanName}"...`;
+    const unlisten = await backendIpc.onRenderProgress((f) => {
+      if (this.isExporting) this.exportProgress = f;
+    });
     try {
       let from: number | null = null;
       let to: number | null = null;
-      if (sliceOnly && this.hasValidInOut) {
-        const pIn = await backendIpc.beatToSeconds(this.inBeat!);
-        const pOut = await backendIpc.beatToSeconds(this.outBeat!);
+      if (sliceOnly && transportStore.hasValidInOut) {
+        const pIn = await backendIpc.beatToSeconds(transportStore.inBeat!);
+        const pOut = await backendIpc.beatToSeconds(transportStore.outBeat!);
         from = pIn.sec;
         to = pOut.sec;
       }
@@ -1226,15 +828,31 @@ class ProjectStore {
         cleanName,
         from,
         to,
-        this.renderOptions,
+        transportStore.renderOptions,
         exportCue,
       );
+      this.lastExportDir = dir;
       this.statusMessage = `Exported bundle to ${dir}`;
     } catch (e) {
-      this.error = String(e);
-      this.statusMessage = 'Export failed';
+      if (String(e).includes(EXPORT_CANCELLED)) {
+        this.statusMessage = 'Export cancelled';
+      } else {
+        this.error = String(e);
+        this.statusMessage = 'Export failed';
+      }
     } finally {
+      unlisten();
       this.isExporting = false;
+      this.exportProgress = null;
+    }
+  }
+
+  /** Stops the export that is rendering (the mix's or the setlist's). */
+  async cancelExport() {
+    try {
+      await backendIpc.cancelExport();
+    } catch (e) {
+      this.error = String(e);
     }
   }
 
@@ -1278,13 +896,13 @@ class ProjectStore {
    * When the library gains a file named like one of the open mix's missing songs, recompiles
    * the mix (without saving) so the song is found there.
    */
-  private async relinkMissingTracks() {
+  async relinkMissingTracks(libSnap: LibrarySnapshot) {
     const snap = this.snapshot;
     const missing = snap?.missing_tracks ?? [];
-    if (!snap || missing.length === 0 || !this.library) return;
+    if (!snap || missing.length === 0 || !libSnap) return;
     const fileName = (p: string) => (p.split(/[\\/]/).pop() ?? '').toLowerCase();
     const wanted = new Set(missing.map((m) => fileName(m.path)));
-    const fresh = this.library.tracks.filter(
+    const fresh = libSnap.tracks.filter(
       (t) => wanted.has(fileName(t.path)) && !this.relinkTried.has(t.path),
     );
     if (fresh.length === 0) return;
@@ -1305,18 +923,39 @@ class ProjectStore {
     }
   }
 
+  /** Takes a snapshot the backend sent unasked (a playing setlist was edited), with waveforms
+   * for any songs it adds. Ignores events for a different document or older generation and
+   * clears stale undo/redo history so undoing cannot revert behind the regenerated setlist. */
+  async adoptSnapshot(snap: ProjectSnapshot) {
+    if (this.snapshot) {
+      if (this.snapshot.script_path !== snap.script_path) return;
+      if ((snap.generation ?? 0) < (this.snapshot.generation ?? 0)) return;
+    }
+    this.undoStack = [];
+    this.redoStack = [];
+    await this.applySnapshot(snap);
+  }
+
+  private songBoundaries(snap: ProjectSnapshot): number[] {
+    const pts = new Set<number>([0]);
+    for (const p of snap.compiled.placements) {
+      pts.add(p.set_start_beat);
+      pts.add(p.set_start_beat + p.duration_beats);
+    }
+    return Array.from(pts).sort((a, b) => a - b);
+  }
+
   private async applySnapshot(snap: ProjectSnapshot) {
     this.snapshot = snap;
-    if (this.selectedPlacementIds.length > 0) {
-      const liveIds = new Set(snap.compiled.placements.map((p) => p.id));
-      const pruned = this.selectedPlacementIds.filter((id) => liveIds.has(id));
-      if (pruned.length !== this.selectedPlacementIds.length) {
-        this.selectedPlacementIds = pruned;
-      }
-    }
-    const nextPeaks: Record<string, PeakBucket[]> = {};
+    const boundaries = this.songBoundaries(snap);
+    transportStore.bindDocument(true, boundaries);
+    void transportStore.refreshLoop();
+    selectionStore.prune(new Set(snap.compiled.placements.map((p) => p.id)));
+    const nextPeaks: Record<string, PeakTexels> = {};
     const nextKeys: Record<string, string> = {};
     const fetches: Promise<void>[] = [];
+    // A newer snapshot may arrive while these fetch: only the newest one's peaks are kept.
+    const generation = ++this.peakGeneration;
 
     for (const [id, asset] of Object.entries(snap.compiled.tracks)) {
       const sourceKey = `${asset.path}:${asset.duration_samples}`;
@@ -1339,7 +978,7 @@ class ProjectStore {
             nextKeys[id] = sourceKey;
           })
           .catch(() => {
-            nextPeaks[id] = [];
+            nextPeaks[id] = new Uint8Array(0);
           }),
       );
     }
@@ -1347,44 +986,14 @@ class ProjectStore {
     if (fetches.length > 0) {
       await Promise.all(fetches);
     }
+    if (generation !== this.peakGeneration) return;
     this.peakSourceKeys = nextKeys;
     this.peaksByTrack = nextPeaks;
     try {
-      const pos = await backendIpc.beatToSeconds(this.cursorBeat);
-      this.cursorSec = pos.sec;
-      this.currentBpm = pos.bpm;
+      const pos = await backendIpc.beatToSeconds(transportStore.cursorBeat);
+      transportStore.bindDocument(true, boundaries, pos);
     } catch {
       // ignore if empty project
-    }
-  }
-
-  private startCursorPolling() {
-    this.stopCursorPolling();
-    let inFlight = false;
-    this.cursorTimer = window.setInterval(async () => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        const c = await backendIpc.getCursor();
-        this.cursorSec = c.sec;
-        this.cursorBeat = c.beat;
-        this.currentBpm = c.bpm;
-        this.isPlaying = c.is_playing;
-        if (!c.is_playing) {
-          this.stopCursorPolling();
-        }
-      } catch {
-        this.stopCursorPolling();
-      } finally {
-        inFlight = false;
-      }
-    }, 33);
-  }
-
-  private stopCursorPolling() {
-    if (this.cursorTimer !== null) {
-      clearInterval(this.cursorTimer);
-      this.cursorTimer = null;
     }
   }
 }

@@ -1,5 +1,6 @@
 import type { ManipulationKind } from '../stores/project.svelte';
-import type { FxDefaults, ParamTarget } from '../ipc/types';
+import type { FxDefaults, FxSettingSchema, ParamTarget } from '../ipc/types';
+import { BEATS_PER_BAR } from './format.ts';
 
 export type ManipCategory = 'Core' | 'Stems' | '3-Band EQ' | 'Filter' | 'FX & Sends';
 
@@ -37,6 +38,10 @@ export interface FxControl {
   choices?: boolean;
   /** Shown only when this holds for the mix's current settings. */
   visible?: (fx: FxDefaults) => boolean;
+  /** Intentional UI slider lower bound narrower than Rust's compiler range. */
+  uiMin?: number;
+  /** Intentional UI slider upper bound narrower than Rust's compiler range. */
+  uiMax?: number;
 }
 
 /** The riser's sounds, numbered as the script writes them (`riser_style = 1`). */
@@ -160,6 +165,8 @@ export const EFFECT_CONTROLS: Partial<Record<ManipSpec['kind'], FxControl[]>> = 
       label: 'Start Note',
       min: -12,
       max: 12,
+      uiMin: -12,
+      uiMax: 12,
       step: 1,
       format: noteName,
       visible: riserStyleIn(1, 2, 3, 4),
@@ -170,6 +177,8 @@ export const EFFECT_CONTROLS: Partial<Record<ManipSpec['kind'], FxControl[]>> = 
       label: 'Rise',
       min: 0,
       max: 36,
+      uiMin: 0,
+      uiMax: 36,
       step: 1,
       format: (v) =>
         v === 0 ? 'No rise' : v % 12 === 0 ? `${v / 12} octave${v === 12 ? '' : 's'}` : `${Math.round(v)} semitones`,
@@ -199,6 +208,21 @@ export const EFFECT_CONTROLS: Partial<Record<ManipSpec['kind'], FxControl[]>> = 
     { key: 'hpf_res', field: 'hpf_res', label: 'HPF Resonance Q', min: 0.5, max: 8, step: 0.1, format: (v) => `${v.toFixed(1)} Q` },
   ],
 };
+
+/** Synchronizes `EFFECT_CONTROLS` bounds and fields from the backend `FX_SETTINGS` schema. */
+export function applyFxSettingsSchema(schema: FxSettingSchema[]): void {
+  const byKey = new Map(schema.map((s) => [s.key, s]));
+  for (const controls of Object.values(EFFECT_CONTROLS)) {
+    if (!controls) continue;
+    for (const control of controls) {
+      const entry = byKey.get(control.key);
+      if (!entry) continue;
+      control.field = entry.field;
+      control.min = control.uiMin !== undefined ? Math.max(entry.min, control.uiMin) : entry.min;
+      control.max = control.uiMax !== undefined ? Math.min(entry.max, control.uiMax) : entry.max;
+    }
+  }
+}
 
 export const MANIP_SPECS: ManipSpec[] = [
   {
@@ -856,8 +880,8 @@ export function formatTimecode(sec: number): string {
 
 export function formatBarBeat(beat: number): string {
   const safe = Math.max(0, Number.isFinite(beat) ? beat : 0);
-  const bar = Math.floor(safe / 4) + 1;
-  const beatInBar = (safe % 4) + 1;
+  const bar = Math.floor(safe / BEATS_PER_BAR) + 1;
+  const beatInBar = (safe % BEATS_PER_BAR) + 1;
   const beatStr = Number.isInteger(Math.round(beatInBar * 100) / 100)
     ? String(Math.floor(beatInBar))
     : beatInBar.toFixed(1);

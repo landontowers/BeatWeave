@@ -30,11 +30,35 @@ struct SamplePoint {
 
 /// Integral-based tempo map supporting constant segments and smooth BPM ramps
 /// without cumulative rounding drift.
+///
+/// Serialized as its segments only: the lookup table is rebuilt from them on load. (It is 64
+/// points per beat of every ramp, megabytes for a long set, and was sent with every snapshot.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(into = "TempoMapData", try_from = "TempoMapData")]
 pub struct TempoMap {
     segments: Vec<TempoSegment>,
     /// Precomputed cumulative time lookup table for S-curve and multi-segment queries.
     lut: Vec<SamplePoint>,
+}
+
+/// What a [`TempoMap`] is stored and sent as.
+#[derive(Serialize, Deserialize)]
+struct TempoMapData {
+    segments: Vec<TempoSegment>,
+}
+
+impl From<TempoMap> for TempoMapData {
+    fn from(map: TempoMap) -> Self {
+        TempoMapData { segments: map.segments }
+    }
+}
+
+impl TryFrom<TempoMapData> for TempoMap {
+    type Error = MixError;
+
+    fn try_from(data: TempoMapData) -> Result<Self, MixError> {
+        TempoMap::from_segments(data.segments)
+    }
 }
 
 const SCURVE_SUBDIVISIONS_PER_BEAT: usize = 64;
@@ -50,28 +74,27 @@ impl TempoMap {
                 end_bpm: bpm,
                 curve: TempoCurveKind::Linear,
             }],
-            lut: vec![SamplePoint {
-                beat: 0.0,
-                time_sec: 0.0,
-                bpm,
-            }],
+            lut: vec![SamplePoint { beat: 0.0, time_sec: 0.0, bpm }],
         }
     }
 
     pub fn from_segments(mut segments: Vec<TempoSegment>) -> Result<Self, MixError> {
         if segments.is_empty() {
-            return Err(MixError::InvalidTempoMap(
-                "tempo map must contain at least one segment".into(),
-            ));
+            return Err(MixError::InvalidTempoMap("tempo map must contain at least one segment".into()));
         }
 
         segments.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
 
         for (idx, seg) in segments.iter().enumerate() {
+            if !seg.start_beat.is_finite()
+                || !seg.start_bpm.is_finite()
+                || !seg.end_bpm.is_finite()
+                || seg.end_beat.is_some_and(|e| !e.is_finite())
+            {
+                return Err(MixError::InvalidTempoMap(format!("segment {idx} contains non-finite value")));
+            }
             if seg.start_bpm <= 0.0 || seg.end_bpm <= 0.0 {
-                return Err(MixError::InvalidTempoMap(format!(
-                    "segment {idx} has non-positive BPM"
-                )));
+                return Err(MixError::InvalidTempoMap(format!("segment {idx} has non-positive BPM")));
             }
             if let Some(end) = seg.end_beat {
                 if end <= seg.start_beat {
@@ -81,9 +104,22 @@ impl TempoMap {
                     )));
                 }
             } else if idx + 1 != segments.len() {
-                return Err(MixError::InvalidTempoMap(
-                    "only the final tempo segment may be open-ended".into(),
-                ));
+                return Err(MixError::InvalidTempoMap("only the final tempo segment may be open-ended".into()));
+            }
+        }
+
+        for pair in segments.windows(2) {
+            let end = pair[0].end_beat.expect("non-final segment has end_beat");
+            let next_start = pair[1].start_beat;
+            if end > next_start + 1e-9 {
+                return Err(MixError::InvalidTempoMap(format!(
+                    "tempo segments at beats {end} and {next_start} overlap"
+                )));
+            }
+            if next_start > end + 1e-9 {
+                return Err(MixError::InvalidTempoMap(format!(
+                    "gap between tempo segments at beats {end} and {next_start}"
+                )));
             }
         }
 
@@ -91,11 +127,7 @@ impl TempoMap {
         let mut cursor_time = 0.0_f64;
 
         for seg in &segments {
-            lut.push(SamplePoint {
-                beat: seg.start_beat,
-                time_sec: cursor_time,
-                bpm: seg.start_bpm,
-            });
+            lut.push(SamplePoint { beat: seg.start_beat, time_sec: cursor_time, bpm: seg.start_bpm });
 
             if let Some(end_beat) = seg.end_beat {
                 let span = end_beat - seg.start_beat;
@@ -104,8 +136,7 @@ impl TempoMap {
                         cursor_time += integrate_linear(seg.start_bpm, seg.end_bpm, span);
                     }
                     TempoCurveKind::SCurve => {
-                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize)
-                            .max(16);
+                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize).max(16);
                         let db = span / steps as f64;
                         let mut prev_bpm = seg.start_bpm;
                         for step in 1..=steps {
@@ -124,8 +155,7 @@ impl TempoMap {
                         }
                     }
                     TempoCurveKind::SCurveWeighted(tension) => {
-                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize)
-                            .max(16);
+                        let steps = ((span * SCURVE_SUBDIVISIONS_PER_BEAT as f64).ceil() as usize).max(16);
                         let db = span / steps as f64;
                         let mut prev_bpm = seg.start_bpm;
                         let curve = crate::automation::CurveType::SCurveWeighted { tension };
@@ -145,11 +175,7 @@ impl TempoMap {
                         }
                     }
                 }
-                lut.push(SamplePoint {
-                    beat: end_beat,
-                    time_sec: cursor_time,
-                    bpm: seg.end_bpm,
-                });
+                lut.push(SamplePoint { beat: end_beat, time_sec: cursor_time, bpm: seg.end_bpm });
             }
         }
 
@@ -158,6 +184,29 @@ impl TempoMap {
 
     pub fn segments(&self) -> &[TempoSegment] {
         &self.segments
+    }
+
+    /// True if every tempo segment overlapping `[start_beat, end_beat]` stays at `target_bpm` within `eps`.
+    pub fn is_constant_at(&self, start_beat: f64, end_beat: f64, target_bpm: f64, eps: f64) -> bool {
+        if end_beat <= start_beat {
+            return (self.bpm_at_beat(start_beat) - target_bpm).abs() <= eps;
+        }
+        if start_beat < 0.0 && (self.segments[0].start_bpm - target_bpm).abs() > eps {
+            return false;
+        }
+        for seg in &self.segments {
+            let seg_end = seg.end_beat.unwrap_or(f64::INFINITY);
+            if seg_end <= start_beat {
+                continue;
+            }
+            if seg.start_beat >= end_beat {
+                break;
+            }
+            if (seg.start_bpm - target_bpm).abs() > eps || (seg.end_bpm - target_bpm).abs() > eps {
+                return false;
+            }
+        }
+        true
     }
 
     /// Instantaneous BPM at `beat`.
@@ -200,10 +249,7 @@ impl TempoMap {
             return last.time_sec + (beat - last.beat) * 60.0 / tail_bpm;
         }
 
-        let idx = self
-            .lut
-            .partition_point(|p| p.beat <= beat)
-            .saturating_sub(1);
+        let idx = self.lut.partition_point(|p| p.beat <= beat).saturating_sub(1);
         let p0 = &self.lut[idx];
         let p1 = &self.lut[(idx + 1).min(self.lut.len() - 1)];
 
@@ -229,10 +275,7 @@ impl TempoMap {
             return last.beat + (time_sec - last.time_sec) * tail_bpm / 60.0;
         }
 
-        let idx = self
-            .lut
-            .partition_point(|p| p.time_sec <= time_sec)
-            .saturating_sub(1);
+        let idx = self.lut.partition_point(|p| p.time_sec <= time_sec).saturating_sub(1);
         let p0 = &self.lut[idx];
         let p1 = &self.lut[(idx + 1).min(self.lut.len() - 1)];
 
@@ -282,6 +325,39 @@ fn invert_linear(b0: f64, b1: f64, span_b: f64, dt: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_tempo_map_is_sent_as_its_segments_and_rebuilt() {
+        let map = TempoMap::from_segments(vec![
+            TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(64.0),
+                start_bpm: 120.0,
+                end_bpm: 120.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 64.0,
+                end_beat: Some(128.0),
+                start_bpm: 120.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::SCurve,
+            },
+            TempoSegment {
+                start_beat: 128.0,
+                end_beat: None,
+                start_bpm: 128.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::Linear,
+            },
+        ])
+        .unwrap();
+        let json = serde_json::to_string(&map).unwrap();
+        assert!(!json.contains("lut") && json.len() < 600, "{json}");
+        let back: TempoMap = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, map);
+    }
+
     use super::*;
 
     #[test]
@@ -352,49 +428,52 @@ mod tests {
             let b = i as f64 * 0.5;
             let t = tm.beat_to_seconds(b);
             let b_back = tm.seconds_to_beat(t);
-            assert!(
-                (b - b_back).abs() < 1e-4,
-                "s-curve round-trip failed at beat {b}: got {b_back}"
-            );
+            assert!((b - b_back).abs() < 1e-4, "s-curve round-trip failed at beat {b}: got {b_back}");
         }
     }
 
     #[test]
     fn from_segments_validates_errors_and_handles_negative_and_tail() {
         assert!(TempoMap::from_segments(vec![]).is_err());
-        assert!(TempoMap::from_segments(vec![TempoSegment {
-            start_beat: 0.0,
-            end_beat: None,
-            start_bpm: 0.0,
-            end_bpm: 120.0,
-            curve: TempoCurveKind::Linear,
-        }])
-        .is_err());
-        assert!(TempoMap::from_segments(vec![TempoSegment {
-            start_beat: 8.0,
-            end_beat: Some(4.0),
-            start_bpm: 120.0,
-            end_bpm: 120.0,
-            curve: TempoCurveKind::Linear,
-        }])
-        .is_err());
-        assert!(TempoMap::from_segments(vec![
-            TempoSegment {
+        assert!(
+            TempoMap::from_segments(vec![TempoSegment {
                 start_beat: 0.0,
                 end_beat: None,
+                start_bpm: 0.0,
+                end_bpm: 120.0,
+                curve: TempoCurveKind::Linear,
+            }])
+            .is_err()
+        );
+        assert!(
+            TempoMap::from_segments(vec![TempoSegment {
+                start_beat: 8.0,
+                end_beat: Some(4.0),
                 start_bpm: 120.0,
                 end_bpm: 120.0,
                 curve: TempoCurveKind::Linear,
-            },
-            TempoSegment {
-                start_beat: 8.0,
-                end_beat: None,
-                start_bpm: 125.0,
-                end_bpm: 125.0,
-                curve: TempoCurveKind::Linear,
-            },
-        ])
-        .is_err());
+            }])
+            .is_err()
+        );
+        assert!(
+            TempoMap::from_segments(vec![
+                TempoSegment {
+                    start_beat: 0.0,
+                    end_beat: None,
+                    start_bpm: 120.0,
+                    end_bpm: 120.0,
+                    curve: TempoCurveKind::Linear,
+                },
+                TempoSegment {
+                    start_beat: 8.0,
+                    end_beat: None,
+                    start_bpm: 125.0,
+                    end_bpm: 125.0,
+                    curve: TempoCurveKind::Linear,
+                },
+            ])
+            .is_err()
+        );
 
         let tm = TempoMap::constant(120.0);
         assert_eq!(tm.segments().len(), 1);
@@ -452,5 +531,143 @@ mod tests {
         assert!((tm.bpm_at_beat(12.0) - 128.0).abs() < 1e-9);
         assert!((tm.bpm_at_beat(20.0) - 132.0).abs() < 1e-9);
         assert!((tm.bpm_at_beat(40.0) - 128.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn from_segments_rejects_overlaps_and_gaps() {
+        let overlap = TempoMap::from_segments(vec![
+            TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(32.0),
+                start_bpm: 120.0,
+                end_bpm: 128.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 16.0,
+                end_beat: None,
+                start_bpm: 124.0,
+                end_bpm: 124.0,
+                curve: TempoCurveKind::Linear,
+            },
+        ]);
+        assert!(overlap.is_err());
+
+        let gap = TempoMap::from_segments(vec![
+            TempoSegment {
+                start_beat: 0.0,
+                end_beat: Some(8.0),
+                start_bpm: 120.0,
+                end_bpm: 120.0,
+                curve: TempoCurveKind::Linear,
+            },
+            TempoSegment {
+                start_beat: 16.0,
+                end_beat: None,
+                start_bpm: 124.0,
+                end_bpm: 124.0,
+                curve: TempoCurveKind::Linear,
+            },
+        ]);
+        assert!(gap.is_err());
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn curve_strategy() -> impl Strategy<Value = TempoCurveKind> {
+            prop_oneof![
+                Just(TempoCurveKind::Linear),
+                Just(TempoCurveKind::SCurve),
+                (1.0_f64..=4.0_f64).prop_map(TempoCurveKind::SCurveWeighted),
+            ]
+        }
+
+        fn contiguous_chain() -> impl Strategy<Value = Vec<TempoSegment>> {
+            proptest::collection::vec((8_u16..=48, 60.0_f64..=180.0_f64, 60.0_f64..=180.0_f64, curve_strategy()), 1..=4)
+                .prop_map(|specs| {
+                    let mut segs = Vec::with_capacity(specs.len() + 1);
+                    let mut cursor = 0.0;
+                    for (quarters, b0, b1, curve) in specs {
+                        let len = quarters as f64 * 0.25;
+                        let end = cursor + len;
+                        segs.push(TempoSegment {
+                            start_beat: cursor,
+                            end_beat: Some(end),
+                            start_bpm: b0,
+                            end_bpm: b1,
+                            curve,
+                        });
+                        cursor = end;
+                    }
+                    let tail_bpm = segs.last().map_or(120.0, |s| s.end_bpm);
+                    segs.push(TempoSegment {
+                        start_beat: cursor,
+                        end_beat: None,
+                        start_bpm: tail_bpm,
+                        end_bpm: tail_bpm,
+                        curve: TempoCurveKind::Linear,
+                    });
+                    segs
+                })
+        }
+
+        fn broken_chain() -> impl Strategy<Value = Vec<TempoSegment>> {
+            (2.0_f64..=24.0_f64, 40.0_f64..=200.0_f64, 40.0_f64..=200.0_f64, proptest::bool::ANY, 0.01_f64..=4.0_f64)
+                .prop_map(|(len, b0, b1, is_gap, delta)| {
+                    let second_start = if is_gap { len + delta } else { (len - delta.min(len * 0.5)).max(0.1) };
+                    vec![
+                        TempoSegment {
+                            start_beat: 0.0,
+                            end_beat: Some(len),
+                            start_bpm: b0,
+                            end_bpm: b1,
+                            curve: TempoCurveKind::Linear,
+                        },
+                        TempoSegment {
+                            start_beat: second_start,
+                            end_beat: None,
+                            start_bpm: b1,
+                            end_bpm: b1,
+                            curve: TempoCurveKind::Linear,
+                        },
+                    ]
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn time_is_the_integral_of_sixty_over_bpm(segs in contiguous_chain()) {
+                let tm = TempoMap::from_segments(segs.clone()).unwrap();
+                let end = segs.last().unwrap().start_beat + 8.0;
+                let h = 1.0 / 256.0;
+                let f = |b: f64| 60.0 / tm.bpm_at_beat(b);
+                let mut t = 0.0;
+                let mut b = 0.0;
+                let mut prev_t = -1.0;
+                while b + h <= end {
+                    let f_end = 60.0 / tm.bpm_at_beat((b + h - 1e-12).max(b));
+                    t += h / 6.0 * (f(b) + 4.0 * f(b + h * 0.5) + f_end);
+                    b += h;
+                    let mapped = tm.beat_to_seconds(b);
+                    prop_assert!(mapped > prev_t, "non-monotonic time at beat {b}: {mapped} <= {prev_t}");
+                    prev_t = mapped;
+                    prop_assert!((mapped - t).abs() < 1e-4, "integral mismatch at {b}: {mapped} vs {t}");
+                    prop_assert!((tm.seconds_to_beat(mapped) - b).abs() < 1e-6);
+                }
+            }
+
+            #[test]
+            fn overlapping_or_gapped_segments_are_rejected(segs in broken_chain()) {
+                prop_assert!(TempoMap::from_segments(segs).is_err());
+            }
+        }
     }
 }

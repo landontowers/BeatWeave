@@ -7,10 +7,7 @@ pub struct StereoBlock {
 
 impl StereoBlock {
     pub fn new(frames: usize) -> Self {
-        Self {
-            left: vec![0.0; frames],
-            right: vec![0.0; frames],
-        }
+        Self { left: vec![0.0; frames], right: vec![0.0; frames] }
     }
 
     pub fn frames(&self) -> usize {
@@ -30,12 +27,20 @@ impl StereoBlock {
 
     pub fn accumulate_scaled(&mut self, other: &Self, gain: f64) {
         debug_assert_eq!(self.frames(), other.frames());
-        for ((dl, dr), (sl, sr)) in self
-            .left
-            .iter_mut()
-            .zip(self.right.iter_mut())
-            .zip(other.left.iter().zip(other.right.iter()))
+        for ((dl, dr), (sl, sr)) in
+            self.left.iter_mut().zip(self.right.iter_mut()).zip(other.left.iter().zip(other.right.iter()))
         {
+            *dl += *sl * gain;
+            *dr += *sr * gain;
+        }
+    }
+
+    pub fn accumulate_smoothed(&mut self, other: &Self, smoother: &mut crate::smoother::OnePoleSmoother) {
+        debug_assert_eq!(self.frames(), other.frames());
+        for ((dl, dr), (sl, sr)) in
+            self.left.iter_mut().zip(self.right.iter_mut()).zip(other.left.iter().zip(other.right.iter()))
+        {
+            let gain = smoother.next();
             *dl += *sl * gain;
             *dr += *sr * gain;
         }

@@ -54,15 +54,15 @@ impl StereoPingPongDelay {
             let tap_l = self.buf_l[idx0] * (1.0 - frac) + self.buf_l[idx1] * frac;
             let tap_r = self.buf_r[idx0] * (1.0 - frac) + self.buf_r[idx1] * frac;
 
-            self.lp_l = tap_l * (1.0 - self.damping) + self.lp_l * self.damping;
-            self.lp_r = tap_r * (1.0 - self.damping) + self.lp_r * self.damping;
+            self.lp_l = crate::flush_denormal(tap_l * (1.0 - self.damping) + self.lp_l * self.damping);
+            self.lp_r = crate::flush_denormal(tap_r * (1.0 - self.damping) + self.lp_r * self.damping);
 
             let in_l = *l;
             let in_r = *r;
 
             // Cross-feedback for ping-pong stereo spread
-            self.buf_l[self.write_idx] = in_l + self.lp_r * fb;
-            self.buf_r[self.write_idx] = in_r + self.lp_l * fb;
+            self.buf_l[self.write_idx] = crate::flush_denormal(in_l + self.lp_r * fb);
+            self.buf_r[self.write_idx] = crate::flush_denormal(in_r + self.lp_l * fb);
 
             *l = tap_l;
             *r = tap_r;
@@ -88,18 +88,14 @@ struct CombFilter {
 
 impl CombFilter {
     fn new(size: usize) -> Self {
-        Self {
-            buf: vec![0.0; size.max(1)],
-            idx: 0,
-            filter_store: 0.0,
-        }
+        Self { buf: vec![0.0; size.max(1)], idx: 0, filter_store: 0.0 }
     }
 
     #[inline]
     fn process(&mut self, input: f64, feedback: f64, damp: f64) -> f64 {
         let output = self.buf[self.idx];
-        self.filter_store = output * (1.0 - damp) + self.filter_store * damp;
-        self.buf[self.idx] = input + self.filter_store * feedback;
+        self.filter_store = crate::flush_denormal(output * (1.0 - damp) + self.filter_store * damp);
+        self.buf[self.idx] = crate::flush_denormal(input + self.filter_store * feedback);
         self.idx = (self.idx + 1) % self.buf.len();
         output
     }
@@ -118,17 +114,14 @@ struct AllpassFilter {
 
 impl AllpassFilter {
     fn new(size: usize) -> Self {
-        Self {
-            buf: vec![0.0; size.max(1)],
-            idx: 0,
-        }
+        Self { buf: vec![0.0; size.max(1)], idx: 0 }
     }
 
     #[inline]
     fn process(&mut self, input: f64) -> f64 {
         let buf_out = self.buf[self.idx];
         let output = -input + buf_out;
-        self.buf[self.idx] = input + buf_out * 0.5;
+        self.buf[self.idx] = crate::flush_denormal(input + buf_out * 0.5);
         self.idx = (self.idx + 1) % self.buf.len();
         output
     }
@@ -169,18 +162,13 @@ impl StereoReverb {
         // ~150 Hz 1-pole high-pass prevents sub-bass muddiness in the reverb tank
         let hp_coeff = (-2.0 * std::f64::consts::PI * 150.0 / sr).exp();
 
-        let combs_l = comb_tunings
-            .iter()
-            .map(|&t| CombFilter::new((t as f64 * scale).round() as usize))
-            .collect();
+        let combs_l = comb_tunings.iter().map(|&t| CombFilter::new((t as f64 * scale).round() as usize)).collect();
         let combs_r = comb_tunings
             .iter()
             .map(|&t| CombFilter::new(((t + stereo_spread) as f64 * scale).round() as usize))
             .collect();
-        let allpasses_l = allpass_tunings
-            .iter()
-            .map(|&t| AllpassFilter::new((t as f64 * scale).round() as usize))
-            .collect();
+        let allpasses_l =
+            allpass_tunings.iter().map(|&t| AllpassFilter::new((t as f64 * scale).round() as usize)).collect();
         let allpasses_r = allpass_tunings
             .iter()
             .map(|&t| AllpassFilter::new(((t + stereo_spread) as f64 * scale).round() as usize))
@@ -216,11 +204,11 @@ impl StereoReverb {
 
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
             // 150 Hz high-pass on send input
-            let hpf_l = self.hp_coeff * (self.hp_out_l + *l - self.hp_in_l);
+            let hpf_l = crate::flush_denormal(self.hp_coeff * (self.hp_out_l + *l - self.hp_in_l));
             self.hp_in_l = *l;
             self.hp_out_l = hpf_l;
 
-            let hpf_r = self.hp_coeff * (self.hp_out_r + *r - self.hp_in_r);
+            let hpf_r = crate::flush_denormal(self.hp_coeff * (self.hp_out_r + *r - self.hp_in_r));
             self.hp_in_r = *r;
             self.hp_out_r = hpf_r;
 
@@ -367,14 +355,14 @@ impl StereoShimmerDelay {
 
             let shimmer_l = tap_l * 0.42 + oct_l * 0.58;
             let shimmer_r = tap_r * 0.42 + oct_r * 0.58;
-            self.lp_l = shimmer_l * (1.0 - damp) + self.lp_l * damp;
-            self.lp_r = shimmer_r * (1.0 - damp) + self.lp_r * damp;
+            self.lp_l = crate::flush_denormal(shimmer_l * (1.0 - damp) + self.lp_l * damp);
+            self.lp_r = crate::flush_denormal(shimmer_r * (1.0 - damp) + self.lp_r * damp);
 
             let in_l = *l;
             let in_r = *r;
             // Cross-feedback stereo shimmer bounce.
-            self.buf_l[self.write_idx] = (in_l + self.lp_r * fb).clamp(-4.0, 4.0);
-            self.buf_r[self.write_idx] = (in_r + self.lp_l * fb).clamp(-4.0, 4.0);
+            self.buf_l[self.write_idx] = crate::flush_denormal((in_l + self.lp_r * fb).clamp(-4.0, 4.0));
+            self.buf_r[self.write_idx] = crate::flush_denormal((in_r + self.lp_l * fb).clamp(-4.0, 4.0));
             self.write_idx = (self.write_idx + 1) % len;
 
             *l = shimmer_l;

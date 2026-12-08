@@ -2,25 +2,42 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mix_analysis::{AnalysisCache, DecodedFlac, PeakBucket, WaveformPeaks, encode_flac_24bit};
-use mix_dsl::{AstPatch, apply_patch, compile_script, parse_script};
+use mix_analysis::{AnalysisCache, PeakBucket, WaveformPeaks, encode_flac_24bit};
+use mix_dsl::{AstPatch, apply_patch_with_mix, compile_script, parse_script};
 use mix_stems::StemCache;
-use mix_types::{CompiledMix, MixError, TrackAsset};
+use mix_types::{CompiledMix, MixError, Relock, TrackAsset};
 use serde::{Deserialize, Serialize};
 
-use crate::locate::TrackLocator;
 use crate::metadata::export_metadata;
 use crate::player::play_audio_blocking;
 use crate::renderer::{
-    DEFAULT_MAX_CACHED_TRACKS, DecodedTrackStems, MixPlaybackEngine, RenderOptions,
-    ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded, render_mix_range_with_stems,
+    DEFAULT_AUDIO_CACHE_BYTES, DEFAULT_MAX_CACHED_TRACKS, DecodedAudio, DecodedTrackStems, MixPlaybackEngine,
+    RenderOptions, StemFailureHook, ensure_placed_tracks_stems_decoded, ensure_window_tracks_decoded,
+    render_mix_range_with_stems,
 };
+
+/// What kind of document is currently loaded in [`EngineService`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DocKind {
+    /// A standalone `.mix` project file.
+    #[default]
+    Timeline,
+    /// A transition editor workspace created from a setlist.
+    TransitionWorkspace,
+    /// An in-memory or rendered setlist preview mix.
+    SetPreview,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSnapshot {
     pub script_path: Option<PathBuf>,
     pub script_text: String,
     pub compiled: CompiledMix,
+    #[serde(default)]
+    pub doc_kind: DocKind,
+    /// Monotonic document revision bumped on every load or compile for compare-and-swap updates.
+    #[serde(default)]
+    pub generation: u64,
     /// Tracks whose file is neither at its path nor in the library: they play silent.
     #[serde(default)]
     pub missing_tracks: Vec<MissingTrack>,
@@ -37,42 +54,68 @@ pub struct MissingTrack {
     pub path: String,
 }
 
+/// How far ahead of the playhead live playback decodes songs in the background.
+pub const PREFETCH_LOOKAHEAD_SEC: f64 = 90.0;
+
+/// Callback locating a missing audio file `(wanted_path, content_hash) -> Option<PathBuf>`.
+pub type TrackLocatorFn = Arc<dyn Fn(&Path, Option<&str>) -> Option<PathBuf> + Send + Sync>;
+
 /// Transport-agnostic backend service API used by `mix-cli` and the future Tauri GUI.
 pub struct EngineService {
     cache: AnalysisCache,
     stem_cache: StemCache,
-    peaks: HashMap<String, WaveformPeaks>,
-    decoded_tracks: HashMap<String, Arc<DecodedFlac>>,
-    stems_decoded: HashMap<String, DecodedTrackStems>,
+    peaks: std::sync::Mutex<HashMap<String, (PathBuf, WaveformPeaks)>>,
+    decoded_tracks: Arc<std::sync::Mutex<HashMap<String, Arc<DecodedAudio>>>>,
+    stems_decoded: Arc<std::sync::Mutex<HashMap<String, DecodedTrackStems>>>,
     script_path: Option<PathBuf>,
     script_text: String,
     compiled: Option<CompiledMix>,
+    doc_kind: DocKind,
+    generation: u64,
     live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
     live_stems: Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>,
-    cache_dir: PathBuf,
+    locator: Option<TrackLocatorFn>,
     missing_tracks: Vec<MissingTrack>,
     relocated_tracks: Vec<String>,
+    on_stem_failure: Option<StemFailureHook>,
 }
 
 impl EngineService {
     pub fn new(cache_dir: PathBuf) -> Result<Self, MixError> {
-        let stem_cache =
-            StemCache::new(cache_dir.clone()).map_err(|e| MixError::DspInit(e.to_string()))?;
+        Self::with_locator(cache_dir, None)
+    }
+
+    pub fn with_locator(cache_dir: PathBuf, locator: Option<TrackLocatorFn>) -> Result<Self, MixError> {
+        let stem_cache = StemCache::new(cache_dir.clone()).map_err(|e| MixError::DspInit(e.to_string()))?;
         Ok(Self {
             cache: AnalysisCache::new(cache_dir.clone())?,
             stem_cache,
-            peaks: HashMap::new(),
-            decoded_tracks: HashMap::new(),
-            stems_decoded: HashMap::new(),
+            peaks: std::sync::Mutex::new(HashMap::new()),
+            decoded_tracks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            stems_decoded: Arc::new(std::sync::Mutex::new(HashMap::new())),
             script_path: None,
             script_text: String::new(),
             compiled: None,
+            doc_kind: DocKind::Timeline,
+            generation: 0,
             live_mix: Arc::new(std::sync::RwLock::new((0, CompiledMix::default()))),
             live_stems: Arc::new(std::sync::RwLock::new((0, HashMap::new()))),
-            cache_dir,
+            locator,
             missing_tracks: Vec::new(),
             relocated_tracks: Vec::new(),
+            on_stem_failure: None,
         })
+    }
+
+    /// Reports songs whose cached stems turn out unreadable (they then play their full mix), so
+    /// the library can mark their stems failed. Called without the engine's lock held where
+    /// possible, never on an audio thread.
+    pub fn set_stem_failure_hook(&mut self, hook: StemFailureHook) {
+        self.on_stem_failure = Some(hook);
+    }
+
+    pub fn set_locator(&mut self, locator: Option<TrackLocatorFn>) {
+        self.locator = locator;
     }
 
     /// Clears all cached track analysis entries (beatmarkers, BPM, peaks, metadata).
@@ -83,11 +126,9 @@ impl EngineService {
     /// Returns the analyzer's detected native BPM for `track_id` (ignoring script overrides).
     pub fn detected_track_bpm(&self, track_id: &str) -> Result<f64, MixError> {
         let mix = self.compiled()?;
-        let asset = mix
-            .tracks
-            .get(track_id)
-            .ok_or_else(|| MixError::DspProcess(format!("track '{track_id}' not found")))?;
-        let analyzed = self.cache.load_or_analyze(track_id.to_string(), &asset.path)?;
+        let asset =
+            mix.tracks.get(track_id).ok_or_else(|| MixError::DspProcess(format!("track '{track_id}' not found")))?;
+        let analyzed = self.cache.load_or_analyze_meta(track_id.to_string(), &asset.path)?;
         Ok(analyzed.asset.beatgrid.bpm)
     }
 
@@ -96,9 +137,22 @@ impl EngineService {
     }
 
     pub fn load_script(&mut self, path: &Path) -> Result<ProjectSnapshot, MixError> {
+        self.load_script_as(path, DocKind::Timeline)
+    }
+
+    /// Loads and compiles `path`, marking the open document with `doc_kind`.
+    pub fn load_script_as(&mut self, path: &Path, doc_kind: DocKind) -> Result<ProjectSnapshot, MixError> {
         let text = std::fs::read_to_string(path)?;
         self.script_path = Some(path.to_path_buf());
+        self.doc_kind = doc_kind;
         self.compile_text(&text)
+    }
+
+    /// Loads and compiles script `text` in memory without backing it with a file on disk.
+    pub fn load_text(&mut self, text: &str, base_dir: Option<&Path>) -> Result<ProjectSnapshot, MixError> {
+        self.script_path = None;
+        self.doc_kind = DocKind::SetPreview;
+        self.compile_text_in(text, base_dir)
     }
 
     pub fn update_script_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
@@ -106,8 +160,8 @@ impl EngineService {
     }
 
     pub fn apply_ast_patch(&mut self, patch: AstPatch) -> Result<ProjectSnapshot, MixError> {
-        let updated = apply_patch(&self.script_text, &patch)
-            .map_err(|e| MixError::DspProcess(e.to_string()))?;
+        let updated = apply_patch_with_mix(&self.script_text, self.compiled.as_ref(), &patch)
+            .map_err(|e| MixError::Script(e.to_string()))?;
         self.commit_script_text(&updated)
     }
 
@@ -115,15 +169,42 @@ impl EngineService {
     pub fn commit_script_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
         let snap = self.compile_text(text)?;
         if let Some(path) = &self.script_path {
-            std::fs::write(path, text)?;
+            mix_types::write_replace(path, text)?;
         }
         Ok(snap)
     }
 
+    /// Compare-and-swap commit: fails if the engine switched documents or compiled again since
+    /// `(expected_path, expected_generation)` was read.
+    pub fn commit_script_if(
+        &mut self,
+        expected_path: &Path,
+        expected_generation: u64,
+        text: &str,
+    ) -> Result<ProjectSnapshot, MixError> {
+        if self.script_path.as_deref() != Some(expected_path) || self.generation != expected_generation {
+            return Err(MixError::Conflict(
+                "engine document changed while preparing edit; reload and try again".into(),
+            ));
+        }
+        self.commit_script_text(text)
+    }
+
+    pub fn doc_kind(&self) -> DocKind {
+        self.doc_kind
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The script file loaded, if any.
+    pub fn script_path(&self) -> Option<&Path> {
+        self.script_path.as_deref()
+    }
+
     pub fn compiled(&self) -> Result<&CompiledMix, MixError> {
-        self.compiled
-            .as_ref()
-            .ok_or_else(|| MixError::DspInit("no script loaded".into()))
+        self.compiled.as_ref().ok_or_else(|| MixError::DspInit("no script loaded".into()))
     }
 
     pub fn snapshot(&self) -> Result<ProjectSnapshot, MixError> {
@@ -132,6 +213,8 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            doc_kind: self.doc_kind,
+            generation: self.generation,
             missing_tracks: self.missing_tracks.clone(),
             relocated_tracks: self.relocated_tracks.clone(),
         })
@@ -143,10 +226,36 @@ impl EngineService {
         opts: &RenderOptions,
         on_progress: Option<&mut dyn FnMut(f64)>,
     ) -> Result<(), MixError> {
+        self.render_to_flac(0.0, None, output_flac, opts, on_progress, None)
+    }
+
+    /// Renders `[start_sec, end_sec)` (or to the end) straight into the file, block by block: a
+    /// long set is never held whole in memory. Setting `cancel` stops it and removes the file.
+    pub fn render_to_flac(
+        &self,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        output_flac: &Path,
+        opts: &RenderOptions,
+        on_progress: Option<&mut dyn FnMut(f64)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio =
-            render_mix_range_with_stems(mix, 0.0, None, opts, Some(&self.stem_cache), on_progress)?;
-        encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
+        crate::renderer::render_mix_to_flac(
+            mix,
+            start_sec,
+            end_sec,
+            opts,
+            Some(&self.stem_cache),
+            output_flac,
+            on_progress,
+            cancel,
+        )
+    }
+
+    /// The stem cache, for rendering a snapshot of the mix away from the engine.
+    pub fn stem_cache(&self) -> &StemCache {
+        &self.stem_cache
     }
 
     pub fn render_range(
@@ -157,26 +266,13 @@ impl EngineService {
         opts: &RenderOptions,
     ) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio = render_mix_range_with_stems(
-            mix,
-            start_sec,
-            Some(end_sec),
-            opts,
-            Some(&self.stem_cache),
-            None,
-        )?;
+        let audio = render_mix_range_with_stems(mix, start_sec, Some(end_sec), opts, Some(&self.stem_cache), None)?;
         encode_flac_24bit(output_flac, audio.sample_rate, &audio.left, &audio.right)
     }
 
-    pub fn play_range(
-        &self,
-        start_sec: f64,
-        end_sec: Option<f64>,
-        opts: &RenderOptions,
-    ) -> Result<(), MixError> {
+    pub fn play_range(&self, start_sec: f64, end_sec: Option<f64>, opts: &RenderOptions) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        let audio =
-            render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)?;
+        let audio = render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)?;
         play_audio_blocking(&audio)
     }
 
@@ -191,34 +287,58 @@ impl EngineService {
         export_metadata(mix, audio_filename, cue_path, json_path, txt_path)
     }
 
+    /// Releases cached decoded track & stem buffers (e.g. when live playback stops) to keep idle RAM small.
+    pub fn clear_playback_caches(&mut self) {
+        self.decoded_tracks.relock().clear();
+        self.stems_decoded.relock().clear();
+        if let Ok(mut guard) = self.live_stems.write() {
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1.clear();
+        }
+    }
+
+    fn enforce_cache_budget(
+        decoded_tracks: &mut HashMap<String, Arc<DecodedAudio>>,
+        stems_decoded: &mut HashMap<String, DecodedTrackStems>,
+        keep_ids: &[String],
+    ) {
+        let main: usize = decoded_tracks.values().map(|d| d.byte_len()).sum();
+        let stems: usize = stems_decoded.values().flat_map(|s| s.iter()).map(|d| d.byte_len()).sum();
+        if main + stems <= DEFAULT_AUDIO_CACHE_BYTES {
+            return;
+        }
+        decoded_tracks.retain(|id, _| keep_ids.contains(id));
+        stems_decoded.retain(|id, _| keep_ids.contains(id));
+        let main: usize = decoded_tracks.values().map(|d| d.byte_len()).sum();
+        let stems: usize = stems_decoded.values().flat_map(|s| s.iter()).map(|d| d.byte_len()).sum();
+        if main + stems > DEFAULT_AUDIO_CACHE_BYTES {
+            stems_decoded.clear();
+        }
+    }
+
+    /// Captures the compiled mix and shared caches under the engine lock so playback decoding
+    /// runs outside `EngineService` (`PERF-6`).
+    pub fn prepare_live_engine(&mut self) -> Result<LiveEnginePrep, MixError> {
+        let mix = self.compiled()?.clone();
+        Ok(LiveEnginePrep {
+            mix,
+            decoded_tracks: Arc::clone(&self.decoded_tracks),
+            stems_decoded: Arc::clone(&self.stems_decoded),
+            stem_cache: self.stem_cache.clone(),
+            live_mix: Arc::clone(&self.live_mix),
+            live_stems: Arc::clone(&self.live_stems),
+            on_stem_failure: self.on_stem_failure.clone(),
+        })
+    }
+
     pub fn create_live_engine(
         &mut self,
         start_sec: f64,
         end_sec: Option<f64>,
+        loop_start_sec: Option<f64>,
         opts: RenderOptions,
     ) -> Result<MixPlaybackEngine, MixError> {
-        let mix = self.compiled()?.clone();
-        let lookahead_end = end_sec.unwrap_or(start_sec + 30.0).min(start_sec + 30.0);
-        ensure_window_tracks_decoded(
-            &mix,
-            (start_sec - 2.0).max(0.0),
-            lookahead_end,
-            DEFAULT_MAX_CACHED_TRACKS,
-            &mut self.decoded_tracks,
-            Some((&self.stem_cache, &mut self.stems_decoded)),
-        )?;
-        let rev = self.live_mix.read().map(|g| g.0).unwrap_or(0);
-        let stems_rev = self.live_stems.read().map(|g| g.0).unwrap_or(0);
-        if let Ok(mut sg) = self.live_stems.write() {
-            sg.1 = self.stems_decoded.clone();
-        }
-        let engine =
-            MixPlaybackEngine::new(mix, self.decoded_tracks.clone(), start_sec, end_sec, opts)?
-                .with_live_mix(rev, Arc::clone(&self.live_mix))
-                .with_stems(self.stems_decoded.clone())
-                .with_stem_cache(self.stem_cache.clone())
-                .with_live_stems(stems_rev, Arc::clone(&self.live_stems));
-        Ok(engine)
+        self.prepare_live_engine()?.build(start_sec, end_sec, loop_start_sec, opts)
     }
 
     /// Re-checks cached stems for resident tracks in the current project and pushes updates to live playback.
@@ -226,33 +346,46 @@ impl EngineService {
         let Some(mix) = self.compiled.clone() else {
             return Ok(());
         };
-        let warm_ids: Vec<String> = self.decoded_tracks.keys().cloned().collect();
-        let mut warm_mix = mix;
-        warm_mix.placements.retain(|p| warm_ids.contains(&p.track_id));
-        ensure_placed_tracks_stems_decoded(
-            &warm_mix,
-            &self.stem_cache,
-            &self.decoded_tracks,
-            &mut self.stems_decoded,
-        )?;
+        let before = self.stem_ids();
+        let result = self.decode_warm_stems(&mix);
+        self.publish_stems_if_changed(before);
+        result
+    }
+
+    /// Which tracks have stems decoded.
+    fn stem_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.stems_decoded.relock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Decodes stems for the songs of `mix` whose audio is already decoded (the ones playing or
+    /// about to): not every song placed, which would mean gigabytes on every edit.
+    fn decode_warm_stems(&mut self, mix: &CompiledMix) -> Result<(), MixError> {
+        let decoded = self.decoded_tracks.relock().clone();
+        let mut warm_mix = mix.clone();
+        warm_mix.placements.retain(|p| decoded.contains_key(&p.track_id));
+        if warm_mix.placements.is_empty() {
+            return Ok(());
+        }
+        let mut stems = self.stems_decoded.relock();
+        ensure_placed_tracks_stems_decoded(&warm_mix, &self.stem_cache, &decoded, &mut stems)
+    }
+
+    /// Hands playback the decoded stems, only when that set changed since `before` (playback
+    /// merges them into its own, so an unchanged set needs no update).
+    fn publish_stems_if_changed(&self, before: Vec<String>) {
+        if self.stem_ids() == before {
+            return;
+        }
         if let Ok(mut guard) = self.live_stems.write() {
             guard.0 = guard.0.wrapping_add(1);
-            guard.1 = self.stems_decoded.clone();
+            guard.1 = self.stems_decoded.relock().clone();
         }
-        Ok(())
     }
 
-    pub fn render_slice_audio(
-        &self,
-        start_sec: f64,
-        end_sec: Option<f64>,
-        opts: &RenderOptions,
-    ) -> Result<crate::renderer::RenderedAudio, MixError> {
-        let mix = self.compiled()?;
-        render_mix_range_with_stems(mix, start_sec, end_sec, opts, Some(&self.stem_cache), None)
-    }
-
-    /// Re-bins cached `WaveformPeaks` for `track_id` into `target_buckets` for GUI rendering.
+    /// Re-bins cached `WaveformPeaks` for `track_id` into `target_buckets` for GUI rendering,
+    /// loading `<hash>.peaks` lazily on first request.
     pub fn get_waveform_peaks(
         &self,
         track_id: &str,
@@ -260,10 +393,28 @@ impl EngineService {
         end_sample: u64,
         target_buckets: usize,
     ) -> Result<Vec<PeakBucket>, MixError> {
-        let wp = self
-            .peaks
+        let track_path = self
+            .compiled()?
+            .tracks
             .get(track_id)
+            .map(|a| a.path.clone())
             .ok_or_else(|| MixError::DspInit(format!("no waveform peaks for '{track_id}'")))?;
+
+        let cached = {
+            let guard = self.peaks.relock();
+            guard.get(track_id).filter(|(p, _)| *p == track_path).map(|(_, wp)| wp.clone())
+        };
+        let wp = match cached {
+            Some(wp) => wp,
+            None => {
+                let loaded = match self.cache.load_peaks(&track_path)? {
+                    Some(wp) => wp,
+                    None => self.cache.load_or_analyze(track_id.to_string(), &track_path)?.peaks,
+                };
+                self.peaks.relock().insert(track_id.to_string(), (track_path, loaded.clone()));
+                loaded
+            }
+        };
         if wp.buckets.is_empty() || target_buckets == 0 {
             return Ok(Vec::new());
         }
@@ -291,70 +442,47 @@ impl EngineService {
                 mh_v = mh_v.max(b.mid_high);
             }
             let count = (s1 - s0) as f32;
-            out.push(PeakBucket {
-                min: min_v,
-                max: max_v,
-                rms: (rms_sq / count).sqrt(),
-                low: low_v,
-                mid_high: mh_v,
-            });
+            out.push(PeakBucket { min: min_v, max: max_v, rms: (rms_sq / count).sqrt(), low: low_v, mid_high: mh_v });
         }
         Ok(out)
     }
 
     fn compile_text(&mut self, text: &str) -> Result<ProjectSnapshot, MixError> {
-        let ast = parse_script(text).map_err(|e| MixError::DspInit(e.to_string()))?;
+        let parent = self.script_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        self.compile_text_in(text, parent.as_deref())
+    }
+
+    fn compile_text_in(&mut self, text: &str, base_dir: Option<&Path>) -> Result<ProjectSnapshot, MixError> {
+        let ast = parse_script(text).map_err(|e| MixError::Script(e.to_string()))?;
 
         // Pre-analyze each track's file: at its path, or else wherever the library has it.
         let mut assets: HashMap<String, TrackAsset> = HashMap::new();
-        let mut locator: Option<TrackLocator> = None;
         let mut missing_tracks = Vec::new();
         let mut relocated_tracks = Vec::new();
-        let base_dir = self
-            .script_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let base_dir = base_dir.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
 
         for item in &ast.items {
             if let mix_dsl::ast::TopItem::Track(t) = &item.node {
-                let candidate = Path::new(&t.path);
-                let resolved = if candidate.is_absolute() {
-                    candidate.to_path_buf()
-                } else {
-                    base_dir.join(candidate)
-                };
-                let resolved = if resolved.is_file() {
-                    Some(resolved)
-                } else {
-                    let hash = t.props.iter().find(|p| p.key == "hash").and_then(|p| match &p.value.node {
-                        mix_dsl::ast::Expr::StringLit(h) => Some(h.as_str()),
-                        _ => None,
-                    });
-                    let found = locator
-                        .get_or_insert_with(|| TrackLocator::from_cache_dir(&self.cache_dir))
-                        .locate(&resolved, hash);
-                    match &found {
-                        Some(_) => relocated_tracks.push(t.id.clone()),
-                        None => missing_tracks.push(MissingTrack {
-                            id: t.id.clone(),
-                            path: t.path.clone(),
-                        }),
+                let resolved = match resolve_track(t, &base_dir, self.locator.as_deref()) {
+                    Resolved::Here(path) => Some(path),
+                    Resolved::Moved(path) => {
+                        relocated_tracks.push(t.id.clone());
+                        Some(path)
                     }
-                    found
+                    Resolved::Missing => {
+                        missing_tracks.push(MissingTrack { id: t.id.clone(), path: t.path.clone() });
+                        None
+                    }
                 };
                 if let Some(resolved) = resolved {
-                    let mut analyzed = self.cache.load_or_analyze(t.id.clone(), &resolved)?;
+                    let mut analyzed = self.cache.load_or_analyze_meta(t.id.clone(), &resolved)?;
                     analyzed.asset.path = resolved;
-                    self.peaks.insert(t.id.clone(), analyzed.peaks);
                     assets.insert(t.id.clone(), analyzed.asset);
                 }
             }
         }
 
-        let mut compiled = compile_script(&ast, &assets)
-            .map_err(|e| MixError::DspInit(e.to_string()))?;
+        let mut compiled = compile_script(&ast, &assets).map_err(|e| MixError::Script(e.to_string()))?;
 
         // Ensure resolved paths from `assets` are preserved even after DSL overrides
         for (id, asset) in assets {
@@ -362,33 +490,26 @@ impl EngineService {
                 target.path = asset.path;
             }
         }
+        self.peaks.relock().retain(|id, (p, _)| compiled.tracks.get(id).is_some_and(|a| a.path == *p));
 
+        let stems_before = self.stem_ids();
         let prev_sr = self.compiled.as_ref().map(|c| c.sample_rate);
         if prev_sr != Some(compiled.sample_rate) {
-            self.decoded_tracks.clear();
-            self.stems_decoded.clear();
+            self.decoded_tracks.relock().clear();
+            self.stems_decoded.relock().clear();
         } else {
-            self.decoded_tracks
-                .retain(|id, _| compiled.tracks.contains_key(id));
-            self.stems_decoded
-                .retain(|id, _| compiled.tracks.contains_key(id));
+            self.decoded_tracks.relock().retain(|id, _| compiled.tracks.contains_key(id));
+            self.stems_decoded.relock().retain(|id, _| compiled.tracks.contains_key(id));
         }
 
-        if !self.decoded_tracks.is_empty() {
-            let _ = ensure_placed_tracks_stems_decoded(
-                &compiled,
-                &self.stem_cache,
-                &self.decoded_tracks,
-                &mut self.stems_decoded,
-            );
+        if let Err(e) = self.decode_warm_stems(&compiled) {
+            eprintln!("warning: stem cache decode failed: {e}");
         }
-        if let Ok(mut sg) = self.live_stems.write() {
-            sg.0 = sg.0.wrapping_add(1);
-            sg.1 = self.stems_decoded.clone();
-        }
+        self.publish_stems_if_changed(stems_before);
 
         self.script_text = text.to_string();
         self.compiled = Some(compiled.clone());
+        self.generation = self.generation.wrapping_add(1);
         self.missing_tracks = missing_tracks;
         self.relocated_tracks = relocated_tracks;
         if let Ok(mut guard) = self.live_mix.write() {
@@ -400,9 +521,143 @@ impl EngineService {
             script_path: self.script_path.clone(),
             script_text: self.script_text.clone(),
             compiled,
+            doc_kind: self.doc_kind,
+            generation: self.generation,
             missing_tracks: self.missing_tracks.clone(),
             relocated_tracks: self.relocated_tracks.clone(),
         })
+    }
+}
+
+/// Where a script's track is on this machine.
+enum Resolved {
+    /// At the path the script gives.
+    Here(PathBuf),
+    /// Not there, but the library has it (by fingerprint) here.
+    Moved(PathBuf),
+    Missing,
+}
+
+/// Finds track `t` of a script in `base_dir`: at its path, or else via `locator`.
+fn resolve_track<F>(t: &mix_dsl::ast::TrackDecl, base_dir: &Path, locator: Option<&F>) -> Resolved
+where
+    F: Fn(&Path, Option<&str>) -> Option<PathBuf> + ?Sized,
+{
+    let candidate = Path::new(&t.path);
+    let resolved = if candidate.is_absolute() { candidate.to_path_buf() } else { base_dir.join(candidate) };
+    if resolved.is_file() {
+        return Resolved::Here(resolved);
+    }
+    let hash = t.props.iter().find(|p| p.key == "hash").and_then(|p| match &p.value.node {
+        mix_dsl::ast::Expr::StringLit(h) => Some(h.as_str()),
+        _ => None,
+    });
+    match locator.and_then(|locate| locate(&resolved, hash)) {
+        Some(found) => Resolved::Moved(found),
+        None => Resolved::Missing,
+    }
+}
+
+type LocatorFnPtr = fn(&Path, Option<&str>) -> Option<PathBuf>;
+
+/// Analyses the songs of script `text` (in `script_path`) that have no analysis yet, so that
+/// loading or compiling it afterwards only reads the cache.
+pub fn warm_analysis(cache_dir: &Path, script_path: Option<&Path>, text: &str) {
+    let none: Option<&LocatorFnPtr> = None;
+    warm_analysis_with(cache_dir, none, script_path, text);
+}
+
+/// Cloned mix + shared cache handles ready to decode outside `EngineService`'s lock (`PERF-6`).
+pub struct LiveEnginePrep {
+    mix: CompiledMix,
+    decoded_tracks: Arc<std::sync::Mutex<HashMap<String, Arc<DecodedAudio>>>>,
+    stems_decoded: Arc<std::sync::Mutex<HashMap<String, DecodedTrackStems>>>,
+    stem_cache: StemCache,
+    live_mix: Arc<std::sync::RwLock<(u64, CompiledMix)>>,
+    live_stems: Arc<std::sync::RwLock<(u64, HashMap<String, DecodedTrackStems>)>>,
+    on_stem_failure: Option<StemFailureHook>,
+}
+
+impl LiveEnginePrep {
+    /// Decodes only the track(s) at `start_sec` (off the engine lock) and starts background prefetching
+    /// for upcoming tracks and stems.
+    pub fn build(
+        self,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        loop_start_sec: Option<f64>,
+        opts: RenderOptions,
+    ) -> Result<MixPlaybackEngine, MixError> {
+        let from_sec = (loop_start_sec.unwrap_or(start_sec).min(start_sec) - 0.5).max(0.0);
+        let lookahead_end = end_sec.unwrap_or(start_sec + 1.0).min(start_sec + 1.0);
+        let window_ids: Vec<String> = self
+            .mix
+            .placements
+            .iter()
+            .filter(|p| {
+                let s0 = self.mix.tempo_map.beat_to_seconds(p.set_start_beat);
+                let s1 = self.mix.tempo_map.beat_to_seconds(p.set_start_beat + p.duration_beats);
+                s1 >= from_sec && s0 <= lookahead_end
+            })
+            .map(|p| p.track_id.clone())
+            .collect();
+
+        let (decoded_snapshot, stems_snapshot, warnings) = {
+            let mut decoded = self.decoded_tracks.relock();
+            let mut stems = self.stems_decoded.relock();
+            EngineService::enforce_cache_budget(&mut decoded, &mut stems, &window_ids);
+            let mut warnings = Vec::new();
+            ensure_window_tracks_decoded(
+                &self.mix,
+                from_sec,
+                lookahead_end,
+                DEFAULT_MAX_CACHED_TRACKS,
+                &mut decoded,
+                Some((&self.stem_cache, &mut stems)),
+                true,
+                &mut warnings,
+            )?;
+            EngineService::enforce_cache_budget(&mut decoded, &mut stems, &window_ids);
+            (decoded.clone(), stems.clone(), warnings)
+        };
+
+        let rev = self.live_mix.read().map(|g| g.0).unwrap_or(0);
+        let stems_rev = self.live_stems.read().map(|g| g.0).unwrap_or(0);
+        if let Ok(mut sg) = self.live_stems.write() {
+            sg.1 = stems_snapshot.clone();
+        }
+        let mut engine = MixPlaybackEngine::new(self.mix, decoded_snapshot, start_sec, end_sec, opts)?
+            .with_live_mix(rev, self.live_mix)
+            .with_shared_decoded(self.decoded_tracks)
+            .with_stems(stems_snapshot)
+            .with_stem_cache(self.stem_cache)
+            .with_stem_failure_hook(self.on_stem_failure)
+            .try_with_prefetch(PREFETCH_LOOKAHEAD_SEC)?
+            .with_nonblocking_prefetch(true)
+            .with_silent_missing_sources(true)
+            .with_warnings(warnings)
+            .with_live_stems(stems_rev, self.live_stems);
+        if let Some(sec) = loop_start_sec {
+            engine = engine.with_loop_start(sec);
+        }
+        Ok(engine)
+    }
+}
+
+/// Like [`warm_analysis`], using `locator` to find relocated library songs before compiling.
+pub fn warm_analysis_with<F>(cache_dir: &Path, locator: Option<&F>, script_path: Option<&Path>, text: &str)
+where
+    F: Fn(&Path, Option<&str>) -> Option<PathBuf> + ?Sized,
+{
+    let Ok(ast) = parse_script(text) else { return };
+    let Ok(cache) = AnalysisCache::new(cache_dir.to_path_buf()) else { return };
+    let base_dir = script_path.and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    for item in &ast.items {
+        if let mix_dsl::ast::TopItem::Track(t) = &item.node
+            && let Resolved::Here(path) | Resolved::Moved(path) = resolve_track(t, &base_dir, locator)
+        {
+            let _ = cache.load_or_analyze_meta(t.id.clone(), &path);
+        }
     }
 }
 
@@ -421,10 +676,7 @@ pub fn path_for_script(script_dir: &Path, target: &Path) -> PathBuf {
     let base: Vec<Component> = script_dir.components().collect();
     let tgt: Vec<Component> = target.components().collect();
     let common = base.iter().zip(&tgt).take_while(|(a, b)| a == b).count();
-    let root_len = tgt
-        .iter()
-        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-        .count();
+    let root_len = tgt.iter().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).count();
     if common <= root_len {
         return target.to_path_buf();
     }
@@ -449,23 +701,14 @@ mod path_tests {
             path_for_script(dir, Path::new("/home/dj/Repos/Mixer/songs/a b.flac")),
             PathBuf::from("../songs/a b.flac")
         );
-        assert_eq!(
-            path_for_script(dir, Path::new("/home/dj/Music/x.flac")),
-            PathBuf::from("../../../Music/x.flac")
-        );
-        assert_eq!(
-            path_for_script(dir, Path::new("/home/dj/Repos/Mixer/examples/y.flac")),
-            PathBuf::from("y.flac")
-        );
+        assert_eq!(path_for_script(dir, Path::new("/home/dj/Music/x.flac")), PathBuf::from("../../../Music/x.flac"));
+        assert_eq!(path_for_script(dir, Path::new("/home/dj/Repos/Mixer/examples/y.flac")), PathBuf::from("y.flac"));
     }
 
     #[test]
     fn unrelated_or_relative_paths_are_kept() {
         let dir = Path::new("/Users/dj/sets");
-        assert_eq!(
-            path_for_script(dir, Path::new("/Volumes/USB/z.flac")),
-            PathBuf::from("/Volumes/USB/z.flac")
-        );
+        assert_eq!(path_for_script(dir, Path::new("/Volumes/USB/z.flac")), PathBuf::from("/Volumes/USB/z.flac"));
         assert_eq!(
             path_for_script(Path::new("sets"), Path::new("/Users/dj/z.flac")),
             PathBuf::from("/Users/dj/z.flac")
@@ -491,9 +734,8 @@ mod path_tests {
 
     #[test]
     fn commit_script_text_preserves_file_on_error_and_rebins_peaks() {
-        let dir = std::env::temp_dir().join(format!("djms_service_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new().prefix("djmix-service-").tempdir().unwrap();
+        let dir = tmp.path();
 
         let flac_path = dir.join("t.flac");
         let n = 4096;
@@ -522,8 +764,22 @@ mod path_tests {
         let valid2 = "track t \"t.flac\" { bpm = 124.0 }\ntimeline { play t on deck A at 4b { duration = 8b } }\n";
         let snap2 = svc.commit_script_text(valid2).unwrap();
         assert_eq!(snap2.compiled.placements[0].set_start_beat, 4.0);
+        assert!(snap2.generation > snap.generation);
         assert_eq!(std::fs::read_to_string(&script_path).unwrap(), valid2);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Stale generation or mismatched document path is rejected by CAS commit
+        assert!(svc.commit_script_if(&script_path, snap.generation, valid).is_err());
+        assert!(svc.commit_script_if(&dir.join("other.mix"), snap2.generation, valid).is_err());
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), valid2);
+
+        let snap3 = svc.commit_script_if(&script_path, snap2.generation, valid).unwrap();
+        assert!(snap3.generation > snap2.generation);
+
+        // Script parse error surfaces as MixError::Script, not DspInit, and load_text keeps script_path None.
+        assert!(matches!(svc.commit_script_text("invalid { @@@ }"), Err(MixError::Script(_))));
+        assert!(matches!(svc.commit_script_if(&script_path, snap2.generation, valid), Err(MixError::Conflict(_))));
+        let mem = svc.load_text(valid, Some(dir)).unwrap();
+        assert_eq!(mem.script_path, None);
+        assert_eq!(mem.compiled.placements.len(), 1);
     }
 }

@@ -4,8 +4,11 @@
     DECK_MIN_HEIGHT,
     draggedDeckHeight,
   } from '../lib/deckLayout';
+  import { PEAK_TEXEL, peakCount, peakValue } from '../lib/peakTexels';
   import { projectStore } from '../stores/project.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { uiStore } from '../stores/ui.svelte';
+  import { tutorial } from '../tutorials/tutorial.ts';
 
   const decks = $derived(projectStore.snapshot?.compiled.decks ?? ['A', 'B']);
 
@@ -71,28 +74,25 @@
 
   function deckMeterLevel(deck: string): number {
     const snap = projectStore.snapshot;
-    if (!snap || !projectStore.isPlaying) return 0;
-    if (projectStore.soloDeck !== null && projectStore.soloDeck !== deck) return 0;
-    if (projectStore.mutedDecks.includes(deck)) return 0;
+    if (!snap || !transportStore.isPlaying) return 0;
+    if (transportStore.soloDeck !== null && transportStore.soloDeck !== deck) return 0;
+    if (transportStore.mutedDecks.includes(deck)) return 0;
 
-    const curBeat = projectStore.cursorBeat;
+    const curBeat = transportStore.cursorBeat;
     let level = 0;
     for (const p of snap.compiled.placements) {
       if (p.deck !== deck) continue;
       if (curBeat < p.set_start_beat || curBeat > p.set_start_beat + p.duration_beats) continue;
       const peaks = projectStore.peaksByTrack[p.track_id];
       const asset = snap.compiled.tracks[p.track_id];
-      if (!peaks || peaks.length === 0 || !asset || asset.sample_rate <= 0) continue;
+      if (!peaks || peakCount(peaks) === 0 || !asset || asset.sample_rate <= 0) continue;
 
       const totalBeats = ((asset.duration_samples / asset.sample_rate) * asset.beatgrid.bpm) / 60;
       const downbeatBeats = (asset.beatgrid.first_downbeat_sec * asset.beatgrid.bpm) / 60;
       const sourceBeat = downbeatBeats + p.track_cue_in_beat + (curBeat - p.set_start_beat);
       const frac = Math.min(0.9999, Math.max(0, sourceBeat / Math.max(1, totalBeats)));
-      const idx = Math.floor(frac * peaks.length);
-      const bucket = peaks[idx];
-      if (bucket) {
-        level = Math.max(level, Math.min(1, bucket.rms * 2.6));
-      }
+      const idx = Math.floor(frac * peakCount(peaks));
+      level = Math.max(level, Math.min(1, peakValue(peaks, idx, PEAK_TEXEL.rms) * 2.6));
     }
     return level;
   }
@@ -100,13 +100,14 @@
 
 <div class="deck-headers" aria-label="Deck headers">
   {#each decks as deck, idx}
-    {@const isSolo = projectStore.soloDeck === deck}
-    {@const isMuted = projectStore.mutedDecks.includes(deck)}
+    {@const isSolo = transportStore.soloDeck === deck}
+    {@const isMuted = transportStore.mutedDecks.includes(deck)}
     {@const meter = deckMeterLevel(deck)}
     <div
       class="deck-header"
-      class:dimmed={(projectStore.soloDeck !== null && !isSolo) || isMuted}
+      class:dimmed={(transportStore.soloDeck !== null && !isSolo) || isMuted}
       style:height={`${uiStore.laneHeight}px`}
+      use:tutorial={'timeline.deck'}
     >
       <div class="title-row">
         <span class="deck-name">Deck {deck}</span>
@@ -116,6 +117,7 @@
             class="remove-btn"
             aria-label={`Remove Deck ${deck}`}
             title={`Remove Deck ${deck}`}
+            use:tutorial={'timeline.deck-remove'}
             onclick={() => handleRemoveLastDeck(deck)}
           >
             &times;
@@ -129,7 +131,8 @@
           class="mini-btn solo-btn tabular"
           aria-pressed={isSolo}
           title={`Solo Deck ${deck} (${idx + 1})`}
-          onclick={() => projectStore.toggleSoloDeck(deck)}
+          use:tutorial={'timeline.solo-mute'}
+          onclick={() => transportStore.toggleSoloDeck(deck)}
         >
           S
         </button>
@@ -138,7 +141,8 @@
           class="mini-btn mute-btn tabular"
           aria-pressed={isMuted}
           title={`Mute Deck ${deck}`}
-          onclick={() => projectStore.toggleMuteDeck(deck)}
+          use:tutorial={'timeline.solo-mute'}
+          onclick={() => transportStore.toggleMuteDeck(deck)}
         >
           M
         </button>
@@ -148,6 +152,7 @@
           disabled={!projectStore.snapshot}
           aria-label={`Add song from Library onto Deck ${deck}`}
           title={`Add song from Library onto Deck ${deck}`}
+          use:tutorial={'timeline.deck-add-song'}
           onclick={() => handleImportToDeck(deck)}
         >
           +
@@ -171,6 +176,7 @@
         class="deck-resizer"
         class:active={resizingIdx === idx}
         title="Drag edge to resize all decks; double-click to auto-fit"
+        use:tutorial={'timeline.deck-resize'}
         onpointerdown={(e) => handleDeckResizeDown(e, idx)}
         onpointermove={handleDeckResizeMove}
         onpointerup={handleDeckResizeUp}

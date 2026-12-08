@@ -48,12 +48,15 @@ impl StemCache {
         Ok(Self { stems_root })
     }
 
-    pub fn entry_dir(&self, content_hash: &str) -> PathBuf {
-        self.stems_root.join(content_hash)
+    pub fn entry_dir(&self, content_hash: &str) -> Result<PathBuf> {
+        if content_hash.len() != 64 || !content_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StemsError::InvalidAudio(format!("invalid stem content hash `{content_hash}`")));
+        }
+        Ok(self.stems_root.join(content_hash))
     }
 
     pub fn get_cached(&self, content_hash: &str) -> Option<CachedStems> {
-        let dir = self.entry_dir(content_hash);
+        let dir = self.entry_dir(content_hash).ok()?;
         let meta_path = dir.join("stems.json");
         let raw = std::fs::read_to_string(&meta_path).ok()?;
         let metadata: CachedStemMetadata = serde_json::from_str(&raw).ok()?;
@@ -68,11 +71,7 @@ impl StemCache {
             }
             files.insert(stem, p);
         }
-        Some(CachedStems {
-            metadata,
-            dir,
-            files,
-        })
+        Some(CachedStems { metadata, dir, files })
     }
 
     /// Splits a FLAC track into 4 time-aligned 24-bit stem FLACs cached by `content_hash`.
@@ -101,12 +100,11 @@ impl StemCache {
         let left_f32: Vec<f32> = decoded.left.iter().map(|&v| v as f32).collect();
         let right_f32: Vec<f32> = decoded.right.iter().map(|&v| v as f32).collect();
 
-        let (provider, stem_arrays) =
-            engine.separate_stereo(&left_f32, &right_f32, src_rate, |p| on_progress(p))?;
+        let (provider, stem_arrays) = engine.separate_stereo(&left_f32, &right_f32, src_rate, &mut on_progress)?;
 
         on_progress(StemSplitProgress::EncodingStems);
 
-        let dir = self.entry_dir(content_hash);
+        let dir = self.entry_dir(content_hash)?;
         let tmp_dir = self.stems_root.join(format!("{content_hash}.tmp"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir)?;
@@ -129,21 +127,14 @@ impl StemCache {
             frames: src_frames as u64,
             elapsed_ms: t0.elapsed().as_millis() as u64,
         };
-        std::fs::write(
-            tmp_dir.join("stems.json"),
-            serde_json::to_string_pretty(&metadata)?,
-        )?;
+        std::fs::write(tmp_dir.join("stems.json"), serde_json::to_string_pretty(&metadata)?)?;
 
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
         }
         std::fs::rename(&tmp_dir, &dir)?;
 
-        Ok(CachedStems {
-            metadata,
-            dir,
-            files,
-        })
+        Ok(CachedStems { metadata, dir, files })
     }
 }
 
@@ -153,20 +144,21 @@ mod tests {
 
     #[test]
     fn stem_cache_rejects_incomplete_or_mismatched_entries() {
-        let dir = std::env::temp_dir().join(format!("djms_stem_cache_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cache = StemCache::new(&dir).unwrap();
+        let dir = tempfile::Builder::new().prefix("djmix-stem-cache-").tempdir().unwrap();
+        let cache = StemCache::new(dir.path()).unwrap();
+        let valid_hash = "0".repeat(64);
+        assert!(cache.entry_dir("abc123").is_err());
+        assert!(cache.entry_dir("../escape").is_err());
         assert!(cache.get_cached("abc123").is_none());
+        assert!(cache.get_cached(&valid_hash).is_none());
 
-        let entry = cache.entry_dir("abc123");
+        let entry = cache.entry_dir(&valid_hash).unwrap();
         std::fs::create_dir_all(&entry).unwrap();
         std::fs::write(
             entry.join("stems.json"),
             r#"{"content_hash":"other","model":"htdemucs","provider":"Vulkan","sample_rate":44100,"frames":100,"elapsed_ms":10}"#,
         )
         .unwrap();
-        assert!(cache.get_cached("abc123").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(cache.get_cached(&valid_hash).is_none());
     }
 }

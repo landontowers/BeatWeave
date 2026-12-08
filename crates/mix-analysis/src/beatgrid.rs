@@ -69,11 +69,7 @@ pub fn fit_constant_grid(beats: &[f64]) -> Option<GridFit> {
     if beats.len() < 16 {
         return None;
     }
-    let mut ibis: Vec<f64> = beats
-        .windows(2)
-        .map(|w| w[1] - w[0])
-        .filter(|d| *d > 0.0)
-        .collect();
+    let mut ibis: Vec<f64> = beats.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).collect();
     if ibis.len() < 8 {
         return None;
     }
@@ -163,28 +159,16 @@ pub fn snap_to_integer_bpm(fit: GridFit, beats: &[f64]) -> GridFit {
     }
     // Keep the grid pinned at the centre of the on-grid beats, where the fit is most certain.
     let k_mid = inliers.iter().map(|p| p.0).sum::<f64>() / inliers.len() as f64;
-    let k_extent = inliers
-        .iter()
-        .map(|p| (p.0 - k_mid).abs())
-        .fold(0.0_f64, f64::max);
+    let k_extent = inliers.iter().map(|p| (p.0 - k_mid).abs()).fold(0.0_f64, f64::max);
     if (snapped_period - fit.period).abs() * k_extent > SNAP_MAX_DRIFT_SEC {
         return fit;
     }
-    let origin = inliers
-        .iter()
-        .map(|&(k, t)| t - k * snapped_period)
-        .sum::<f64>()
-        / inliers.len() as f64;
+    let origin = inliers.iter().map(|&(k, t)| t - k * snapped_period).sum::<f64>() / inliers.len() as f64;
     let rms_sec = residual_rms(&inliers, origin, snapped_period);
     if rms_sec > fit.rms_sec + 0.001 {
         return fit;
     }
-    GridFit {
-        period: snapped_period,
-        origin,
-        rms_sec,
-        ..fit
-    }
+    GridFit { period: snapped_period, origin, rms_sec, ..fit }
 }
 
 /// Votes for each beat-in-bar position (grid index modulo 4) being the downbeat.
@@ -215,12 +199,7 @@ const MIN_RISE_DB: f64 = 6.0;
 
 /// The downbeat phase from [`downbeat_phase_votes`], or `None` if the vote is too weak or too
 /// close to call.
-pub fn downbeat_phase_from_audio(
-    left: &[f64],
-    right: &[f64],
-    sample_rate: u32,
-    fit: &GridFit,
-) -> Option<i64> {
+pub fn downbeat_phase_from_audio(left: &[f64], right: &[f64], sample_rate: u32, fit: &GridFit) -> Option<i64> {
     let votes = downbeat_phase_votes(left, right, sample_rate, fit);
     let mut order: Vec<usize> = (0..votes.len()).collect();
     order.sort_by(|&a, &b| votes[b].total_cmp(&votes[a]));
@@ -244,12 +223,7 @@ pub fn downbeat_phase_from_tracker(downbeats: &[f64], fit: &GridFit) -> Option<i
 /// `(grid index, low-band energy in dB)` for every whole grid beat inside the audio, in one
 /// streaming pass. The low band (two cascaded one-pole low-passes at 150 Hz) is kick and bass,
 /// not pads or hats.
-fn low_band_beat_energies_db(
-    left: &[f64],
-    right: &[f64],
-    sample_rate: u32,
-    fit: &GridFit,
-) -> Vec<(i64, f64)> {
+fn low_band_beat_energies_db(left: &[f64], right: &[f64], sample_rate: u32, fit: &GridFit) -> Vec<(i64, f64)> {
     let sr = sample_rate as f64;
     let n = left.len().min(right.len());
     let a = 1.0 - (-2.0 * std::f64::consts::PI * 150.0 / sr).exp();
@@ -297,10 +271,7 @@ fn residual_rms(points: &[(f64, f64)], origin: f64, period: f64) -> f64 {
     if points.is_empty() {
         return 0.0;
     }
-    let ss: f64 = points
-        .iter()
-        .map(|&(k, t)| (t - (origin + k * period)).powi(2))
-        .sum();
+    let ss: f64 = points.iter().map(|&(k, t)| (t - (origin + k * period)).powi(2)).sum();
     (ss / points.len() as f64).sqrt()
 }
 
@@ -353,9 +324,7 @@ mod tests {
 
     #[test]
     fn snaps_only_when_no_beat_moves() {
-        let grid = |bpm: f64| -> Vec<f64> {
-            (0..400).map(|k| 0.1 + k as f64 * 60.0 / bpm + jitter(k)).collect()
-        };
+        let grid = |bpm: f64| -> Vec<f64> { (0..400).map(|k| 0.1 + k as f64 * 60.0 / bpm + jitter(k)).collect() };
         let near = grid(139.999);
         let snapped = snap_to_integer_bpm(fit_constant_grid(&near).unwrap(), &near);
         assert_eq!(snapped.bpm(), 140.0);
@@ -419,13 +388,7 @@ mod tests {
     #[test]
     fn downbeat_vote_follows_bass_entries() {
         let sr = 8_000;
-        let fit = GridFit {
-            period: P140,
-            origin: 0.2,
-            inlier_ratio: 1.0,
-            covered_ratio: 1.0,
-            rms_sec: 0.0,
-        };
+        let fit = GridFit { period: P140, origin: 0.2, inlier_ratio: 1.0, covered_ratio: 1.0, rms_sec: 0.0 };
         let (l, r) = bass_sections_audio(sr, &fit);
         assert_eq!(downbeat_phase_from_audio(&l, &r, sr, &fit), Some(1));
         assert!((fit.first_downbeat_sec(1) - (0.2 + P140)).abs() < 1e-12);
@@ -434,13 +397,7 @@ mod tests {
     #[test]
     fn downbeat_vote_abstains_on_flat_material() {
         let sr = 8_000;
-        let fit = GridFit {
-            period: P140,
-            origin: 0.0,
-            inlier_ratio: 1.0,
-            covered_ratio: 1.0,
-            rms_sec: 0.0,
-        };
+        let fit = GridFit { period: P140, origin: 0.0, inlier_ratio: 1.0, covered_ratio: 1.0, rms_sec: 0.0 };
         let tone: Vec<f64> = (0..sr as usize * 20)
             .map(|i| 0.3 * (2.0 * std::f64::consts::PI * 60.0 * i as f64 / sr as f64).sin())
             .collect();
@@ -449,13 +406,7 @@ mod tests {
 
     #[test]
     fn tracker_fallback_uses_majority_downbeat_phase() {
-        let fit = GridFit {
-            period: P140,
-            origin: 0.0,
-            inlier_ratio: 1.0,
-            covered_ratio: 1.0,
-            rms_sec: 0.0,
-        };
+        let fit = GridFit { period: P140, origin: 0.0, inlier_ratio: 1.0, covered_ratio: 1.0, rms_sec: 0.0 };
         let downbeats: Vec<f64> = (0..30).map(|b| (2 + 4 * b) as f64 * P140).collect();
         assert_eq!(downbeat_phase_from_tracker(&downbeats, &fit), Some(2));
     }

@@ -1,22 +1,32 @@
 <script lang="ts">
-  import { open } from '@tauri-apps/plugin-dialog';
   import {
     EFFECT_CONTROLS,
     MANIP_CATEGORIES,
     MANIP_SPECS,
     type FxControl,
+    type ManipCategory,
     type ManipSpec,
   } from '../lib/manipSpecs';
-  import { clampBeatToSong } from '../lib/effectPlacement';
+  import { autoMutedStems } from '../lib/stemIsolation';
   import {
     selectEffectsForSongs,
     type EffectSelection,
   } from '../lib/effectRange';
   import { DEFAULT_SONG_COLOR, buildSongColorMap } from '../lib/songColors';
   import { formatDeckClipLabel } from '../lib/trackLabel';
+  import { formatDuration } from '../lib/format';
+  import { parseNumberField } from '../lib/numberField';
+  import { modKey, modKeyName } from '../lib/platform';
   import type { LibraryEntry, StemKind } from '../ipc/types';
+  import { libraryStore } from '../stores/library.svelte';
+  import { folderPath } from '../lib/libraryOrg';
+  import LibraryTree from './LibraryTree.svelte';
   import { projectStore, type ManipulationKind } from '../stores/project.svelte';
+  import { selectionStore } from '../stores/selection.svelte';
+  import { transportStore } from '../stores/transport.svelte';
   import { uiStore } from '../stores/ui.svelte';
+  import { tutorial } from '../tutorials/tutorial.ts';
+  import type { TutorialId } from '../tutorials/index.ts';
 
   const STEM_META: { kind: StemKind; label: string; color: string }[] = [
     { kind: 'vocals', label: 'Vocals', color: '#ec4899' },
@@ -25,7 +35,17 @@
     { kind: 'other', label: 'Other', color: '#14b8a6' },
   ];
 
-  let manualBpmInput = $state(128.0);
+  /** Tutorial card for each effect category in the Automation matrix. */
+  const CATEGORY_TUTORIAL: Record<ManipCategory, TutorialId> = {
+    Core: 'console.fx-core',
+    Stems: 'console.fx-stems',
+    '3-Band EQ': 'console.fx-eq',
+    Filter: 'console.fx-filter',
+    'FX & Sends': 'console.fx-sends',
+  };
+
+  let manualBpmInput = $state('128');
+  let editingManualBpm = $state(false);
   let fxDraft = $state<Record<string, number>>({});
   let libraryQuery = $state('');
   let librarySort = $state<'title' | 'bpm' | 'key'>('title');
@@ -36,9 +56,10 @@
     decksList.includes(uiStore.libraryTargetDeck) ? uiStore.libraryTargetDeck : (decksList[0] ?? 'A'),
   );
 
+  let libraryTreeOpen = $state(globalThis.localStorage?.getItem('djmix.dockTreeOpen') !== 'false');
   const filteredLibraryTracks = $derived.by(() => {
     const q = libraryQuery.trim().toLowerCase();
-    const list = projectStore.library.tracks.filter((t) => {
+    const list = libraryStore.filter(libraryStore.snapshot.tracks).filter((t) => {
       if (!q) return true;
       const hay = `${t.title} ${t.artist ?? ''} ${t.key ?? ''} ${t.bpm ? Math.round(t.bpm) : ''} ${t.path}`.toLowerCase();
       return hay.includes(q);
@@ -53,34 +74,6 @@
       return a.title.localeCompare(b.title);
     });
   });
-
-  function formatDuration(sec: number | null): string {
-    if (sec === null || !Number.isFinite(sec) || sec <= 0) return '--:--';
-    const whole = Math.round(sec);
-    const m = Math.floor(whole / 60);
-    const s = whole % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  }
-
-  async function handleImportLibraryFiles() {
-    const selected = await open({
-      multiple: true,
-      filters: [{ name: 'FLAC Audio', extensions: ['flac'] }],
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    await projectStore.importLibraryPaths(paths);
-  }
-
-  async function handleImportLibraryFolder() {
-    const selected = await open({
-      directory: true,
-      multiple: true,
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    await projectStore.importLibraryPaths(paths);
-  }
 
   /** The pending "Insert song after…" / "Replace with…" pick, while its song still exists. */
   const libraryAction = $derived.by(() => {
@@ -109,7 +102,7 @@
       return;
     }
     const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
-    const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+    const beat = deckHasSongs && transportStore.cursorBeat > 0 ? transportStore.cursorBeat : null;
     await projectStore.addSongToDeck(entry.path, deck, beat);
   }
 
@@ -126,7 +119,7 @@
       return;
     }
     const deckHasSongs = projectStore.snapshot.compiled.placements.some((p) => p.deck === deck);
-    const beat = deckHasSongs && projectStore.cursorBeat > 0 ? projectStore.cursorBeat : null;
+    const beat = deckHasSongs && transportStore.cursorBeat > 0 ? transportStore.cursorBeat : null;
     await projectStore.addSongToDeck(
       stemPath,
       deck,
@@ -157,8 +150,8 @@
 
   const selectedPlacement = $derived.by(() => {
     const snap = projectStore.snapshot;
-    if (!snap || projectStore.selectedPlacementId === null) return null;
-    return snap.compiled.placements.find((p) => p.id === projectStore.selectedPlacementId) ?? null;
+    if (!snap || selectionStore.selectedPlacementId === null) return null;
+    return snap.compiled.placements.find((p) => p.id === selectionStore.selectedPlacementId) ?? null;
   });
 
   const selectedAsset = $derived.by(() => {
@@ -169,21 +162,21 @@
   });
 
   const selectedStemEntry = $derived(
-    selectedAsset ? projectStore.libraryEntryForPath(selectedAsset.path) : null,
+    selectedAsset ? libraryStore.entryForPath(selectedAsset.path) : null,
   );
 
   const canSplitSelected = $derived.by(() => {
     const p = selectedPlacement;
-    if (!p || projectStore.selectedPlacementIds.length !== 1) return false;
-    const cur = projectStore.cursorBeat;
+    if (!p || selectionStore.selectedPlacementIds.length !== 1) return false;
+    const cur = transportStore.cursorBeat;
     return cur >= p.set_start_beat + 0.0625 && cur <= p.set_start_beat + p.duration_beats - 0.0625;
   });
 
   const masterBpm = $derived(projectStore.snapshot?.compiled.initial_bpm ?? 128.0);
   const isManualTempo = $derived(projectStore.snapshot?.compiled.tempo_mode === 'Manual');
   $effect(() => {
-    if (projectStore.snapshot) {
-      manualBpmInput = Number(masterBpm.toFixed(2));
+    if (projectStore.snapshot && !editingManualBpm) {
+      manualBpmInput = String(Number(masterBpm.toFixed(2)));
     }
   });
   const songColors = $derived(buildSongColorMap(projectStore.snapshot?.compiled));
@@ -207,7 +200,7 @@
           trackId: selectedPlacement.track_id,
           asset: selectedAsset,
           mixBpm: playBpm,
-          libraryTracks: projectStore.library?.tracks,
+          libraryTracks: libraryStore.snapshot.tracks,
         })
       : null,
   );
@@ -375,15 +368,11 @@
     const skf = uiStore.selectedKeyframe;
     const spec = selectedKfSpec;
     if (!skf || !spec || !Number.isFinite(newBeat)) return;
-    const valStr = spec.formatDsl(skf.value);
-    // A song's effects are timed on the song's own beat grid, from its first downbeat.
-    const song = projectStore.snapshot?.compiled.placements.find((p) => p.id === skf.origin.song);
-    const zero = song ? song.set_start_beat - song.track_cue_in_beat : 0;
-    const clamped = clampBeatToSong(song, newBeat);
     await projectStore.patchAst({
       kind: 'UpdateKeyframe',
       origin: skf.origin,
-      replacement: `${valStr} at ${(clamped - zero).toFixed(4)}b`,
+      value: spec.formatDsl(skf.value),
+      beat: newBeat,
     });
     uiStore.selectedKeyframe = null;
   }
@@ -405,6 +394,7 @@
 </script>
 
 <aside
+  use:tutorial={'console.dock'}
   id="console-dock"
   class="dock"
   class:collapsed={uiStore.dockCollapsed}
@@ -419,6 +409,7 @@
           type="button"
           role="tab"
           class="dock-tab"
+          use:tutorial={'console.tab-inspector'}
           aria-selected={uiStore.dockTab === 'inspector'}
           onclick={() => (uiStore.dockTab = 'inspector')}
         >
@@ -428,11 +419,12 @@
           type="button"
           role="tab"
           class="dock-tab tabular"
+          use:tutorial={'console.tab-library'}
           aria-selected={uiStore.dockTab === 'library'}
           onclick={() => (uiStore.dockTab = 'library')}
         >
-          Library ({projectStore.library.total})
-          {#if projectStore.library.pending > 0}
+          Library ({libraryStore.snapshot.total})
+          {#if libraryStore.snapshot.pending > 0}
             <span class="lib-dot" title="Analyzing in background"></span>
           {/if}
         </button>
@@ -440,6 +432,7 @@
     {/if}
     <button
       type="button"
+      use:tutorial={'console.collapse'}
       class="collapse-btn"
       aria-label={uiStore.dockCollapsed ? 'Expand Console Dock' : 'Collapse Console Dock'}
       title={uiStore.dockCollapsed ? 'Expand Dock (B)' : 'Collapse Dock (B)'}
@@ -453,6 +446,7 @@
     <div class="rail-icons">
       <button
         type="button"
+        use:tutorial={'console.rail'}
         class="rail-btn"
         title="Expand Library"
         onclick={() => {
@@ -464,6 +458,7 @@
       </button>
       <button
         type="button"
+        use:tutorial={'console.rail'}
         class="rail-btn"
         title="Expand Selected Clip Inspector"
         onclick={() => {
@@ -475,6 +470,7 @@
       </button>
       <button
         type="button"
+        use:tutorial={'console.rail'}
         class="rail-btn"
         title="Expand Tempo Mode"
         onclick={() => {
@@ -486,6 +482,7 @@
       </button>
       <button
         type="button"
+        use:tutorial={'console.rail'}
         class="rail-btn"
         title="Expand Automation Matrix"
         onclick={() => {
@@ -497,12 +494,12 @@
       </button>
     </div>
   {:else if uiStore.dockTab === 'library'}
-    <div class="dock-body library-body">
+    <div class="dock-body library-body" use:tutorial={'console.library'}>
       <section class="section lib-top-panel">
         <div class="sec-title">
           <span>Track Library</span>
           <span class="badge tabular">
-            {projectStore.library.ready}/{projectStore.library.total} ready
+            {libraryStore.snapshot.ready}/{libraryStore.snapshot.total} ready
           </span>
         </div>
 
@@ -510,35 +507,37 @@
           <button
             type="button"
             class="ui-btn primary half"
-            title="Import one or more FLAC files into the Library"
-            onclick={() => void handleImportLibraryFiles()}
+            use:tutorial={'console.import-files'}
+            title={`Import one or more FLAC files into ${libraryStore.importTarget}. Songs already in the library are not added twice`}
+            onclick={() => void libraryStore.importFiles()}
           >
             + Files
           </button>
           <button
             type="button"
             class="ui-btn half"
-            title="Recursively import all FLAC tracks from a folder into the Library"
-            onclick={() => void handleImportLibraryFolder()}
+            use:tutorial={'console.import-folder'}
+            title={`Import every FLAC in a folder into ${libraryStore.importTarget}, as a library folder of the same name (its subfolders too)`}
+            onclick={() => void libraryStore.importFolders()}
           >
             + Folder
           </button>
         </div>
 
-        {#if projectStore.library.analyzing || projectStore.library.pending > 0}
-          {@const doneCount = projectStore.library.ready + projectStore.library.failed}
+        {#if libraryStore.snapshot.analyzing || libraryStore.snapshot.pending > 0}
+          {@const doneCount = libraryStore.snapshot.ready + libraryStore.snapshot.failed}
           {@const pctDone =
-            projectStore.library.total > 0
-              ? Math.round((doneCount / projectStore.library.total) * 100)
+            libraryStore.snapshot.total > 0
+              ? Math.round((doneCount / libraryStore.snapshot.total) * 100)
               : 0}
-          <div class="lib-progress">
+          <div class="lib-progress" use:tutorial={'console.analysis-progress'}>
             <div class="lib-progress-head tabular">
               <span>
-                {projectStore.library.analyzing
-                  ? `Analyzing: ${projectStore.library.analyzing}`
+                {libraryStore.snapshot.analyzing
+                  ? `Analyzing: ${libraryStore.snapshot.analyzing}`
                   : 'Queued for analysis'}
               </span>
-              <span>{projectStore.library.pending} left</span>
+              <span>{libraryStore.snapshot.pending} left</span>
             </div>
             <div class="lib-progress-bar">
               <div class="lib-progress-fill" style:width={`${pctDone}%`}></div>
@@ -546,17 +545,17 @@
           </div>
         {/if}
 
-        {#if (projectStore.library.stem_queued ?? 0) > 0}
-          {@const activeStem = projectStore.library.tracks.find((t) => t.stem_status === 'Splitting')}
+        {#if (libraryStore.snapshot.stem_queued ?? 0) > 0}
+          {@const activeStem = libraryStore.snapshot.tracks.find((t) => t.stem_status === 'Splitting')}
           {@const stemPct = Math.round(((activeStem?.stem_progress ?? 0.05) * 100))}
-          <div class="lib-progress">
+          <div class="lib-progress" use:tutorial={'console.stem-progress'}>
             <div class="lib-progress-head tabular">
               <span>
                 {activeStem
                   ? `${activeStem.title}: ${activeStem.stem_stage ?? 'Splitting stems…'}`
                   : 'Queued for stem splitting'}
               </span>
-              <span>{projectStore.library.stem_queued} left</span>
+              <span>{libraryStore.snapshot.stem_queued} left</span>
             </div>
             <div class="lib-progress-bar">
               <div class="lib-progress-fill stem-fill" style:width={`${stemPct}%`}></div>
@@ -565,7 +564,7 @@
         {/if}
 
         {#if libraryAction}
-          <div class="lib-action" role="status">
+          <div class="lib-action" role="status" use:tutorial={'console.library-pick'}>
             <span class="lib-action-text">
               {libraryAction.kind === 'insert'
                 ? `Pick a song to insert after ${libraryAction.label}. Later songs move back.`
@@ -581,7 +580,7 @@
             </button>
           </div>
         {:else}
-        <div class="row">
+        <div class="row" use:tutorial={'console.target-deck'}>
           <span class="lbl">Target Deck</span>
           <div class="seg-group" role="group" aria-label="Target deck when adding from library">
             {#each decksList as d}
@@ -602,11 +601,12 @@
           <input
             type="search"
             class="ui-input lib-search"
+            use:tutorial={'console.library-filter'}
             placeholder="Filter title, artist, BPM, key..."
             bind:value={libraryQuery}
             aria-label="Filter library tracks"
           />
-          <div class="lib-sort" role="group" aria-label="Sort library">
+          <div class="lib-sort" role="group" aria-label="Sort library" use:tutorial={'console.library-sort'}>
             {#each [['title', 'A-Z'], ['bpm', 'BPM'], ['key', 'Key']] as const as [mode, label]}
               <button
                 type="button"
@@ -621,22 +621,56 @@
         </div>
       </section>
 
+      <section class="section lib-tree-section">
+        <button
+          type="button"
+          use:tutorial={'library.tree-toggle'}
+          class="tree-toggle"
+          aria-expanded={libraryTreeOpen}
+          onclick={() => {
+            libraryTreeOpen = !libraryTreeOpen;
+            globalThis.localStorage?.setItem('djmix.dockTreeOpen', String(libraryTreeOpen));
+          }}
+        >
+          {libraryTreeOpen ? '▾' : '▸'} Folders & crates
+          <span class="tree-where">
+            · {libraryStore.selection.kind === 'all'
+              ? 'All songs'
+              : libraryStore.selection.kind === 'unfiled'
+                ? 'Not in a folder'
+                : libraryStore.selection.kind === 'folder'
+                  ? folderPath(libraryStore.snapshot.folders, libraryStore.selection.id)
+                  : `Crate: ${libraryStore.snapshot.crates.find((c) => c.id === libraryStore.selectedCrate)?.name ?? ''}`}
+          </span>
+        </button>
+        {#if libraryTreeOpen}
+          <div class="lib-tree scroller">
+            <LibraryTree />
+          </div>
+        {/if}
+      </section>
+
       <section class="section no-border lib-list-wrap scroller">
         {#if filteredLibraryTracks.length === 0}
           <div class="empty-card lib-empty">
-            {#if projectStore.library.total === 0}
+            {#if libraryStore.snapshot.total === 0}
               <p>
                 Import FLAC files or folders above. Tracks analyze and cache in the background so you
                 can add them to any deck anytime.
               </p>
-            {:else}
+            {:else if libraryQuery.trim()}
               <p>No library tracks match "{libraryQuery}".</p>
+            {:else if libraryStore.selectedCrate}
+              <p>This crate is empty: drag songs onto it in Folders & crates.</p>
+            {:else}
+              <p>No songs here. Drag songs onto a folder to move them into it.</p>
             {/if}
           </div>
         {:else}
           <div class="lib-list" role="list">
             {#each filteredLibraryTracks as entry (entry.path)}
               <div
+                use:tutorial={'console.library-song'}
                 class="lib-item"
                 role="listitem"
                 draggable={true}
@@ -653,15 +687,29 @@
                 <div class="lib-meta">
                   <div class="lib-title-row">
                     <span class="lib-title">{entry.title}</span>
-                    <button
-                      type="button"
-                      class="lib-rm"
-                      aria-label={`Remove ${entry.title} from library`}
-                      title="Remove from Library (keeps file on disk)"
-                      onclick={() => void projectStore.removeLibraryTrack(entry.path)}
-                    >
-                      &times;
-                    </button>
+                    {#if libraryStore.selectedCrate}
+                      <button
+                        type="button"
+                        class="lib-rm"
+                        aria-label={`Remove ${entry.title} from this crate`}
+                        use:tutorial={'library.uncrate'}
+                        title="Remove from this crate (it stays in the library)"
+                        onclick={() => void libraryStore.removeFromCrate(libraryStore.selectedCrate!, [entry.path])}
+                      >
+                        &times;
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        class="lib-rm"
+                        aria-label={`Remove ${entry.title} from library`}
+                        use:tutorial={'console.library-remove'}
+                        title="Remove from Library, its folder and every crate (keeps file on disk)"
+                        onclick={() => void libraryStore.removeTrack(entry.path)}
+                      >
+                        &times;
+                      </button>
+                    {/if}
                   </div>
                   {#if entry.artist}
                     <div class="lib-artist">{entry.artist}</div>
@@ -686,13 +734,14 @@
                         <span class="badge">{formatDuration(entry.duration_sec)}</span>
                       {/if}
                     {:else}
-                      <span class="badge status-err" title={entry.error ?? 'Analysis failed'}>
+                      <span class="badge status-err" title={entry.error ?? 'Analysis failed'} use:tutorial={'console.analysis-failed'}>
                         Failed
                       </span>
                     {/if}
                     {#if entry.stem_status === 'Ready'}
                       <button
                         type="button"
+                        use:tutorial={'console.song-stems'}
                         class="badge stem-ready-btn"
                         aria-expanded={!!expandedStemPaths[entry.path]}
                         title="Show isolated stem files to drag or add onto decks"
@@ -704,7 +753,7 @@
                         Stems {expandedStemPaths[entry.path] ? '▾' : '▸'}
                       </button>
                     {:else if entry.stem_status === 'Splitting' || entry.stem_status === 'Queued'}
-                      <span class="badge status-busy" title={entry.stem_stage ?? ''}>
+                      <span class="badge status-busy" title={entry.stem_stage ?? ''} use:tutorial={'console.stem-progress'}>
                         {entry.stem_progress !== null && entry.stem_progress !== undefined
                           ? `Stems ${Math.round(entry.stem_progress * 100)}%`
                           : 'Stems…'}
@@ -712,13 +761,14 @@
                     {:else if entry.status === 'Ready'}
                       <button
                         type="button"
+                        use:tutorial={'console.split-stems'}
                         class="badge stem-split-btn"
                         title={entry.stem_error
                           ? `Retry stem split (${entry.stem_error})`
                           : 'Separate into Vocals, Drums, Bass, and Other stems'}
                         onclick={(e) => {
                           e.stopPropagation();
-                          void projectStore.splitTrackStems(entry.path);
+                          void libraryStore.splitTrackStems(entry.path);
                         }}
                       >
                         {entry.stem_status === 'Failed' ? 'Retry Stems' : 'Split Stems'}
@@ -731,6 +781,7 @@
                         {@const sp = entry.stem_files?.[sm.kind]}
                         {#if sp}
                           <div
+                            use:tutorial={'console.stem-chip'}
                             class="lib-stem-chip"
                             role="listitem"
                             draggable={true}
@@ -773,6 +824,7 @@
                 </div>
                 <button
                   type="button"
+                  use:tutorial={'console.library-add'}
                   class="lib-add-btn tabular"
                   disabled={!projectStore.snapshot}
                   class:action={!!libraryAction}
@@ -790,7 +842,7 @@
   {:else}
     <div class="dock-body scroller">
       <!-- 1. Fixed-Slot Selected Clip & Loop Region Card (never jumps!) -->
-      <section class="section">
+      <section class="section" use:tutorial={'console.clip'}>
         <div class="sec-title">
           <span>Selected Clip</span>
           <div class="badges">
@@ -798,45 +850,48 @@
               <button
                 type="button"
                 class="all-pill tabular"
-                aria-pressed={projectStore.selectedPlacementIds.length > 0 &&
-                  projectStore.selectedPlacementIds.length ===
+                aria-pressed={selectionStore.selectedPlacementIds.length > 0 &&
+                  selectionStore.selectedPlacementIds.length ===
                     (projectStore.snapshot?.compiled.placements.length ?? 0)}
-                title="Select all songs on the timeline (Ctrl+A)"
+                use:tutorial={'console.select-all'}
+                title={`Select all songs on the timeline (${modKey}A)`}
                 onclick={() => projectStore.selectAllPlacements()}
               >
                 All ({projectStore.snapshot?.compiled.placements.length ?? 0})
               </button>
             {/if}
-            {#if projectStore.selectedPlacementIds.length === 1 && selectedAsset}
+            {#if selectionStore.selectedPlacementIds.length === 1 && selectedAsset}
               {#if selectedAsset.beatgrid.key}
-                <span class="badge key tabular">{selectedAsset.beatgrid.key}</span>
+                <span class="badge key tabular" use:tutorial={'console.key'}>{selectedAsset.beatgrid.key}</span>
               {/if}
-              <span class="badge tabular">{selectedAsset.integrated_lufs.toFixed(1)} LUFS</span>
+              <span class="badge tabular" use:tutorial={'console.loudness'}>{selectedAsset.integrated_lufs.toFixed(1)} LUFS</span>
             {/if}
           </div>
         </div>
 
-        {#if projectStore.selectedPlacementIds.length > 1}
-          <div class="clip-card">
+        {#if selectionStore.selectedPlacementIds.length > 1}
+          <div class="clip-card" use:tutorial={'console.multi-select'}>
             <div class="clip-top">
               <span class="clip-name tabular">
-                {projectStore.selectedPlacementIds.length} songs selected
+                {selectionStore.selectedPlacementIds.length} songs selected
               </span>
               <div class="badges">
                 <button
                   type="button"
                   class="all-pill"
+                  use:tutorial={'console.clear-selection'}
                   title="Clear selection (Esc)"
-                  onclick={() => projectStore.clearPlacementSelection()}
+                  onclick={() => selectionStore.clearPlacementSelection()}
                 >
                   Clear
                 </button>
                 <button
                   type="button"
                   class="del-btn"
+                  use:tutorial={'console.remove-clip'}
                   title="Remove all selected songs from timeline (Delete)"
                   onclick={() =>
-                    void projectStore.removePlacements([...projectStore.selectedPlacementIds])}
+                    void projectStore.removePlacements([...selectionStore.selectedPlacementIds])}
                 >
                   Del All
                 </button>
@@ -844,8 +899,8 @@
             </div>
             <div class="empty-card">
               <p>
-                Drag any selected waveform to move all {projectStore.selectedPlacementIds.length} in
-                sync. Ctrl+Click songs to add or remove from selection.
+                Drag any selected waveform to move all {selectionStore.selectedPlacementIds.length} in
+                sync. {modKeyName}+Click songs to add or remove from selection.
               </p>
             </div>
           </div>
@@ -864,13 +919,14 @@
                 <span class="clip-title-text">{selectedDisplayName}</span>
               </span>
               <span class="clip-meta-badges tabular">
-                <span class="badge" title="Current deck playback tempo">{playBpm.toFixed(1)} BPM</span>
+                <span class="badge" title="Current deck playback tempo" use:tutorial={'console.play-bpm'}>{playBpm.toFixed(1)} BPM</span>
                 {#if selectedClipLabel?.keyLabel}
-                  <span class="badge key" title="Detected musical key">{selectedClipLabel.keyLabel}</span>
+                  <span class="badge key" title="Detected musical key" use:tutorial={'console.key'}>{selectedClipLabel.keyLabel}</span>
                 {/if}
                 <button
                   type="button"
                   class="del-btn"
+                  use:tutorial={'console.remove-clip'}
                   title="Remove selected clip from timeline (Delete)"
                   onclick={() => projectStore.removePlacement(selectedPlacement.id)}
                 >
@@ -879,7 +935,7 @@
               </span>
             </div>
 
-            <div class="row">
+            <div class="row" use:tutorial={'console.clip-deck'}>
               <span class="lbl">Deck</span>
               <div class="seg-group" role="group" aria-label="Move clip to deck">
                 {#each projectStore.snapshot?.compiled.decks ?? ['A', 'B'] as d}
@@ -903,7 +959,7 @@
               </div>
             </div>
 
-            <div class="row">
+            <div class="row" use:tutorial={'console.play-bpm'}>
               <span
                 class="lbl"
                 title="Playback tempo in the mix (time-stretches this song from its File BPM)"
@@ -938,11 +994,15 @@
                   disabled={isManualTempo}
                   value={Number(playBpm.toFixed(2))}
                   aria-label="Selected song playback BPM"
-                  onchange={(e) =>
-                    void projectStore.setPlacementTargetBpm(
-                      selectedPlacement.id,
-                      Number((e.currentTarget as HTMLInputElement).value),
-                    )}
+                  onchange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const val = parseNumberField(input.value);
+                    if (val === null) {
+                      input.value = String(Number(playBpm.toFixed(2)));
+                      return;
+                    }
+                    void projectStore.setPlacementTargetBpm(selectedPlacement.id, val);
+                  }}
                 />
                 <button
                   type="button"
@@ -963,6 +1023,7 @@
                   <button
                     type="button"
                     class="all-pill tabular"
+                    use:tutorial={'console.native'}
                     title="Set Play BPM to match this file's native BPM (1:1 speed)"
                     onclick={() =>
                       void projectStore.setPlacementTargetBpm(selectedPlacement.id, fileBpm)}
@@ -974,6 +1035,7 @@
                   <button
                     type="button"
                     class="all-pill"
+                    use:tutorial={'console.follow-master'}
                     title="Clear override and follow Master BPM default"
                     onclick={() =>
                       void projectStore.setPlacementTargetBpm(selectedPlacement.id, null)}
@@ -984,7 +1046,7 @@
               </div>
             </div>
 
-            <div class="row">
+            <div class="row" use:tutorial={'console.file-bpm'}>
               <span
                 class="lbl"
                 title="Native tempo recorded in the audio file (edit only to fix beat detection; use Play BPM or Master BPM to speed up or slow down)"
@@ -1000,6 +1062,7 @@
                 <button
                   type="button"
                   class="step-btn tabular"
+                  use:tutorial={'console.bpm-halve-double'}
                   title="Halve detected File BPM (fix double-time detection)"
                   onclick={() =>
                     void projectStore.setTrackBpm(selectedPlacement.track_id, fileBpm * 0.5)}
@@ -1014,15 +1077,20 @@
                   step="0.5"
                   value={Number(fileBpm.toFixed(2))}
                   aria-label="Selected song native file BPM"
-                  onchange={(e) =>
-                    void projectStore.setTrackBpm(
-                      selectedPlacement.track_id,
-                      Number((e.currentTarget as HTMLInputElement).value),
-                    )}
+                  onchange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const val = parseNumberField(input.value);
+                    if (val === null) {
+                      input.value = String(Number(fileBpm.toFixed(2)));
+                      return;
+                    }
+                    void projectStore.setTrackBpm(selectedPlacement.track_id, val);
+                  }}
                 />
                 <button
                   type="button"
                   class="step-btn tabular"
+                  use:tutorial={'console.bpm-halve-double'}
                   title="Double detected File BPM (fix half-time detection)"
                   onclick={() =>
                     void projectStore.setTrackBpm(selectedPlacement.track_id, fileBpm * 2)}
@@ -1032,6 +1100,7 @@
                 <button
                   type="button"
                   class="all-pill"
+                  use:tutorial={'console.bpm-auto'}
                   title="Restore analyzer-detected native File BPM"
                   onclick={() => void projectStore.resetTrackBpm(selectedPlacement.track_id)}
                 >
@@ -1040,7 +1109,7 @@
               </div>
             </div>
 
-            <div class="row">
+            <div class="row" use:tutorial={'console.stretch'}>
               <span class="lbl">Stretch</span>
               <div class="seg-group" role="group" aria-label="Pitch stretch mode">
                 <button
@@ -1069,8 +1138,9 @@
                 type="button"
                 class="ui-btn half"
                 disabled={!canSplitSelected}
+                use:tutorial={'console.split'}
                 title={canSplitSelected
-                  ? `Split selected song at playhead (${projectStore.cursorBeat.toFixed(2)}b)`
+                  ? `Split selected song at playhead (${transportStore.cursorBeat.toFixed(2)}b)`
                   : 'Place playhead inside a single selected clip to split'}
                 onclick={(e) => {
                   (e.currentTarget as HTMLButtonElement).blur();
@@ -1082,26 +1152,24 @@
               <button
                 type="button"
                 class="ui-btn amber half"
-                aria-pressed={projectStore.loopSelectMode}
+                aria-pressed={selectionStore.loopSelectMode}
+                use:tutorial={'console.loop-region'}
                 title="Drag across clip waveform to select a region to loop"
                 onclick={(e) => {
                   (e.currentTarget as HTMLButtonElement).blur();
-                  projectStore.loopSelectMode = !projectStore.loopSelectMode;
-                  if (!projectStore.loopSelectMode) {
-                    projectStore.loopRegion = null;
-                  }
+                  selectionStore.setLoopSelectMode(!selectionStore.loopSelectMode);
                 }}
               >
                 Loop Reg
               </button>
             </div>
 
-            {#if projectStore.loopSelectMode || projectStore.loopRegion}
-              <div class="loop-box">
+            {#if selectionStore.loopSelectMode || selectionStore.loopRegion}
+              <div class="loop-box" use:tutorial={'console.loop-repeat'}>
                 <div class="loop-readout tabular">
-                  {#if projectStore.loopRegion}
-                    {(projectStore.loopRegion.endBeat - projectStore.loopRegion.startBeat).toFixed(2)}b
-                    ({projectStore.loopRegion.startBeat.toFixed(2)}–{projectStore.loopRegion.endBeat.toFixed(2)}b)
+                  {#if selectionStore.loopRegion}
+                    {(selectionStore.loopRegion.endBeat - selectionStore.loopRegion.startBeat).toFixed(2)}b
+                    ({selectionStore.loopRegion.startBeat.toFixed(2)}–{selectionStore.loopRegion.endBeat.toFixed(2)}b)
                   {:else}
                     Drag across clip waveform…
                   {/if}
@@ -1112,8 +1180,8 @@
                       <button
                         type="button"
                         class="seg-btn tabular"
-                        aria-pressed={projectStore.loopCount === preset}
-                        onclick={() => (projectStore.loopCount = preset)}
+                        aria-pressed={selectionStore.loopCount === preset}
+                        onclick={() => selectionStore.setLoopCount(preset)}
                       >
                         &times;{preset}
                       </button>
@@ -1125,13 +1193,13 @@
                     min="2"
                     max="64"
                     step="1"
-                    bind:value={projectStore.loopCount}
+                    bind:value={selectionStore.loopCount}
                     aria-label="Custom loop repeat count"
                   />
                   <button
                     type="button"
                     class="ui-btn primary"
-                    disabled={!projectStore.loopRegion}
+                    disabled={!selectionStore.loopRegion}
                     title="Cut and repeat selected region N times"
                     onclick={(e) => {
                       (e.currentTarget as HTMLButtonElement).blur();
@@ -1144,7 +1212,7 @@
               </div>
             {/if}
 
-            <div class="stems-card">
+            <div class="stems-card" use:tutorial={'console.stems'}>
               <div class="row">
                 <span class="lbl">
                   Stems
@@ -1156,6 +1224,7 @@
                   <button
                     type="button"
                     class="all-pill"
+                    use:tutorial={'console.extract-stems'}
                     title="Replace this clip with 4 aligned stem clips on Decks A–D"
                     onclick={() => void projectStore.extractStemsToDecks(selectedPlacement.id)}
                   >
@@ -1172,8 +1241,9 @@
                   <button
                     type="button"
                     class="ui-btn"
+                    use:tutorial={'console.split-stems'}
                     title="Separate this track into Vocals, Drums, Bass, and Other stems (GPU accelerated)"
-                    onclick={() => void projectStore.splitPlacementStems(selectedPlacement.id)}
+                    onclick={() => void libraryStore.splitPlacementStems(selectedPlacement.id)}
                   >
                     {selectedStemEntry?.stem_status === 'Failed' ? 'Retry Split' : 'Split Stems'}
                   </button>
@@ -1193,9 +1263,13 @@
               {:else if selectedStemEntry?.stem_status === 'Failed' && selectedStemEntry.stem_error}
                 <div class="badge status-err">{selectedStemEntry.stem_error}</div>
               {:else if selectedStemEntry?.stem_status === 'Ready'}
+                {@const autoMuted = projectStore.snapshot
+                  ? autoMutedStems(projectStore.snapshot.compiled, selectedPlacement.id)
+                  : []}
                 <div class="stem-mixer">
                   {#each STEM_META as sm}
                     {@const isMuted = projectStore.clipStemMuted(selectedPlacement.id, sm.kind)}
+                    {@const isAuto = autoMuted.includes(sm.kind)}
                     {@const isSoloed =
                       !isMuted &&
                       STEM_META.filter((o) => o.kind !== sm.kind).every((o) =>
@@ -1205,6 +1279,7 @@
                     <div class="stem-row">
                       <button
                         type="button"
+                        use:tutorial={'console.stem-lane'}
                         class="stem-lane-btn"
                         aria-pressed={projectStore.activeManipulation === laneKind}
                         title={`Edit ${sm.label} automation curve on timeline`}
@@ -1219,9 +1294,15 @@
                       <div class="stem-btns">
                         <button
                           type="button"
+                          use:tutorial={'console.stem-mute'}
                           class="stem-ms-btn mute"
                           aria-pressed={isMuted}
-                          title={isMuted ? `Unmute ${sm.label}` : `Mute ${sm.label}`}
+                          class:auto={isAuto}
+                          title={isAuto
+                            ? `${sm.label} is muted automatically under the one stem effect. Click to unmute`
+                            : isMuted
+                              ? `Unmute ${sm.label}`
+                              : `Mute ${sm.label}`}
                           onclick={() =>
                             void projectStore.setClipStemMute(
                               selectedPlacement.id,
@@ -1233,6 +1314,7 @@
                         </button>
                         <button
                           type="button"
+                          use:tutorial={'console.stem-solo'}
                           class="stem-ms-btn solo"
                           aria-pressed={isSoloed}
                           title={isSoloed ? `Unsolo ${sm.label}` : `Solo ${sm.label}`}
@@ -1245,36 +1327,40 @@
                     </div>
                   {/each}
                 </div>
+                <div class="muted stem-hint">
+                  {autoMuted.length > 0
+                    ? 'Muted while the one stem effect plays. Give another stem an effect to bring them back.'
+                    : 'An effect on just one stem mutes the others under it.'}
+                </div>
               {/if}
             </div>
           </div>
         {:else}
           <div class="empty-card">
-            {#if projectStore.loopSelectMode}
+            {#if selectionStore.loopSelectMode}
               <p class="amber-hint">Loop Region active — drag across any song waveform to highlight a region.</p>
               <button
                 type="button"
                 class="ui-btn"
-                onclick={() => {
-                  projectStore.loopSelectMode = false;
-                  projectStore.loopRegion = null;
-                }}
+                use:tutorial={'console.loop-region'}
+                onclick={() => selectionStore.setLoopSelectMode(false)}
               >
                 Exit Loop Tool (Esc)
               </button>
             {:else}
               <p>
-                Click a clip to inspect, Ctrl+Click to multi-select, or Ctrl+A to select all and
+                Click a clip to inspect, {modKeyName}+Click to multi-select, or {modKey}A to select all and
                 move in sync.
               </p>
               <button
                 type="button"
+                use:tutorial={'console.loop-region'}
                 class="ui-btn amber"
                 disabled={!projectStore.snapshot}
-                aria-pressed={projectStore.loopSelectMode}
+                aria-pressed={selectionStore.loopSelectMode}
                 onclick={(e) => {
                   (e.currentTarget as HTMLButtonElement).blur();
-                  projectStore.loopSelectMode = true;
+                  selectionStore.setLoopSelectMode(true);
                 }}
               >
                 Loop Region Tool
@@ -1285,11 +1371,11 @@
       </section>
 
       <!-- 2. Master Tempo & Auto BPM Transitions -->
-      <section class="section">
+      <section class="section" use:tutorial={'console.master-tempo'}>
         <div class="sec-title">
           <span>Master Tempo</span>
         </div>
-        <div class="row">
+        <div class="row" use:tutorial={'console.master-bpm'}>
           <span class="lbl">Default BPM</span>
           <div class="bpm-ctrl">
             <button
@@ -1310,7 +1396,22 @@
               disabled={!projectStore.snapshot}
               bind:value={manualBpmInput}
               aria-label="Master default BPM"
-              onchange={() => void projectStore.setMasterBpm(manualBpmInput)}
+              onfocus={() => (editingManualBpm = true)}
+              onblur={() => {
+                editingManualBpm = false;
+                if (parseNumberField(String(manualBpmInput)) === null) {
+                  manualBpmInput = String(Number(masterBpm.toFixed(2)));
+                }
+              }}
+              onchange={() => {
+                editingManualBpm = false;
+                const val = parseNumberField(String(manualBpmInput));
+                if (val === null) {
+                  manualBpmInput = String(Number(masterBpm.toFixed(2)));
+                  return;
+                }
+                void projectStore.setMasterBpm(val);
+              }}
             />
             <button
               type="button"
@@ -1329,7 +1430,8 @@
             class="seg-btn"
             disabled={!projectStore.snapshot}
             aria-pressed={!isManualTempo}
-            title="Master sets default BPM; songs with Target BPM overrides auto-transition"
+            use:tutorial={'console.tempo-auto'}
+            title="Master sets default BPM; songs with Target BPM overrides auto-transition. Replaces any scripted tempo ramps."
             onclick={() => projectStore.setTempoMode(null)}
           >
             Auto Transitions
@@ -1339,10 +1441,12 @@
             class="seg-btn"
             disabled={!projectStore.snapshot}
             aria-pressed={isManualTempo}
-            title="Lock the entire mix flat to Master BPM (ignores per-song overrides)"
+            use:tutorial={'console.tempo-lock'}
+            title="Lock the entire mix flat to Master BPM (ignores per-song overrides). Replaces any scripted tempo ramps."
             onclick={() => {
-              manualBpmInput = Number(masterBpm.toFixed(2));
-              void projectStore.setTempoMode(manualBpmInput);
+              const bpmVal = Number(masterBpm.toFixed(2));
+              manualBpmInput = String(bpmVal);
+              void projectStore.setTempoMode(bpmVal);
             }}
           >
             Lock All
@@ -1351,12 +1455,13 @@
       </section>
 
       <!-- 3. Categorized Automation Matrix & Keyframe Inspector -->
-      <section class="section no-border">
+      <section class="section no-border" use:tutorial={'console.automation'}>
         <div class="sec-title">
           <span>Automation</span>
           <button
             type="button"
             class="all-pill tabular"
+            use:tutorial={'console.all-active'}
             aria-pressed={projectStore.activeManipulation === 'all'}
             onclick={() => selectManipulation('all')}
           >
@@ -1365,13 +1470,14 @@
         </div>
 
         <!-- Permanent Effect Controls box: always present, populated by the selected effect -->
-        <div class="fx-box" aria-label="Effect controls" role="group">
+        <div class="fx-box" aria-label="Effect controls" role="group" use:tutorial={'console.fx-box'}>
           <div class="fx-box-head">
             <span class="fx-box-title">Effect Controls</span>
             {#if activeSpec}
               <span class="fx-box-name" style:color={activeSpec.pointColor}>{activeSpec.shortLabel}</span>
               <button
                 type="button"
+                use:tutorial={'console.fx-deselect'}
                 class="fx-deselect"
                 title="Deselect effect (Esc): clicks select and move songs again"
                 aria-label={`Deselect ${activeSpec.label}`}
@@ -1393,7 +1499,7 @@
           {:else}
             {#each effectControls as ctl (ctl.key)}
               {@const cur = fxValue(ctl)}
-              <div class="fx-ctl tabular">
+              <div class="fx-ctl tabular" use:tutorial={'console.fx-setting'}>
                 <div class="row">
                   <span class="lbl">{ctl.label}</span>
                   <span class="fx-val">{ctl.format(cur)}</span>
@@ -1432,7 +1538,7 @@
             {/each}
           {/if}
 
-          <div class="fx-clear-box">
+          <div class="fx-clear-box" use:tutorial={'console.fx-clear'}>
             {#if selectedPlacement}
               <div class="fx-clear-track" title={`Target track: ${selectedDisplayName} (Deck ${selectedPlacement.deck})`}>
                 {#if selectedSongColor}
@@ -1486,6 +1592,7 @@
                 <button
                   type="button"
                   class="del-btn"
+                  use:tutorial={'console.fx-clear-all'}
                   disabled={!songAllEffectsSel}
                   title={songAllEffectsSel
                     ? `Clear all effects on ${selectedDisplayName} (Deck ${selectedPlacement.deck}) only`
@@ -1502,8 +1609,8 @@
         </div>
 
         {#each MANIP_CATEGORIES as cat}
-          <div class="cat-lbl">{cat}</div>
-          <div class="pill-grid">
+          <div class="cat-lbl" use:tutorial={CATEGORY_TUTORIAL[cat]}>{cat}</div>
+          <div class="pill-grid" use:tutorial={CATEGORY_TUTORIAL[cat]}>
             {#each MANIP_SPECS.filter((s) => s.category === cat) as spec}
               {@const count = keyframeCountForSpec(spec)}
               <button
@@ -1534,7 +1641,14 @@
         {/each}
 
         <!-- Parameter / Selected Keyframe Footer -->
-        <div class="kf-footer tabular">
+        <div
+          class="kf-footer tabular"
+          use:tutorial={uiStore.selectedKeyframe && selectedKfSpec
+            ? 'console.keyframe'
+            : activeSpec
+              ? 'console.effect-info'
+              : 'console.automation'}
+        >
           {#if uiStore.selectedKeyframe && selectedKfSpec}
             <div class="row">
               <span style:color={selectedKfSpec.pointColor}>
@@ -1557,8 +1671,15 @@
                     : undefined}
                   step="0.25"
                   value={Number(uiStore.selectedKeyframe.beat.toFixed(4))}
-                  onchange={(e) =>
-                    updateSelectedKfBeat(Number((e.currentTarget as HTMLInputElement).value))}
+                  onchange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const val = parseNumberField(input.value);
+                    if (val === null) {
+                      input.value = String(Number(uiStore.selectedKeyframe!.beat.toFixed(4)));
+                      return;
+                    }
+                    void updateSelectedKfBeat(val);
+                  }}
                 />
                 b
               </label>
@@ -2291,6 +2412,39 @@
     color: #fff;
   }
 
+  .lib-tree-section {
+    flex-shrink: 0;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+
+  .tree-toggle {
+    display: flex;
+    gap: 4px;
+    width: 100%;
+    border: none;
+    background: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font: inherit;
+    font-size: 11px;
+    text-align: left;
+    padding: 2px 0;
+    white-space: nowrap;
+  }
+
+  .tree-where {
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .lib-tree {
+    max-height: 240px;
+    overflow-y: auto;
+    margin: 0 -6px;
+  }
+
   .lib-list-wrap {
     flex: 1;
     min-height: 0;
@@ -2549,6 +2703,17 @@
     background: rgba(239, 68, 68, 0.25);
     border-color: #f87171;
     color: #fecaca;
+  }
+
+  /* Muted by the one-stem rule: dashed, so it reads as automatic. */
+  .stem-ms-btn.mute.auto[aria-pressed='true'] {
+    border-style: dashed;
+    background: rgba(239, 68, 68, 0.12);
+  }
+
+  .stem-hint {
+    margin-top: 4px;
+    font-size: 10px;
   }
 
   .stem-ms-btn.solo[aria-pressed='true'] {
