@@ -962,10 +962,10 @@ fn set_track_bpm(state: State<'_, AppState>, track_id: String, bpm: f64) -> Resu
 
 #[tauri::command]
 fn reset_track_bpm(state: State<'_, AppState>, track_id: String) -> Result<ProjectSnapshot, String> {
-    let detected = {
+    let detected = catch_command(|| {
         let eng = state.engine.relock();
-        eng.detected_track_bpm(&track_id).map_err(|e| e.to_string())?
-    };
+        eng.detected_track_bpm(&track_id).map_err(|e| e.to_string())
+    })?;
     edit_script(&state, |src, mix| song_edit::set_track_bpm(src, mix, &track_id, detected))
 }
 
@@ -992,14 +992,13 @@ fn update_set_tempo(
     mode_str: Option<&str>,
     bpm_val: Option<f64>,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.relock();
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let updated = update_set_tempo_in_text(&snap.script_text, mode_str, bpm_val)?;
-
-    if let Some(p) = &snap.script_path {
-        mix_types::write_replace(p, &updated).map_err(|e| e.to_string())?;
-    }
-    eng.update_script_text(&updated).map_err(|e| e.to_string())
+    catch_command(|| {
+        let mut eng = state.engine.relock();
+        let snap = eng.snapshot().map_err(|e| e.to_string())?;
+        let updated = update_set_tempo_in_text(&snap.script_text, mode_str, bpm_val)?;
+        // Compiled first, then saved: a tempo the script can't take leaves the file as it was.
+        eng.commit_script_text(&updated).map_err(|e| e.to_string())
+    })
 }
 
 /// The whole lines of the timeline's `ramp tempo` and `set tempo` statements (in `at` blocks
@@ -1115,17 +1114,19 @@ fn paste_songs(
     at_beat: f64,
     deck: Option<String>,
 ) -> Result<ProjectSnapshot, String> {
-    let mut eng = state.engine.relock();
-    let snap = eng.snapshot().map_err(|e| e.to_string())?;
-    let script_dir = snap.script_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    let script_path = |file: &str| match &script_dir {
-        Some(dir) => mix_engine::path_for_script(dir, Path::new(file)).to_string_lossy().into_owned(),
-        None => file.to_string(),
-    };
-    let updated =
-        song_edit::paste_songs(&snap.script_text, &snap.compiled, &songs, at_beat, deck.as_deref(), &script_path)
-            .map_err(|e| e.to_string())?;
-    eng.commit_script_text(&updated).map_err(|e| e.to_string())
+    catch_command(|| {
+        let mut eng = state.engine.relock();
+        let snap = eng.snapshot().map_err(|e| e.to_string())?;
+        let script_dir = snap.script_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let script_path = |file: &str| match &script_dir {
+            Some(dir) => mix_engine::path_for_script(dir, Path::new(file)).to_string_lossy().into_owned(),
+            None => file.to_string(),
+        };
+        let updated =
+            song_edit::paste_songs(&snap.script_text, &snap.compiled, &songs, at_beat, deck.as_deref(), &script_path)
+                .map_err(|e| e.to_string())?;
+        eng.commit_script_text(&updated).map_err(|e| e.to_string())
+    })
 }
 
 #[tauri::command]
