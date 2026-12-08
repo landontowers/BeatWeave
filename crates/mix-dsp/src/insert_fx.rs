@@ -16,6 +16,10 @@ impl StereoPanner {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
+        if self.pan.is_settled_near(0.0, 1e-4) {
+            self.pan.snap(0.0);
+            return;
+        }
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
             let p = (self.pan.next() + 1.0) * 0.5;
             if (p - 0.5).abs() < 1e-4 {
@@ -61,6 +65,10 @@ impl TempoGate {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock, bpm: f64) {
+        if self.mix.is_idle_zero() {
+            self.reset();
+            return;
+        }
         let freq = (bpm.max(20.0) / 60.0) / self.rate_beats;
         let phase_inc = freq / self.sample_rate as f64;
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
@@ -113,6 +121,10 @@ impl Bitcrusher {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
+        if self.mix.is_idle_zero() {
+            self.reset();
+            return;
+        }
         let levels = (2.0_f64.powf(self.bits)) * 0.5;
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
             let m = self.mix.next();
@@ -160,6 +172,10 @@ impl Saturator {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
+        if self.mix.is_idle_zero() {
+            self.reset();
+            return;
+        }
         for (l, r) in block.left.iter_mut().zip(block.right.iter_mut()) {
             let m = self.mix.next();
             let d = self.drive.next();
@@ -225,6 +241,12 @@ impl StereoFlanger {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
+        if self.mix.is_idle_zero() {
+            if self.phase != 0.0 || self.write_idx != 0 || self.mix.current() != 0.0 {
+                self.reset();
+            }
+            return;
+        }
         let len = self.buf_l.len();
         let phase_inc = self.rate_hz / self.sample_rate as f64;
         let min_delay = 0.0008 * self.sample_rate as f64;
@@ -400,6 +422,12 @@ impl StereoPhaser {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
+        if self.mix.is_idle_zero() {
+            if self.phase != 0.0 || self.fb_l != 0.0 || self.fb_r != 0.0 || self.mix.current() != 0.0 {
+                self.reset();
+            }
+            return;
+        }
         let sr = self.sample_rate as f64;
         let phase_inc = self.rate_hz / sr;
         let min_hz = 220.0_f64;
@@ -480,6 +508,12 @@ impl StereoChorus {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock) {
+        if self.mix.is_idle_zero() {
+            if self.phase != 0.0 || self.write_idx != 0 || self.mix.current() != 0.0 {
+                self.reset();
+            }
+            return;
+        }
         let sr = self.sample_rate as f64;
         let len = self.buf_l.len();
         let phase_inc = self.rate_hz / sr;
@@ -544,6 +578,10 @@ impl SidechainDuck {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock, bpm: f64, block_start_beat: f64) {
+        if self.mix.is_idle_zero() {
+            self.reset();
+            return;
+        }
         let beats_per_sample = (bpm.max(20.0) / 60.0) / self.sample_rate as f64;
         for (i, (l, r)) in block.left.iter_mut().zip(block.right.iter_mut()).enumerate() {
             let m = self.mix.next();
@@ -590,6 +628,10 @@ impl TempoAutoPan {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock, bpm: f64, block_start_beat: f64) {
+        if self.mix.is_idle_zero() {
+            self.reset();
+            return;
+        }
         let beats_per_sample = (bpm.max(20.0) / 60.0) / self.sample_rate as f64;
         for (i, (l, r)) in block.left.iter_mut().zip(block.right.iter_mut()).enumerate() {
             let m = self.mix.next();
@@ -628,6 +670,10 @@ impl TempoTremolo {
     }
 
     pub fn process(&mut self, block: &mut StereoBlock, bpm: f64, block_start_beat: f64) {
+        if self.mix.is_idle_zero() {
+            self.reset();
+            return;
+        }
         let beats_per_sample = (bpm.max(20.0) / 60.0) / self.sample_rate as f64;
         for (i, (l, r)) in block.left.iter_mut().zip(block.right.iter_mut()).enumerate() {
             let m = self.mix.next();

@@ -33,6 +33,20 @@ impl OnePoleSmoother {
     pub fn current(&self) -> f64 {
         self.current
     }
+
+    pub fn target(&self) -> f64 {
+        self.target
+    }
+
+    #[inline]
+    pub fn is_idle_zero(&self) -> bool {
+        self.current < 1e-6 && self.target < 1e-6
+    }
+
+    #[inline]
+    pub fn is_settled_near(&self, value: f64, eps: f64) -> bool {
+        (self.current - value).abs() < eps && (self.target - value).abs() < eps
+    }
 }
 
 #[cfg(test)]

@@ -321,43 +321,89 @@ pub struct FxBus {
     pub processor: FxProcessor,
     pub return_gain: f64,
     pub accum_block: StereoBlock,
+    had_input: bool,
+    tail_active: bool,
+    silent_blocks: usize,
+    holdoff_blocks: usize,
 }
 
 impl FxBus {
     pub fn new_echo(id: BusId, sample_rate: u32, block_size: usize) -> Self {
+        let holdoff_blocks = (sample_rate as usize * 4) / block_size.max(1) + 4;
         Self {
             id,
             processor: FxProcessor::Echo(StereoPingPongDelay::new(sample_rate, 4.0)),
             return_gain: 1.0,
             accum_block: StereoBlock::new(block_size),
+            had_input: false,
+            tail_active: false,
+            silent_blocks: 0,
+            holdoff_blocks,
         }
     }
 
     pub fn new_shimmer(id: BusId, sample_rate: u32, block_size: usize) -> Self {
+        let holdoff_blocks = (sample_rate as usize * 4) / block_size.max(1) + 4;
         Self {
             id,
             processor: FxProcessor::Shimmer(StereoShimmerDelay::new(sample_rate, 4.0)),
             return_gain: 1.0,
             accum_block: StereoBlock::new(block_size),
+            had_input: false,
+            tail_active: false,
+            silent_blocks: 0,
+            holdoff_blocks,
         }
     }
 
     pub fn new_reverb(id: BusId, sample_rate: u32, block_size: usize) -> Self {
+        let holdoff_blocks = (sample_rate as usize * 4) / block_size.max(1) + 4;
         Self {
             id,
             processor: FxProcessor::Reverb(StereoReverb::new(sample_rate)),
             return_gain: 1.0,
             accum_block: StereoBlock::new(block_size),
+            had_input: false,
+            tail_active: false,
+            silent_blocks: 0,
+            holdoff_blocks,
         }
     }
 
     pub fn process_into(&mut self, master: &mut StereoBlock) {
+        if !self.had_input && !self.tail_active {
+            return;
+        }
+        if self.had_input {
+            self.tail_active = true;
+            self.silent_blocks = 0;
+        }
+        self.had_input = false;
         match &mut self.processor {
             FxProcessor::Echo(delay) => delay.process_wet(&mut self.accum_block),
             FxProcessor::Reverb(rev) => rev.process_wet(&mut self.accum_block),
             FxProcessor::Shimmer(shim) => shim.process_wet(&mut self.accum_block),
         }
-        master.accumulate_scaled(&self.accum_block, self.return_gain);
+        let peak = self
+            .accum_block
+            .left
+            .iter()
+            .chain(&self.accum_block.right)
+            .fold(0.0_f64, |acc, &s| acc.max(s.abs()));
+        if peak > 1e-7 {
+            self.silent_blocks = 0;
+            master.accumulate_scaled(&self.accum_block, self.return_gain);
+        } else {
+            self.silent_blocks += 1;
+            if self.silent_blocks >= self.holdoff_blocks {
+                self.tail_active = false;
+                match &mut self.processor {
+                    FxProcessor::Echo(delay) => delay.reset(),
+                    FxProcessor::Reverb(rev) => rev.reset(),
+                    FxProcessor::Shimmer(shim) => shim.reset(),
+                }
+            }
+        }
         self.accum_block.clear();
     }
 }
@@ -492,13 +538,16 @@ impl AudioGraph {
                 }
                 if bus_id == "echo" {
                     if let Some(echo_bus) = self.deck_echoes.get_mut(deck_id) {
+                        echo_bus.had_input = true;
                         echo_bus.accum_block.accumulate_smoothed(&deck.work_block, smoother);
                     }
                 } else if bus_id == "shimmer" {
                     if let Some(shim_bus) = self.deck_shimmers.get_mut(deck_id) {
+                        shim_bus.had_input = true;
                         shim_bus.accum_block.accumulate_smoothed(&deck.work_block, smoother);
                     }
                 } else if let Some(bus) = self.fx_buses.get_mut(bus_id) {
+                    bus.had_input = true;
                     bus.accum_block.accumulate_smoothed(&deck.work_block, smoother);
                 }
             }
@@ -618,5 +667,64 @@ mod tests {
             }
         }
         assert!(reverb_tail > 0.01, "expected reverb tail after dry signal stopped, got {reverb_tail}");
+    }
+
+    #[test]
+    fn idle_fx_and_buses_bypass_cleanly_and_wake_on_send() {
+        let decks = vec!["A".to_string()];
+        let mut graph = AudioGraph::new(48_000, 512, &decks, 0.0).expect("graph");
+        graph.decks.get_mut("A").unwrap().params.crossfader_assign = CrossfaderAssign::Thru;
+
+        // Idle graph leaves all FX buses bypassed.
+        for i in 0..4 {
+            let d = graph.decks.get_mut("A").unwrap();
+            for j in 0..512 {
+                let s = 0.25 * ((i * 512 + j) as f64 * 0.05).sin();
+                d.work_block.left[j] = s;
+                d.work_block.right[j] = s;
+            }
+            graph.process_mix_only();
+            assert!(!graph.deck_echoes["A"].tail_active);
+            assert!(!graph.deck_shimmers["A"].tail_active);
+            assert!(!graph.fx_buses["reverb"].tail_active);
+        }
+
+        // Sending to shimmer wakes the bus cleanly, then after draining it goes idle again.
+        let d = graph.decks.get_mut("A").unwrap();
+        d.snap_send("shimmer", 0.5);
+        d.work_block.left.fill(0.3);
+        d.work_block.right.fill(0.3);
+        graph.process_mix_only();
+        assert!(graph.deck_shimmers["A"].tail_active);
+
+        let d = graph.decks.get_mut("A").unwrap();
+        d.snap_send("shimmer", 0.0);
+        for _ in 0..2500 {
+            let d = graph.decks.get_mut("A").unwrap();
+            d.work_block.clear();
+            graph.process_mix_only();
+        }
+        assert!(!graph.deck_shimmers["A"].tail_active);
+
+        // Idle insert FX leave samples bit-identical.
+        let mut ref_block = StereoBlock::new(256);
+        for (i, (l, r)) in ref_block.left.iter_mut().zip(&mut ref_block.right).enumerate() {
+            let s = 0.4 * (i as f64 * 0.1).sin();
+            *l = s;
+            *r = -s;
+        }
+        let mut blk = ref_block.clone();
+        crate::insert_fx::StereoFlanger::new(48_000).process(&mut blk);
+        crate::insert_fx::StereoPhaser::new(48_000).process(&mut blk);
+        crate::insert_fx::StereoChorus::new(48_000).process(&mut blk);
+        crate::insert_fx::StereoPanner::new(48_000).process(&mut blk);
+        crate::insert_fx::TempoGate::new(48_000).process(&mut blk, 124.0);
+        crate::insert_fx::Bitcrusher::new(48_000).process(&mut blk);
+        crate::insert_fx::Saturator::new(48_000).process(&mut blk);
+        crate::insert_fx::SidechainDuck::new(48_000).process(&mut blk, 124.0, 0.0);
+        crate::insert_fx::TempoAutoPan::new(48_000).process(&mut blk, 124.0, 0.0);
+        crate::insert_fx::TempoTremolo::new(48_000).process(&mut blk, 124.0, 0.0);
+        assert_eq!(blk.left, ref_block.left);
+        assert_eq!(blk.right, ref_block.right);
     }
 }
