@@ -524,8 +524,11 @@ pub fn set_track_bpm(src: &str, mix: &CompiledMix, track_id: &str, new_bpm: f64)
                     ast_old_bpm = Some(v);
                 }
                 edits.push(Edit::replace(b_assign.value.span, &format!("{new_bpm:.2}")));
+            } else if let Some(block) = t.block {
+                edits.push(Edit::insert(block.end - 1, format!("  bpm = {new_bpm:.2}\n")));
             } else {
-                edits.push(Edit::insert(item.span.end - 1, format!("  bpm = {new_bpm:.2}\n")));
+                // `track a "a.flac"` has no block to add the property to: give it one.
+                edits.push(Edit::insert(item.span.end, format!(" {{ bpm = {new_bpm:.2} }}")));
             }
             break;
         }
@@ -2028,6 +2031,23 @@ timeline {
 
     fn play_id(mix: &CompiledMix, placement: u64) -> NodeId {
         mix.placements.iter().find(|p| p.id == placement).unwrap().origin.as_ref().unwrap().stmt_id
+    }
+
+    #[test]
+    fn track_bpm_on_a_track_without_a_block_adds_one() {
+        // CORE-7: mid-file and at the end of the file.
+        for src in [
+            "track a \"a.flac\"\ntimeline {\n  play a on deck A at 0b { duration = 16b }\n}\n",
+            "timeline {\n}\ntrack a \"a.flac\"",
+        ] {
+            let mix = compile(src);
+            let out = set_track_bpm(src, &mix, "a", 128.0).unwrap();
+            let ast = parse_script(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+            let decl = track_decl(&ast, "a").unwrap();
+            assert_eq!(decl.path, "a.flac", "{out}");
+            let bpm = decl.props.iter().find(|p| p.key == "bpm").expect("bpm set");
+            assert!(matches!(bpm.value.node, Expr::Number(v, _) if (v - 128.0).abs() < 1e-9), "{out}");
+        }
     }
 
     #[test]

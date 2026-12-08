@@ -132,16 +132,21 @@ impl Parser {
             }
             "track" => {
                 let (id, _) = self.expect_ident()?;
-                let (path, _) = self.expect_string()?;
-                let (props, end) = if matches!(self.peek().kind, TokenKind::LBrace) {
-                    self.parse_assign_block()?
+                let (path, path_span) = self.expect_string()?;
+                // Without a block the declaration ends at its path, not at the next token: edits
+                // that append to the declaration must not land in whatever follows it.
+                let (props, block) = if matches!(self.peek().kind, TokenKind::LBrace) {
+                    let open = self.peek().span.start;
+                    let (props, end) = self.parse_assign_block()?;
+                    (props, Some(Span { start: open, end }))
                 } else {
-                    (Vec::new(), self.peek().span.start)
+                    (Vec::new(), None)
                 };
+                let end = block.map_or(path_span.end, |b| b.end);
                 Spanned {
                     id: self.alloc_id(),
                     span: Span { start: start_span.start, end },
-                    node: TopItem::Track(TrackDecl { id, path, props }),
+                    node: TopItem::Track(TrackDecl { id, path, props, block }),
                 }
             }
             "preset" => {

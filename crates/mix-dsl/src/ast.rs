@@ -35,6 +35,8 @@ pub struct TrackDecl {
     pub id: String,
     pub path: String,
     pub props: Vec<Assign>,
+    /// The `{ ... }` block, if the declaration has one.
+    pub block: Option<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
