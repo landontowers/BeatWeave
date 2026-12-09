@@ -11,6 +11,8 @@ Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.m
 [GUI](docs/GUI_DESIGN.md), [design language](docs/DESIGN_LANGUAGE.md),
 [v2: transitions, setlists & live playback](docs/V2_DESIGN.md).
 
+![BeatWeave Setlist View](docs/images/setlist-view.png)
+
 ## Prerequisites
 
 Both platforms need **Rust 1.94+** (via [rustup](https://rustup.rs)) and **Node.js 22.18+**.
@@ -221,6 +223,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   - Set **Target Deck** (`A`–`D`) and click **+** on any track (or click **+** inside a deck header) to append it cleanly at the next measure boundary, or **drag & drop** a track straight onto any deck lane at the exact beat you want.
 
 ### 2. Timeline, Waveforms & Decks
+
+![BeatWeave Transition & Timeline Editor](docs/images/timeline-editor.png)
 
 - **Dual-band waveforms:** Audio is colored by frequency energy—low end (`< 250 Hz`) in **warm orange** and mids/highs (`>= 250 Hz`) in **sky cyan**—with zoom-adaptive beat and bar ticks along the top/bottom edges of each clip.
 - **Clip badges:** Each clip header displays `<song_name> - <artist_name> - <bpm> - <key>` with an emerald key badge next to the tempo. When time-stretched away from native tempo, it shows `<fileBpm> → <playBpm> BPM (<delta>%)`.
