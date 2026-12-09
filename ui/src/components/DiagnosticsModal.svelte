@@ -103,7 +103,7 @@
     }
     const issueTitle = title.trim() || `[${category}] Tester feedback`;
     const fullBody = formatFeedbackMarkdown();
-    const url = new URL('https://github.com/landontowers/DjMixScripter/issues/new');
+    const url = new URL('https://github.com/landontowers/BeatWeave/issues/new');
     url.searchParams.set('title', issueTitle);
     url.searchParams.set('body', fullBody);
 

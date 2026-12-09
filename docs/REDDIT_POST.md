@@ -1,7 +1,6 @@
 # Reddit Post Draft — Tester Callout
 
-> **Suggested subreddits:** `r/DJs`, `r/Beatmatch`, `r/opensource`, `r/rust`  
-> **Note:** Replace `[GitHub Repo / Releases Link]` with your actual URL before posting.
+> **Suggested subreddits:** `r/DJs`, `r/Beatmatch`, `r/opensource`, `r/rust`
 
 ---
 
@@ -36,7 +35,7 @@ Instead of recording a mix live in one take, BeatWeave lets you assemble a setli
 ### Platforms & How to Try It
 
 - **Supported OS:** macOS and Linux (built with Rust + Tauri + Svelte).
-- **Repo / Downloads:** `[GitHub Repo / Releases Link]`
+- **Repo / Downloads:** https://github.com/landontowers/BeatWeave
 - Building from source requires Rust 1.94+, Node.js 22.18+, and CMake (full macOS & Linux setup steps are in the README).
 
 ### What I'm Looking For
