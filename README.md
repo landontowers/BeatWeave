@@ -7,9 +7,8 @@ same mix both ways.
 
 Developed on both **macOS** and **Linux**; keep both working.
 
-Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.md),
-[GUI](docs/GUI_DESIGN.md), [design language](docs/DESIGN_LANGUAGE.md),
-[v2: transitions, setlists & live playback](docs/V2_DESIGN.md).
+Design docs: [backend](docs/BACKEND_DESIGN.md),
+[GUI](docs/GUI_DESIGN.md), and [design language](docs/DESIGN_LANGUAGE.md).
 
 ![BeatWeave Setlist View](docs/images/setlist-view.png)
 
@@ -194,7 +193,7 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
 - Transitions and song grid fixes are saved in the library data folder
   (macOS `~/Library/Application Support/BeatWeave`, Linux `~/.local/share/beatweave`;
   `DJMIX_DATA_DIR` overrides it), so every setlist can use them. Setlists are `.set` files kept
-  wherever you like. See [the v2 design](docs/V2_DESIGN.md).
+  wherever you like. See [the backend design](docs/BACKEND_DESIGN.md) and [the GUI design](docs/GUI_DESIGN.md).
 
 ### 1. Projects & Track Library
 
@@ -354,7 +353,7 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 - `render <script.mix> [--from SEC] [--to SEC] [-o OUT.flac] [--name NAME] [--cue OUT.cue] [--solo DECK] [--click-track]` — render offline 24-bit FLAC.
 - `preview <script.mix> [--from SEC] [--to SEC] [--solo DECK] [--click-track]` — render and play a slice through the system audio output.
 - `export-meta <script.mix> --audio-name <FILE.flac> [--cue ...] [--json ...] [--txt ...]` — generate `.cue`, JSON, or TXT tracklists.
-- `set new | import | check | script | render | grid` — v2 setlists: start one from FLAC files, import a v1 mix (`set import old.mix new.set`), list its songs and transitions, print the `.mix` it plays as, render it (`--joint N` renders one transition), or fix a song's BPM and downbeat for every setlist (`set grid song.flac --bpm 125`). `--data <dir>` uses another library data folder.
+- `set new | import | check | script | render | grid` — setlists: start one from audio files, import a `.mix` (`set import old.mix new.set`), list its songs and transitions, print the `.mix` it plays as, render it (`--joint N` renders one transition), or fix a song's BPM and downbeat for every setlist (`set grid song.flac --bpm 125`). `--data <dir>` uses another library data folder.
 
 ### 9. Keyboard & Mouse Shortcuts
 

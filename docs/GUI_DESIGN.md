@@ -1,8 +1,8 @@
-# DJ Set Mixing Scripter — GUI Architecture & Design Document
+# BeatWeave — GUI Architecture & Design Document
 
-> **Status:** v1 GUI Reference (updated for `v2.1`; see [V2_DESIGN.md](V2_DESIGN.md) for the v2 setlist, set-chain, transition-editor, and live playback model)  
-> **Scope:** Tauri v2 desktop host (`mix-tauri`), Svelte 5 + TypeScript frontend (`ui/`), Canvas/WebGL2 waveform & automation timeline, bidirectional `.mix` DSL sync, `SetlistView` (with `.chain` support, `File ▾` menu, left-rail transitions, and `.djmix.zip` bundles), and `DiagnosticsModal` (timestamped `.log` + separate `.md`/clipboard feedback).  
-> **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [BACKEND_DESIGN.md](BACKEND_DESIGN.md)
+> **Status:** V1 GUI Architecture Reference  
+> **Scope:** Tauri v2 desktop host (`mix-tauri`), Svelte 5 + TypeScript frontend (`ui/`), Canvas/WebGL2 waveform & automation timeline, bidirectional `.mix` DSL sync, `SetlistView` (`.set` & `.chain` support, `File ▾` menu, left-rail transitions, `.djmix.zip` bundles), Transition Editor (`SetlistBar`), live playback status, and `DiagnosticsModal` (timestamped `.log` + separate `.md`/clipboard feedback).  
+> **Related:** [BACKEND_DESIGN.md](BACKEND_DESIGN.md) | [DESIGN_LANGUAGE.md](DESIGN_LANGUAGE.md)
 
 ---
 
@@ -214,3 +214,28 @@ Before/during **G1**, a few targeted additions to `mix-engine` and `mix-dsl` wil
    - *Verify:* Dragging a fader keyframe updates `.mix` on disk preserving comments; editing `.mix` in an external editor updates the canvas immediately.
 4. **G4 — Drag-and-Drop Track Import & Polish:**
    - Drag `.flac` onto deck lane → auto-analyze BPM/downbeat/key/LUFS → insert `track` + `play` blocks; keyboard shortcuts for DJ workflow (`Space` play/pause, `L` loop selection, `S` solo).
+
+---
+
+## 8. Setlist View, Transition Editor & Diagnostics UI
+
+Alongside the direct `.mix` timeline editor, BeatWeave V1 provides a setlist-first workflow backed by `mix-tauri` commands (`commands/v2.rs` and `commands/diagnostics.rs`):
+
+### 8.1 `SetlistView` (`.set` & `.chain`)
+- **Split Header & `File ▾` Menu:** Houses setlist/chain name, Undo/Redo, Play/Export actions, and a consolidated `File ▾` menu for Open/Save `.set`, Import `.mix`, Create/Open `.chain`, Export/Import `.djmix.zip` bundles (with optional `include_songs` / `include_stems` toggles), and Render (24-bit FLAC or 320 kbps MP3).
+- **Song Rows & Hover-Revealed Actions:** Each row displays track title, artist, BPM/key, and beat-grid override status; row actions (move, preview, remove, open grid editor) reveal on hover to keep the list uncluttered.
+- **Left-Rail Transition Connectors:** Between consecutive songs, a left-rail connector badge shows the active transition variant name (or `Auto` / conflict warning), lets the user switch between saved variants for that `(from, to)` pair, or click through to edit the transition in the timeline workspace.
+- **Set Chains (`.chain`):** Displays chained `.set` blocks as distinct sections while preserving per-set independence, with explicit cross-set transition connectors between the last song of set $N$ and the first song of set $N+1$.
+
+### 8.2 Transition Editor Workspace & `SetlistBar`
+- Clicking a transition connector opens the two-song transition workspace (`workspace.rs`) inside the standard Timeline/Waveforms/Automation view, showing a contextual **`SetlistBar`** above the timeline (naming the `from → to` pair, variant selector, `Resize Window` control, and `Save Transition` / `Back to Setlist` actions).
+- Saving writes the `.trans` file (plus any newly added clips in `transitions/media/`) and immediately updates the setlist run status.
+
+### 8.3 Live Playback Feedback (`NowPlaying` & Edit Horizon)
+- During live set playback, the transport/footer shows the active track, next transition countdown, and prefetch status.
+- Rows in `SetlistView` reflect the 4-zone edit horizon (**Played**, **Playing**, **Armed**, **Future**): Played/Playing rows are locked, Armed edits prompt/gate via `check_live_edit`, and Future rows/transitions remain freely editable without interrupting audio.
+
+### 8.4 `DiagnosticsModal` (`Feedback` / `Logs` in `StatusFooter`)
+- Accessible from `StatusFooter`, `DiagnosticsModal` separates:
+  - **Logs:** Exports or copies the single timestamped `logs/djmixscripter.log` file (capturing errors, audio/render timings, and performance metrics).
+  - **Tester Feedback:** Structured form for bug reports, annoyances, and feature requests exported separately as Markdown or copied to clipboard.

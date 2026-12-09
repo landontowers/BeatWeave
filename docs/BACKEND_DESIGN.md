@@ -1,16 +1,16 @@
-# DJ Set Mixing Scripter — Backend Architecture & Design Document
+# BeatWeave — Backend Architecture & Design Document
 
-> **Status:** v1 Architecture Reference (superseded in part by [V2_DESIGN.md](V2_DESIGN.md); updated with `mix-library`, `mix-set`, `mix-stems`, and `mix-app`)  
-> **Scope:** Rust backend engine, custom DSL + bidirectional AST, DSP pipeline, multi-format audio I/O (FLAC/WAV/MP3/M4A/OGG/AIFF input; 24-bit FLAC or 320 kbps MP3 export), beatgrid analysis, CLI, and transport-agnostic API for the GUI.  
-> **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [GUI_DESIGN.md](GUI_DESIGN.md)
+> **Status:** V1 Architecture Reference  
+> **Scope:** Rust backend engine, custom `.mix` DSL + bidirectional AST, DSP pipeline, multi-format audio I/O (FLAC/WAV/MP3/M4A/OGG/AIFF input; 24-bit FLAC or 320 kbps MP3 export), beatgrid analysis, reusable transitions (`.trans`), setlists (`.set`), set chains (`.chain`), portable bundles (`.djmix.zip`), live playback engine, CLI, and transport-agnostic API for the GUI.  
+> **Related:** [GUI_DESIGN.md](GUI_DESIGN.md) | [DESIGN_LANGUAGE.md](DESIGN_LANGUAGE.md)
 
 ---
 
 ## 1. Design Goals & Architectural Principles
 
-1. **Single-Engine Reuse (v1 Offline → v1 Preview → v3 Live):** All audio processing runs through a pull-based, fixed-block `AudioGraph` (`process_block`). Offline rendering calls it in a tight loop; live preview and v3 live mixing call it from a `cpal` audio callback.
+1. **Single-Engine Reuse (Offline → Preview → Live Set):** All audio processing runs through a pull-based, fixed-block `AudioGraph` (`process_block`). Offline rendering calls it in a tight loop; live preview and live set playback call it from a `cpal` audio callback.
 2. **Release-Grade Studio Quality:** Internal `f64` DSP states and summing, zero-delay-feedback (ZDF) filters with per-sample parameter smoothing, `librubberband` R3 pitch-locked time-stretching, `rubato` vinyl-style pitch-warping, automatic EBU R128 loudness leveling, and lookahead true-peak limiting.
-3. **N-Deck / N-Bus Extensibility:** v1 exposes 2 decks (`A`, `B`) by default, but the mixer graph, DSL, and Timeline IR model decks and FX buses as dynamic named channels.
+3. **N-Deck / N-Bus Extensibility:** V1 exposes 2 decks (`A`, `B`) by default, but the mixer graph, DSL, and Timeline IR model decks and FX buses as dynamic named channels.
 4. **Bidirectional DSL ↔ GUI Truth:** The `.mix` DSL file is the persistent source of truth. It parses into a **span-preserving AST**, compiles into a **Timeline IR**, and supports targeted AST patching from GUI slider/keyframe edits without destroying comments, formatting, or templates.
 5. **Transport-Agnostic Backend API:** `mix-engine` exposes a synchronous `EngineService` struct and live `PreviewTransport`, while `mix-app` coordinates shared desktop/CLI workflows (`AppPaths`, `LibraryService`, setlist editing, `.djmix.zip` bundles, and export). `mix-cli` and `mix-tauri` both call into `mix-app`.
 
@@ -35,11 +35,9 @@ DjMixScripter/
 │   └── mix-tauri/              # Thin Tauri v2 desktop host + timestamped diagnostics/feedback (see GUI_DESIGN.md)
 ├── ui/                         # Svelte 5 frontend for mix-tauri
 └── docs/
-    ├── FEASIBILITY.md
     ├── BACKEND_DESIGN.md
     ├── GUI_DESIGN.md
     ├── DESIGN_LANGUAGE.md
-    ├── V2_DESIGN.md
     └── REDDIT_POST.md
 ```
 
@@ -466,13 +464,130 @@ The backend exposes a clean async Rust API (`mix-engine::EngineService`) that `m
 
 ---
 
-## 9. Backend MVP Milestones & Verification
+## 9. Transitions, Setlists, Set Chains & Live Playback (`mix-set`, `mix-library`, `mix-app`)
+
+BeatWeave separates reusable song-to-song **transitions** (`.trans`), ordered **setlists** (`.set`), multi-set **chains** (`.chain`), and **live set playback** from the underlying two-deck `.mix` timeline compiler.
+
+### 9.1 Transitions & `TransitionStore` (`.trans`)
+
+A transition is a reusable `.trans` file stored in the app data directory under `transitions/` and indexed by `TransitionStore` (which groups transitions by `(from_song, to_song)` pair, supporting multiple named variants per pair and one default variant):
+
+```ini
+version 1
+from "songs/track_a.flac"   # canonical/relative library song ref
+to   "songs/track_b.flac"
+name "8-bar bass swap"      # variant name; default = unmarked or chosen in store
+
+exit  192                   # beats into `from` where transition begins
+entry 32                    # beats into `to` where transition aligns to `exit`
+length 32                   # transition length in beats
+tempo_start 124.0
+tempo_end   128.0
+tempo_curve smooth          # linear | smooth
+
+from.gain    0 -> -inf over 32 linear
+from.eq_low  0 -> -24  over 16 linear
+to.gain      -inf -> 0 over 32 linear
+to.eq_low    -24 -> 0  over 16 at 16 linear
+
+# Optional stem lanes (when stem separation is enabled)
+# stem.from.drums.gain 0 -> -inf over 16 linear
+
+# Optional embedded audio clips (stored under transitions/media/)
+# clip "transitions/media/riser.wav" at 8 gain -3
+```
+
+Key properties:
+- **Beat-grid snapshots:** Each `.trans` file records whether `from`/`to` beat-grid overrides were active when saved, so stale transitions can be flagged if a song's grid changes later.
+- **Variants & Defaults:** Multiple transitions can exist for the same `(from, to)` pair; `TransitionStore` resolves the default variant when no explicit variant is specified in a `.set`.
+- **Media clips:** External audio clips dropped into a transition are copied/referenced under `transitions/media/` so transitions remain portable.
+
+### 9.2 Transition Editor Workspace (`workspace.rs`)
+
+Editing a transition opens a temporary two-song `.mix` workspace (`workspace.rs`):
+1. Projects the `.trans` file into a standard `.mix` AST (`from` on Deck A, `to` on Deck B, aligned at `exit`/`entry`, plus any `clip` lanes and automation curves).
+2. Supports all standard timeline tools (waveform scrubbing, beatgrid nudge, keyframe editing, stem lanes, `resize_workspace` to extend/shrink the preview window around the transition, and `take_clips` to capture newly added clip files).
+3. On save, extracts the `exit`/`entry`/`length`, tempo ramp, deck/stem automation, and clips back into the `.trans` file.
+
+### 9.3 Setlists (`.set`), Set Chains (`.chain`) & Compiler
+
+A `.set` file is a plain-text list of songs with optional explicit transition overrides:
+
+```ini
+version 1
+name "Friday Warmup"
+song "songs/track_a.flac"
+transition "8-bar bass swap"   # optional; omitted => default variant or auto crossfade
+song "songs/track_b.flac"
+song "songs/track_c.flac"
+```
+
+- **Setlist Compiler (`compile_setlist`):**
+  - Resolves every song against `library/index.json` and `song_grids.txt`.
+  - Groups consecutive songs with valid transitions into continuous **runs**.
+  - Falls back to an automatic crossfade when no saved transition exists (or flags conflicts such as overlapping transitions or missing audio files).
+  - Produces a `CompiledSet` containing beat/sample timelines, per-song play ranges, transition boundaries, and validation diagnostics.
+- **Set Chains (`.chain`):**
+  - Strings multiple `.set` files together while keeping each `.set` editable independently, with explicit cross-set transitions between the end of set $N$ and the start of set $N+1$.
+  - `flatten_chain` resolves the constituent `.set` files and inter-set transitions into a single `CompiledSet` for seamless playback or export.
+- **`.mix` Import (`import_mix`):**
+  - Imports an existing `.mix` script into `Setlist` + `.trans` files by extracting consecutive `play` pairs and their overlapping automation into `TransitionStore`.
+
+### 9.4 Portable Bundles (`.djmix.zip`)
+
+`mix-app` / `mix-set` can export and import portable `.djmix.zip` archives containing:
+- The `.set` (and/or `.chain`) definition and referenced `.trans` files.
+- Transition audio clips (`media/`).
+- Song metadata / beat-grid overrides (`song_grids.txt` entries).
+- **Optional** original song audio files (`include_songs`, default off when the target machine already has the library FLACs/MP3s) and **optional** cached stems (`include_stems`).
+
+### 9.5 Live Set Playback & Edit Horizon (`mix-engine`, `mix-app`)
+
+`CompiledSet` drives real-time playback with a **4-zone edit horizon** relative to the current playhead:
+
+| Zone | Meaning | Editability |
+| :--- | :--- | :--- |
+| **Played** | Already heard before the current track | Locked / historical |
+| **Playing** | Currently sounding audio | Locked for structural edits |
+| **Armed** | Next transition / incoming track already pre-rendered or buffering | Warning / gated (`check_live_edit`) |
+| **Future** | Later tracks and transitions beyond the prefetch horizon | Freely editable live (reorder, swap variant, edit transition) |
+
+- **`Prefetcher` (90s lookahead):** Background worker renders upcoming segments ~90 seconds ahead of the playhead so transitions play gaplessly without CPU spikes during live sets.
+- **`check_live_edit`:** Validates whether a proposed setlist or transition edit touches Played/Playing/Armed audio before applying it, invalidating and re-prefetching only affected Future segments.
+- **CLI (`djmix set`):** Supports `djmix set play`, `djmix set render`, `djmix set check`, and `djmix set import-mix`.
+
+### 9.6 Data Directory Layout
+
+Platform app data directory (macOS `~/Library/Application Support/BeatWeave`, Linux `~/.local/share/beatweave`, overrideable via `DJMIX_DATA_DIR`):
+
+```text
+<data_dir>/
+  transitions/            # Saved .trans files
+    media/                # Audio clips referenced by transitions
+  song_grids.txt          # Manual beatgrid / BPM / downbeat overrides
+  library/
+    index.json            # Scanned library tracks + metadata
+    organization.json     # Folders / crates / tags
+  cache/
+    peaks/                # Cached WaveformPeaks
+    stems/                # Cached Demucs stem separations
+  logs/
+    djmixscripter.log     # Timestamped diagnostics & performance log
+```
+
+---
+
+## 10. Backend Verification & Post-V1 Roadmap
 
 1. **M1 — DSP & Tempo Core:** `mix-types` + `mix-dsp` (`RubberBand` FFI, `rubato`, LR4 isolator EQ, ZDF-SVF filter, `ebur128`, true-peak limiter) + `TempoMap` math.
    - *Verify:* Unit tests for `beat_to_sample` / `sample_to_beat` round-trips across ramps; null-test LR4 crossover unity sum; verify 0 dBTP ceiling on limiter.
-2. **M2 — Analysis & Streaming FLAC:** `mix-analysis` (`beat-this-rs`, `stratum-dsp`, cache) + streaming `claxon` reader + `libFLAC` writer.
-   - *Verify:* Analyze test FLACs, render 2-track beatmatched blend with tempo ramp, verify with `--click-track`.
+2. **M2 — Analysis & Streaming Audio:** `mix-analysis` (`beat-this-rs`, `stratum-dsp`, cache) + streaming `claxon`/`symphonia` reader + `libFLAC`/`mp3lame-encoder` writer.
+   - *Verify:* Analyze test audio, render 2-track beatmatched blend with tempo ramp, verify with `--click-track`.
 3. **M3 — Custom DSL & Bidirectional AST:** `mix-dsl` parser, template/preset expander, IR compiler, and CST patcher.
    - *Verify:* Golden tests for DSL → IR compilation; round-trip tests ensuring `apply_ast_patch` preserves comments and formatting.
+4. **M4 — Transitions, Setlists, Chains & Live Playback:** `mix-set`, `mix-library`, `mix-app`, `TransitionStore`, `compile_setlist`, `flatten_chain`, `.djmix.zip` bundles, and 90s `Prefetcher`.
+   - *Verify:* Compiler validity tests, bundle round-trip tests (with and without song audio), and live horizon edit-gating tests.
+
+**Post-V1 Roadmap:** Live queue / hold-at-loop-end controls and live set performance recording (`LiveSession` extensions).
 4. **M4 — `EngineService` & `mix-cli`:** Full CLI (`render`, `preview`, `analyze`, `check`, `export-meta`) + `cpal` playback + `.cue` export.
    - *Verify:* End-to-end 10-minute test mix rendered to 24-bit FLAC + `.cue` sheet + live transition preview via CLI.
