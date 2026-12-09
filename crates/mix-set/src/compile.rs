@@ -465,11 +465,14 @@ fn write_script(
 
     // The transitions' extra clips whose audio is found, each with its source and deck.
     let mut clips: Vec<(f64, &Clip, ClipAudio, String)> = Vec::new();
-    for joint in joints {
+    // The joint each clip belongs to, by index into `clips`.
+    let mut clip_joint: Vec<usize> = Vec::new();
+    for (j, joint) in joints.iter().enumerate() {
         for (idx, c) in joint.transition.clips.iter().enumerate() {
             match clip_source(c, songs, media) {
                 Some(found) => {
-                    clips.push((joint.at_beat, c, found, format!("clip:{}:{}:{idx}", joint.from_uid, joint.to_uid)))
+                    clips.push((joint.at_beat, c, found, format!("clip:{}:{}:{idx}", joint.from_uid, joint.to_uid)));
+                    clip_joint.push(j);
                 }
                 None => warnings.push(format!(
                     "\"{}\": the clip {} is not in the library or the transitions' media folder: it is left out",
@@ -544,7 +547,9 @@ fn write_script(
     }
 
     // Effect settings any transition changes are set at every joint, on both of its decks, to
-    // that transition's value or else the set-wide one, so each transition sounds as saved.
+    // that transition's value or else the set-wide one, so each transition sounds as saved. Its
+    // clips' decks get them too, from where each clip starts: a clip deck is shared between
+    // joints, and a clip may start before its joint.
     let fx_keys: BTreeSet<&str> = joints.iter().flat_map(|j| j.transition.fx.iter().map(|(k, _)| k.as_str())).collect();
     for key in &fx_keys {
         if fx_param(key, &fx_defaults).is_none() {
@@ -590,6 +595,9 @@ fn write_script(
                     .map_or_else(|| format!("{default}"), |(_, v)| v.clone());
             for deck in decks {
                 emit(format!("set deck[{deck}].{param} = {value} at {}", fmt_beats(joint.at_beat)));
+            }
+            for (k, (zero, c, _, _)) in clips.iter().enumerate().filter(|(k, _)| clip_joint[*k] == j) {
+                emit(format!("set deck[{}].{param} = {value} at {}", clip_decks[k], fmt_beats(zero + c.start)));
             }
         }
 
@@ -734,6 +742,38 @@ pub(crate) mod tests {
         };
         assert_eq!(at(0.5), [67.0], "{}", compiled.script);
         assert_eq!(at(0.3), [70.0], "{}", compiled.script);
+    }
+
+    #[test]
+    fn a_transitions_effect_settings_reach_its_clips_decks() {
+        let songs = library(256.0);
+        // a→b at mix beat 64, with song c as a clip starting 4 beats before the joint, rolling.
+        let mut t = sample("tr_ab", "a", "b");
+        t.fx.push(("roll_beats".into(), "0.5".into()));
+        t.clips = vec![Clip {
+            file: "c.flac".into(),
+            hash: "c".into(),
+            bpm: 120.0,
+            downbeat_sec: 0.0,
+            start: -4.0,
+            cue: 0.0,
+            duration: 16.0,
+            props: Vec::new(),
+            effects: vec![crate::text::parse_effect("ramp roll.active from 1 at 4b to 1 at 6b").unwrap()],
+        }];
+        let store = TransitionStore::in_memory(vec![t]);
+        let mut set = setlist("ab");
+        set.fx.push(("roll_beats".into(), "2".into()));
+        let compiled = compile_setlist(&set, &store, &songs).unwrap();
+        let s = &compiled.script;
+        // The clip's deck rolls as the transition says, from where the clip starts, as in the editor.
+        assert!(s.contains("set deck[C].roll.beats = 0.5 at 60b"), "{s}");
+        assert!(s.contains("set deck[C].riser.style = 1 at 60b"), "{s}");
+        assert!(s.contains("set deck[A].roll.beats = 0.5 at 64b"), "{s}");
+        let mix = compiles_in_v1(s);
+        let roll_beats = ParamTarget::DeckInsertFx { deck: "C".into(), fx_id: "roll".into(), param: "beats".into() };
+        let track = mix.automations.iter().find(|a| a.target == roll_beats).expect("deck C's roll length");
+        assert_eq!(track.keyframes.iter().map(|k| k.value).collect::<Vec<_>>(), vec![0.5]);
     }
 
     #[test]
