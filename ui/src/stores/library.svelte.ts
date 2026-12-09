@@ -102,8 +102,27 @@ class LibraryStore {
     if (paths.length === 0) return;
     this.error = null;
     try {
+      const prevFolderIds = new Set(this.snapshot.folders.map((f) => f.id));
       const { snapshot: snap, report } = await backendIpc.importLibraryPaths(paths, folder);
       this.snapshot = snap;
+      const toOpen = new Set(this.open);
+      let openedNew = false;
+      for (const f of snap.folders) {
+        if (!prevFolderIds.has(f.id)) {
+          if (f.parent && !toOpen.has(f.parent)) {
+            toOpen.add(f.parent);
+            openedNew = true;
+          }
+          if (snap.folders.some((c) => c.parent === f.id) && !toOpen.has(f.id)) {
+            toOpen.add(f.id);
+            openedNew = true;
+          }
+        }
+      }
+      if (openedNew) {
+        this.open = [...toOpen];
+        globalThis.localStorage?.setItem(OPEN_KEY, JSON.stringify(this.open));
+      }
       const parts = [`Imported ${report.added} song(s)`];
       if (report.relocated > 0) parts.push(`found ${report.relocated} moved song(s) at their new place`);
       if (report.duplicates.length > 0) {

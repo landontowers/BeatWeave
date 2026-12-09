@@ -269,7 +269,12 @@
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
     void libraryStore.init({
-      onUpdated: (snap) => void projectStore.relinkMissingTracks(snap),
+      onUpdated: (snap) => {
+        void projectStore.relinkMissingTracks(snap);
+        if (setlistStore.setlist && (setlistStore.setlist.error || setlistStore.setlist.songs.some((s) => !s.found))) {
+          void setlistStore.refresh();
+        }
+      },
       onStatus: (message) => (projectStore.statusMessage = message),
       onError: (message) => (projectStore.error = message),
     });

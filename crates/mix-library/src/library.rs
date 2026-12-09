@@ -89,6 +89,9 @@ pub struct LibrarySnapshot {
 #[derive(Default)]
 pub struct ImportScan {
     files: Vec<ScannedFile>,
+    /// Directory trees (as component chains starting at the imported root's name) to create even
+    /// if a subfolder has no new songs.
+    dirs: Vec<Vec<String>>,
 }
 
 struct ScannedFile {
@@ -107,9 +110,13 @@ impl ImportScan {
     /// those in `skip`.
     pub fn read(cache: &AnalysisCache, inputs: &[PathBuf], skip: &HashSet<String>) -> Self {
         let mut files = Vec::new();
+        let mut dirs = Vec::new();
         let mut seen = HashSet::new();
         for input in inputs {
             let root = input.is_dir().then(|| normalize_path(input));
+            if let Some(root_path) = &root {
+                collect_dir_chains(root_path, &mut dirs);
+            }
             for path in collect_flac_files(std::slice::from_ref(input)) {
                 let key = path.to_string_lossy().into_owned();
                 if skip.contains(&key) || !seen.insert(key) {
@@ -121,7 +128,35 @@ impl ImportScan {
                 files.push(ScannedFile { path, root: root.clone(), hash, title, artist, duration_sec, cached });
             }
         }
-        ImportScan { files }
+        ImportScan { files, dirs }
+    }
+}
+
+fn collect_dir_chains(root: &Path, out: &mut Vec<Vec<String>>) {
+    let Some(root_name) = root.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let norm = normalize_path(&dir);
+        if !seen.insert(norm) {
+            continue;
+        }
+        let mut chain = vec![root_name.clone()];
+        if let Ok(rel) = dir.strip_prefix(root) {
+            chain.extend(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+        }
+        out.push(chain);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> =
+            entries.filter_map(|e| e.ok().map(|x| x.path())).filter(|p| p.is_dir()).collect();
+        subdirs.sort();
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
     }
 }
 
@@ -460,6 +495,12 @@ impl LibraryIndex {
         let mut report = ImportReport::default();
         let base_ts = now_ms();
         let folder = folder.filter(|f| self.org.folder(f).is_some()).map(str::to_string);
+        for chain in &scan.dirs {
+            let mut target = folder.clone();
+            for d in chain {
+                target = Some(self.org.ensure_folder(d, target.as_deref()));
+            }
+        }
         let mut by_hash: HashMap<String, String> =
             self.entries.values().filter_map(|e| Some((e.content_hash.clone()?, e.path.clone()))).collect();
 
@@ -821,7 +862,9 @@ mod tests {
         let cache = AnalysisCache::new(base.join("cache")).unwrap();
         let mut lib = LibraryIndex::load_or_new(index_path.clone(), &cache);
 
-        // A folder comes in as House/Deep in the library.
+        // A folder comes in as House/Deep in the library, including empty subfolders.
+        let empty_sub = house.join("EmptySub");
+        std::fs::create_dir_all(&empty_sub).unwrap();
         let report = lib.import_into(&cache, std::slice::from_ref(&house), None);
         assert_eq!((report.added, report.duplicates.len()), (2, 0));
         let snap = lib.snapshot();
@@ -832,6 +875,7 @@ mod tests {
         let deep_id = snap.song_folders[&hb].clone();
         assert_eq!(name(&deep_id), "Deep");
         assert_eq!(snap.folders.iter().find(|f| f.id == deep_id).unwrap().parent, Some(snap.song_folders[&ha].clone()));
+        assert!(snap.folders.iter().any(|f| f.name == "EmptySub" && f.parent == Some(snap.song_folders[&ha].clone())));
 
         // The same song copied elsewhere is not added again.
         let copy = elsewhere.join("A copy.flac");

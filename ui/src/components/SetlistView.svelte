@@ -564,6 +564,9 @@
           Importing a v1 mix turns each overlap between two songs into a saved transition, ready
           to use in any setlist.
         </p>
+        {#if setlistStore.error}
+          <div class="strip danger" role="alert">{setlistStore.error}</div>
+        {/if}
       </div>
     {:else}
       <header class="head">
