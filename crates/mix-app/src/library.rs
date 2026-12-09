@@ -271,6 +271,16 @@ impl LibraryService {
                 }
             })
             .map_err(|e| format!("failed to spawn stem splitter thread: {e}"))?;
+
+        if !self.index.relock().watched_folders().is_empty() {
+            let rescan_worker = Arc::clone(self);
+            std::thread::Builder::new()
+                .name("mix-library-rescan".into())
+                .spawn(move || {
+                    rescan_worker.rescan_watched_folders();
+                })
+                .map_err(|e| format!("failed to spawn library rescan thread: {e}"))?;
+        }
         Ok(())
     }
 
@@ -280,6 +290,26 @@ impl LibraryService {
     }
 
     pub fn import_paths(&self, inputs: &[PathBuf], folder: Option<&str>) -> Result<LibraryImported, String> {
+        self.import_paths_inner(inputs, folder, true)
+    }
+
+    /// Rescans filesystem folders previously added to the library for any new tracks.
+    pub fn rescan_watched_folders(&self) {
+        let watched = self.index.relock().watched_folders();
+        for w in watched {
+            let path = PathBuf::from(&w.path);
+            if path.is_dir() {
+                let _ = self.import_paths_inner(&[path], w.folder.as_deref(), false);
+            }
+        }
+    }
+
+    fn import_paths_inner(
+        &self,
+        inputs: &[PathBuf],
+        folder: Option<&str>,
+        emit_if_unchanged: bool,
+    ) -> Result<LibraryImported, String> {
         let cache = AnalysisCache::new(self.cache_dir.clone()).map_err(|e| e.to_string())?;
         let skip = self.index.relock().imported_paths();
         let scan = ImportScan::read(&cache, inputs, &skip);
@@ -292,11 +322,14 @@ impl LibraryService {
             }
             (report, guard.snapshot(), guard.take_pending_writes())
         };
+        let changed = !pending.is_empty();
         self.flush_writes(pending);
         if report.queued > 0 {
             self.wake.notify_all();
         }
-        self.emit_snapshot(&snap);
+        if emit_if_unchanged || changed {
+            self.emit_snapshot(&snap);
+        }
         Ok(LibraryImported { snapshot: snap, report })
     }
 
@@ -353,5 +386,62 @@ impl LibraryService {
         }
         self.emit_snapshot(&snap);
         Ok(snap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ChanEvents(mpsc::Sender<LibrarySnapshot>);
+
+    impl LibraryEvents for ChanEvents {
+        fn library_updated(&self, snapshot: &LibrarySnapshot) {
+            let _ = self.0.send(snapshot.clone());
+        }
+        fn stems_ready(&self) {}
+    }
+
+    #[test]
+    fn rescan_on_start_adds_new_tracks_in_previously_added_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let index_path = cache_dir.join("library").join("index.json");
+        let music = tmp.path().join("TechHouse");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::write(music.join("existing.flac"), b"fLaC-existing").unwrap();
+
+        // First session: user adds the `TechHouse` folder to the library.
+        {
+            let svc = LibraryService::new(cache_dir.clone(), index_path.clone()).unwrap();
+            let res = svc.import_paths(std::slice::from_ref(&music), None).unwrap();
+            assert_eq!(res.report.added, 1);
+        }
+
+        // Between launches: a new track is added inside a new subfolder of `TechHouse`.
+        let sub = music.join("Fresh");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("new_track.flac"), b"fLaC-new-track").unwrap();
+
+        // Next app launch: `LibraryService::start` rescans `TechHouse` and picks up `new_track.flac`.
+        let svc = LibraryService::new(cache_dir, index_path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        svc.start(Arc::new(ChanEvents(tx))).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = false;
+        while Instant::now() < deadline {
+            if svc.snapshot().unwrap().tracks.iter().any(|t| t.title == "new_track") {
+                found = true;
+                break;
+            }
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+        }
+        assert!(found, "expected startup rescan to add new_track.flac");
+        let snap = svc.snapshot().unwrap();
+        assert_eq!(snap.total, 2);
+        assert!(snap.folders.iter().any(|f| f.name == "Fresh"));
     }
 }
