@@ -177,8 +177,8 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn is_flac_file(path: &Path) -> bool {
-    path.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+fn is_supported_audio_file(path: &Path) -> bool {
+    mix_analysis::is_supported_audio_path(path)
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -206,7 +206,7 @@ pub fn collect_flac_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
             for child in children.into_iter().rev() {
                 stack.push(child);
             }
-        } else if is_flac_file(&path) {
+        } else if is_supported_audio_file(&path) {
             let norm = normalize_path(&path);
             if seen_files.insert(norm.clone()) {
                 out.push(norm);
@@ -716,8 +716,8 @@ impl LibraryIndex {
         let norm = normalize_path(path);
         let key = norm.to_string_lossy().into_owned();
         if !self.entries.contains_key(&key) {
-            if !is_flac_file(&norm) {
-                return Err(format!("Track file is not a valid .flac: {}", norm.display()));
+            if !is_supported_audio_file(&norm) {
+                return Err(format!("Unsupported audio file: {}", norm.display()));
             }
             self.import_paths(cache, std::slice::from_ref(&norm));
         }

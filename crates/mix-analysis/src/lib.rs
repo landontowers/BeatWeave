@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod audio_io;
 pub mod beatgrid;
 pub mod cache;
 pub mod flac_io;
@@ -8,6 +9,7 @@ pub use analyzer::{
     ANALYSIS_VERSION, AnalyzedTrack, CachedAnalysisMeta, analyze_flac_track, fallback_title_artist,
     populate_display_metadata, read_display_metadata,
 };
+pub use audio_io::{ExportFormat, SUPPORTED_INPUT_EXTENSIONS, encode_mp3_320_streaming, is_supported_audio_path};
 pub use cache::{AnalysisCache, fingerprint_file, write_atomic};
 pub use flac_io::{
     DecodedFlac, DecodedFlacF32, FlacInfo, FlacMetadata, FlacPicture, StreamingFlacReader, decode_flac_stereo,

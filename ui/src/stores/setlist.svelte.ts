@@ -1,6 +1,6 @@
 import { message } from '@tauri-apps/plugin-dialog';
 import { EXPORT_CANCELLED, backendIpc } from '../ipc/client';
-import type { BundleExported, ChainEdit, SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
+import type { BundleExported, ChainEdit, ExportFormat, SetlistEdit, SetlistExported, SetlistView } from '../ipc/types';
 import { fmtBars } from '../lib/format';
 import { liveZones, moveTarget, type LiveZones } from '../lib/setlistMoves';
 import { projectStore } from './project.svelte';
@@ -303,7 +303,7 @@ class SetlistStore {
    * Renders the set as it plays now to `exports/<name>/` beside the setlist file. Playback and
    * editing carry on meanwhile; an edit made during the export is not in the file.
    */
-  async exportSet(name: string, cueSheet: boolean) {
+  async exportSet(name: string, cueSheet: boolean, format: ExportFormat = 'flac') {
     if (this.exportProgress !== null) return;
     this.error = null;
     this.exported = null;
@@ -312,7 +312,7 @@ class SetlistStore {
       if (this.exportProgress !== null) this.exportProgress = f;
     });
     try {
-      this.exported = await backendIpc.setlistExport(name, cueSheet);
+      this.exported = await backendIpc.setlistExport(name, cueSheet, format);
       projectStore.statusMessage = `Exported to ${this.exported.dir}`;
     } catch (e) {
       if (String(e).includes(EXPORT_CANCELLED)) projectStore.statusMessage = 'Export cancelled';

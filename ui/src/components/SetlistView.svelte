@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tutorial } from '../tutorials/tutorial.ts';
   import { open, save } from '@tauri-apps/plugin-dialog';
-  import type { LibraryEntry, SetlistJoint, SetlistSong } from '../ipc/types';
+  import type { ExportFormat, LibraryEntry, SetlistJoint, SetlistSong } from '../ipc/types';
   import { projectStore } from '../stores/project.svelte';
   import { runAround, type LiveZone } from '../lib/setlistMoves';
   import {
@@ -97,6 +97,7 @@
   let exportOpen = $state(false);
   let exportName = $state('');
   let exportCue = $state(true);
+  let exportFormat = $state<ExportFormat>('flac');
   const exporting = $derived(setlistStore.exportProgress !== null);
   let bundleOpen = $state(false);
   let bundleIncludeSongs = $state(false);
@@ -111,7 +112,11 @@
   }
 
   function startExport() {
-    void setlistStore.exportSet(exportName.trim() || (setlistStore.setlist?.name ?? 'setlist'), exportCue);
+    void setlistStore.exportSet(
+      exportName.trim() || (setlistStore.setlist?.name ?? 'setlist'),
+      exportCue,
+      exportFormat,
+    );
   }
 
   function openBundlePanel() {
@@ -756,6 +761,13 @@
                     e.stopPropagation();
                   }}
                 />
+              </label>
+              <label>
+                Format
+                <select class="ui-input" bind:value={exportFormat}>
+                  <option value="flac">FLAC (24-bit)</option>
+                  <option value="mp3">MP3 (320 kbps)</option>
+                </select>
               </label>
               <label class="check" use:tutorial={'setlist.export-cue'}>
                 <input type="checkbox" bind:checked={exportCue} />

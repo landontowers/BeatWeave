@@ -1497,7 +1497,10 @@ async fn render_bundle(
     to_sec: Option<f64>,
     options: RenderOptionsDto,
     export_cue: bool,
+    format: Option<String>,
 ) -> Result<String, String> {
+    let export_fmt =
+        mix_analysis::ExportFormat::parse(format.as_deref().unwrap_or("flac")).map_err(|e| e.to_string())?;
     let (mix, stem_cache, script_path) = {
         let eng = state.engine.relock();
         let mix = eng.compiled().map_err(|e| e.to_string())?.clone();
@@ -1529,6 +1532,7 @@ async fn render_bundle(
             start,
             end,
             &opts,
+            export_fmt,
             export_cue,
             Some(&mut progress),
             Some(&cancel),
@@ -1536,7 +1540,11 @@ async fn render_bundle(
         Ok(out_dir.display().to_string())
     })
     .await;
-    diag::perf("render.bundle", started.elapsed().as_millis(), &format!("cue={export_cue} ok={}", res.is_ok()));
+    diag::perf(
+        "render.bundle",
+        started.elapsed().as_millis(),
+        &format!("format={} cue={export_cue} ok={}", export_fmt.extension(), res.is_ok()),
+    );
     res
 }
 

@@ -74,8 +74,8 @@ pub fn resolve_export_paths(
     }
 }
 
-/// Renders `mix` (or `[start_sec, end_sec)` of it) to `<dir>/<safe_name>.flac` and writes optional
-/// `.cue`, `tracklist.json`, and `tracklist.txt` metadata files alongside it.
+/// Renders `mix` (or `[start_sec, end_sec)` of it) to `<dir>/<safe_name>.<flac|mp3>` and
+/// writes optional `.cue`, `tracklist.json`, and `tracklist.txt` metadata files alongside it.
 #[allow(clippy::too_many_arguments)]
 pub fn export_compiled_mix(
     mix: &CompiledMix,
@@ -85,19 +85,30 @@ pub fn export_compiled_mix(
     start_sec: f64,
     end_sec: Option<f64>,
     opts: &RenderOptions,
+    format: mix_analysis::ExportFormat,
     export_metadata_files: bool,
     on_progress: Option<&mut dyn FnMut(f64)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, String> {
-    let flac_name = format!("{safe_name}.flac");
-    let flac_path = dir.join(&flac_name);
-    mix_engine::render_mix_to_flac(mix, start_sec, end_sec, opts, stem_cache, &flac_path, on_progress, cancel)
-        .ctx(format!("rendering {}", flac_path.display()))?;
+    let audio_name = format!("{safe_name}.{}", format.extension());
+    let audio_path = dir.join(&audio_name);
+    mix_engine::render_mix_to_audio(
+        mix,
+        start_sec,
+        end_sec,
+        opts,
+        stem_cache,
+        &audio_path,
+        format,
+        on_progress,
+        cancel,
+    )
+    .ctx(format!("rendering {}", audio_path.display()))?;
     if export_metadata_files {
         let cue_path = dir.join(format!("{safe_name}.cue"));
         let json_path = dir.join(format!("{safe_name} tracklist.json"));
         let txt_path = dir.join(format!("{safe_name} tracklist.txt"));
-        mix_engine::export_metadata(mix, &flac_name, Some(&cue_path), Some(&json_path), Some(&txt_path))
+        mix_engine::export_metadata(mix, &audio_name, Some(&cue_path), Some(&json_path), Some(&txt_path))
             .ctx(format!("writing metadata in {}", dir.display()))?;
     }
     Ok(dir.to_path_buf())

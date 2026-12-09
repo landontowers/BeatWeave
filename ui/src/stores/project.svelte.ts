@@ -5,6 +5,7 @@ import { isolationStatusNote } from '../lib/stemIsolation';
 import type {
   AstPatchPayload,
   CompiledMix,
+  ExportFormat,
   LibrarySnapshot,
   PeakTexels,
   ProjectSnapshot,
@@ -804,14 +805,15 @@ class ProjectStore {
     this.redoStack = [];
   }
 
-  async exportBundle(name: string, sliceOnly: boolean, exportCue = true) {
+  async exportBundle(name: string, sliceOnly: boolean, exportCue = true, format: ExportFormat = 'flac') {
     if (!this.snapshot || this.isExporting) return;
     const cleanName = name.trim() || 'mix_export';
     this.error = null;
     this.isExporting = true;
     this.exportProgress = 0;
     this.lastExportDir = null;
-    this.statusMessage = `Rendering 24-bit FLAC for "${cleanName}"...`;
+    const fmtLabel = format === 'mp3' ? '320 kbps MP3' : '24-bit FLAC';
+    this.statusMessage = `Rendering ${fmtLabel} for "${cleanName}"...`;
     const unlisten = await backendIpc.onRenderProgress((f) => {
       if (this.isExporting) this.exportProgress = f;
     });
@@ -830,6 +832,7 @@ class ProjectStore {
         to,
         transportStore.renderOptions,
         exportCue,
+        format,
       );
       this.lastExportDir = dir;
       this.statusMessage = `Exported bundle to ${dir}`;

@@ -1720,6 +1720,33 @@ pub fn render_mix_to_flac(
     opts: &RenderOptions,
     stem_cache: Option<&StemCache>,
     output_flac: &std::path::Path,
+    on_progress: Option<&mut dyn FnMut(f64)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), MixError> {
+    render_mix_to_audio(
+        mix,
+        start_sec,
+        end_sec,
+        opts,
+        stem_cache,
+        output_flac,
+        mix_analysis::ExportFormat::Flac,
+        on_progress,
+        cancel,
+    )
+}
+
+/// Renders the mix from `start_sec` (to `end_sec`, or its end) straight into a 24-bit FLAC or
+/// 320 kbps MP3 file, block by block.
+#[allow(clippy::too_many_arguments)]
+pub fn render_mix_to_audio(
+    mix: &CompiledMix,
+    start_sec: f64,
+    end_sec: Option<f64>,
+    opts: &RenderOptions,
+    stem_cache: Option<&StemCache>,
+    output_path: &std::path::Path,
+    format: mix_analysis::ExportFormat,
     mut on_progress: Option<&mut dyn FnMut(f64)>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), MixError> {
@@ -1730,7 +1757,7 @@ pub fn render_mix_to_flac(
     let total = engine.total_samples().max(1);
     let sample_rate = engine.sample_rate();
     let mut done = 0usize;
-    mix_analysis::encode_flac_24bit_streaming(output_flac, sample_rate, Some(total as u64), |left, right| {
+    let pull = |left: &mut Vec<f64>, right: &mut Vec<f64>| -> Result<bool, MixError> {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(MixError::DspProcess(RENDER_CANCELLED.into()));
         }
@@ -1742,7 +1769,13 @@ pub fn render_mix_to_flac(
             cb((done as f64 / total as f64).clamp(0.0, 1.0));
         }
         Ok(true)
-    })
+    };
+    match format {
+        mix_analysis::ExportFormat::Flac => {
+            mix_analysis::encode_flac_24bit_streaming(output_path, sample_rate, Some(total as u64), pull)
+        }
+        mix_analysis::ExportFormat::Mp3 => mix_analysis::encode_mp3_320_streaming(output_path, sample_rate, pull),
+    }
 }
 
 /// Renders only the songs `placement_ids`, exactly as they sound in the mix (their decks' effects,
