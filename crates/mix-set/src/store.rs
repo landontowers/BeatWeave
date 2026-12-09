@@ -5,22 +5,34 @@ use std::path::{Path, PathBuf};
 use crate::SetError;
 use crate::transition::{Transition, new_transition_id};
 
-/// Where DjMixScripter keeps library data shared by every mix and setlist.
+/// Where BeatWeave keeps library data shared by every mix and setlist.
 ///
-/// `$DJMIX_DATA_DIR` when set; otherwise macOS: `~/Library/Application Support/DjMixScripter`;
-/// Linux: `$XDG_DATA_HOME/djmixscripter`, else `~/.local/share/djmixscripter`.
+/// `$DJMIX_DATA_DIR` when set; otherwise macOS: `~/Library/Application Support/BeatWeave`;
+/// Linux: `$XDG_DATA_HOME/beatweave`, else `~/.local/share/beatweave` (migrating once from
+/// legacy `DjMixScripter` / `djmixscripter` directories if present).
 pub fn default_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("DJMIX_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/DjMixScripter")
+    let (new_dir, legacy) = if cfg!(target_os = "macos") {
+        (
+            home.join("Library/Application Support/BeatWeave"),
+            home.join("Library/Application Support/DjMixScripter"),
+        )
     } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("djmixscripter")
+        let xdg = PathBuf::from(xdg);
+        (xdg.join("beatweave"), xdg.join("djmixscripter"))
     } else {
-        home.join(".local/share/djmixscripter")
+        (home.join(".local/share/beatweave"), home.join(".local/share/djmixscripter"))
+    };
+    if !new_dir.exists() && legacy.is_dir() {
+        if let Some(parent) = new_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::rename(&legacy, &new_dir);
     }
+    new_dir
 }
 
 /// Saved transitions, loaded from a directory.

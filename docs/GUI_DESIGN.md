@@ -1,7 +1,7 @@
 # DJ Set Mixing Scripter — GUI Architecture & Design Document
 
-> **Status:** v1 GUI Reference (superseded in parts by [V2_DESIGN.md](V2_DESIGN.md); v2 adds `v2.rs`, `SetlistView`, `setlistStore`, `transportStore`, `selectionStore`, and `.djmix.zip` bundle export/import)  
-> **Scope:** Tauri v2 desktop host (`mix-tauri`), Svelte 5 + TypeScript frontend (`ui/`), Canvas 2D waveform/automation timeline, bidirectional `.mix` DSL sync, and transition auditioning workflows.  
+> **Status:** v1 GUI Reference (updated for `v2.1`; see [V2_DESIGN.md](V2_DESIGN.md) for the v2 setlist, set-chain, transition-editor, and live playback model)  
+> **Scope:** Tauri v2 desktop host (`mix-tauri`), Svelte 5 + TypeScript frontend (`ui/`), Canvas/WebGL2 waveform & automation timeline, bidirectional `.mix` DSL sync, `SetlistView` (with `.chain` support, `File ▾` menu, left-rail transitions, and `.djmix.zip` bundles), and `DiagnosticsModal` (timestamped `.log` + separate `.md`/clipboard feedback).  
 > **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [BACKEND_DESIGN.md](BACKEND_DESIGN.md)
 
 ---
@@ -76,13 +76,13 @@ The planned `notify` watcher, CodeMirror pane and template popovers below are no
 | `seek_playback` | `{ sec: number }` | `void` | Seeks preview playhead (re-renders slice or jumps within buffer). |
 | `stop_playback` | `{}` | `void` | Stops playback and resets cursor to loop/range start. |
 | `set_debug_flags` | `{ click_track: boolean, solo_deck?: string }` | `void` | Updates live audition debug flags. |
-| `render_bundle` | `{ name: string, from_sec?: number, to_sec?: number, options: RenderOptionsDto, export_cue: boolean }` | `string` (`export_dir`) | Renders full mix or slice into `exports/<name>/` (`.flac` + optional `.cue`/tracklists). |
+| `render_bundle` | `{ name: string, from_sec?: number, to_sec?: number, options: RenderOptionsDto, export_cue: boolean, format?: 'flac' \| 'mp3' }` | `string` (`export_dir`) | Renders full mix or slice into `exports/<name>/` (`.flac` or `.mp3` + optional `.cue`/tracklists). |
 | `cancel_job` | `{ job_id: string }` | `void` | Cancels an in-progress FLAC render job. |
 
 Also implemented: `set_deck_count`, `add_song_to_deck`
 (writes the track path relative to the script when it can), `set_track_bpm`, `set_tempo_mode`,
 `set_fx_default`, `clear_analysis_cache`, `beat_to_seconds`, `cancel_export`, and `get_cursor`
-(the UI polls the cursor instead of a Channel), plus all `v2.rs` setlist/transition/bundle commands. Not built yet: `unroll_template` as its own command (reachable via `apply_ast_patch`), `analyze_track`, `seek_playback`, `set_debug_flags`.
+(the UI polls the cursor instead of a Channel), plus all `v2.rs` setlist, set-chain (`chain_new`, `chain_edit`), transition, bundle (`setlist_export_bundle` with `include_songs`/`include_stems`, `setlist_import_bundle`), and diagnostics/feedback (`diag_summary`, `diag_export_log`, `diag_log_event`, `feedback_save`) commands. Not built yet: `unroll_template` as its own command (reachable via `apply_ast_patch`), `analyze_track`, `seek_playback`, `set_debug_flags`.
 
 ### 3.2 Events & Channels (Backend → Frontend)
 

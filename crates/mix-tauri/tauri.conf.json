@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DjMixScripter",
+  "productName": "BeatWeave",
   "version": "0.1.0-alpha.1",
-  "identifier": "com.djmixscripter.studio",
+  "identifier": "com.beatweave.studio",
   "build": {
     "beforeDevCommand": "npm --prefix ../ui run dev",
     "devUrl": "http://localhost:1420",
@@ -15,7 +15,7 @@
     },
     "windows": [
       {
-        "title": "DjMixScripter",
+        "title": "BeatWeave",
         "width": 1360,
         "height": 840,
         "dragDropEnabled": false
@@ -27,7 +27,7 @@
     "targets": ["deb", "appimage", "rpm", "dmg", "app"],
     "category": "Music",
     "shortDescription": "Offline, script-driven DJ set mixer with bidirectional timeline GUI",
-    "longDescription": "DjMixScripter mixes FLAC tracks along a bars-and-beats timeline with hardware-accelerated stem separation, automated EQ/filters/FX, and 24-bit FLAC + CUE export.",
+    "longDescription": "BeatWeave mixes audio tracks along a bars-and-beats timeline with hardware-accelerated stem separation, automated EQ/filters/FX, and 24-bit FLAC/MP3 + CUE export.",
     "license": "GPL-3.0-or-later",
     "icon": [
       "icons/icon.png",

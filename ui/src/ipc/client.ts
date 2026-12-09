@@ -159,6 +159,11 @@ export const backendIpc = {
     return invoke('reveal_path', { path });
   },
 
+  /** Opens an `https://` URL in the system's default browser. */
+  openExternalUrl(url: string): Promise<void> {
+    return invoke('open_external_url', { url });
+  },
+
   transitionResize(script: string, length: number, keepEnd: boolean): Promise<string> {
     return invoke('transition_resize', { script, length, keepEnd });
   },

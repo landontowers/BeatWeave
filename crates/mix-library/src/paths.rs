@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 /// The cache root: analysis, stems, album art and model weights.
 ///
-/// `$DJMIX_CACHE_DIR` when set. Otherwise on macOS `~/Library/Caches/com.djmixscripter.studio`
-/// (migrating once from the legacy `~/.cache/djmixscripter` only if the macOS cache dir is
-/// missing or empty); on Linux `$XDG_CACHE_HOME/djmixscripter`, else `~/.cache/djmixscripter`.
+/// `$DJMIX_CACHE_DIR` when set. Otherwise on macOS `~/Library/Caches/com.beatweave.studio`
+/// (migrating once from legacy `com.djmixscripter.studio` or `~/.cache/djmixscripter` if the
+/// BeatWeave cache dir is missing or empty); on Linux `$XDG_CACHE_HOME/beatweave`, else
+/// `~/.cache/beatweave`.
 pub fn default_cache_dir() -> PathBuf {
     if cfg!(test) {
         panic!("tests must pass a cache dir, never use the user's");
@@ -21,36 +22,42 @@ pub fn default_cache_dir() -> PathBuf {
         }
     } else {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
-            return PathBuf::from(xdg).join("djmixscripter");
+            return PathBuf::from(xdg).join("beatweave");
         }
         if let Some(home) = home {
-            return home.join(".cache").join("djmixscripter");
+            return home.join(".cache").join("beatweave");
         }
     }
-    std::env::temp_dir().join("djmixscripter")
+    std::env::temp_dir().join("beatweave")
 }
 
-/// Resolves the macOS cache directory under `home`, migrating the legacy `~/.cache/djmixscripter`
-/// directory once when the canonical cache directory does not yet exist or is empty.
+/// Resolves the macOS cache directory under `home`, migrating the legacy cache directories
+/// once when the canonical cache directory does not yet exist or is empty.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn macos_cache_dir(home: &Path) -> PathBuf {
-    let new_dir = home.join("Library").join("Caches").join("com.djmixscripter.studio");
-    let legacy = home.join(".cache").join("djmixscripter");
-    if is_missing_or_empty(&new_dir) && legacy.is_dir() && !is_missing_or_empty(&legacy) {
-        if let Some(parent) = new_dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if new_dir.exists() {
-            let _ = std::fs::remove_dir(&new_dir);
-        }
-        if let Err(e) = std::fs::rename(&legacy, &new_dir)
-            && let Err(copy_err) = copy_dir_all(&legacy, &new_dir)
-        {
-            eprintln!(
-                "could not migrate legacy cache {} to {}: {e}; copy fallback: {copy_err}",
-                legacy.display(),
-                new_dir.display()
-            );
+    let new_dir = home.join("Library").join("Caches").join("com.beatweave.studio");
+    let legacy_dirs = [
+        home.join("Library").join("Caches").join("com.djmixscripter.studio"),
+        home.join(".cache").join("djmixscripter"),
+    ];
+    for legacy in legacy_dirs {
+        if is_missing_or_empty(&new_dir) && legacy.is_dir() && !is_missing_or_empty(&legacy) {
+            if let Some(parent) = new_dir.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if new_dir.exists() {
+                let _ = std::fs::remove_dir(&new_dir);
+            }
+            if let Err(e) = std::fs::rename(&legacy, &new_dir)
+                && let Err(copy_err) = copy_dir_all(&legacy, &new_dir)
+            {
+                eprintln!(
+                    "could not migrate legacy cache {} to {}: {e}; copy fallback: {copy_err}",
+                    legacy.display(),
+                    new_dir.display()
+                );
+            }
+            break;
         }
     }
     new_dir
@@ -131,7 +138,7 @@ mod tests {
         std::fs::write(legacy.join("analysis").join("a.json"), "{}").unwrap();
 
         let resolved = macos_cache_dir(base);
-        let canonical = base.join("Library").join("Caches").join("com.djmixscripter.studio");
+        let canonical = base.join("Library").join("Caches").join("com.beatweave.studio");
         assert_eq!(resolved, canonical);
         assert_eq!(std::fs::read_to_string(canonical.join("analysis").join("a.json")).unwrap(), "{}");
 

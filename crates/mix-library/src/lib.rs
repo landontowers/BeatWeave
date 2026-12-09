@@ -9,6 +9,6 @@ pub use library::{
     ImportReport, ImportScan, LibraryEntry, LibraryIndex, LibrarySnapshot, LibraryTrackStatus, PendingLibraryWrite,
     StemStatus, collect_flac_files,
 };
-pub use library_org::{LibraryCrate, LibraryFolder, LibraryOrganization, OrganizeAction};
+pub use library_org::{LibraryCrate, LibraryFolder, LibraryOrganization, OrganizeAction, WatchedFolder};
 pub use locate::TrackLocator;
 pub use paths::{default_cache_dir, library_index_path};

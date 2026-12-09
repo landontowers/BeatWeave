@@ -28,6 +28,15 @@ pub struct LibraryCrate {
     pub songs: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedFolder {
+    /// Normalized filesystem path of the folder that was added to the library.
+    pub path: String,
+    /// Library folder id it was imported into (`None` = top level).
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LibraryOrganization {
     #[serde(default)]
@@ -37,6 +46,9 @@ pub struct LibraryOrganization {
     pub song_folders: BTreeMap<String, String>,
     #[serde(default)]
     pub crates: Vec<LibraryCrate>,
+    /// Filesystem folders added to the library, rescanned on app launch for new tracks.
+    #[serde(default)]
+    pub watched_folders: Vec<WatchedFolder>,
 }
 
 /// A change to the library's organisation, as the UI asks for it.
@@ -277,6 +289,19 @@ impl LibraryOrganization {
         }
     }
 
+    /// Records a filesystem folder added to the library; returns `true` if `watched_folders` changed.
+    pub fn watch_folder(&mut self, path: String, folder: Option<String>) -> bool {
+        if let Some(existing) = self.watched_folders.iter_mut().find(|w| w.path == path) {
+            if existing.folder != folder {
+                existing.folder = folder;
+                return true;
+            }
+            return false;
+        }
+        self.watched_folders.push(WatchedFolder { path, folder });
+        true
+    }
+
     /// Drops references to songs not in `known`, and to folders that no longer exist.
     pub fn prune(&mut self, known: &HashSet<String>) {
         let folders: HashSet<String> = self.folders.iter().map(|f| f.id.clone()).collect();
@@ -288,6 +313,11 @@ impl LibraryOrganization {
         for f in &mut self.folders {
             if f.parent.as_ref().is_some_and(|p| !ids.contains(p)) {
                 f.parent = None;
+            }
+        }
+        for w in &mut self.watched_folders {
+            if w.folder.as_ref().is_some_and(|f| !ids.contains(f)) {
+                w.folder = None;
             }
         }
     }

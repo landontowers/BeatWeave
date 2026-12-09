@@ -2,7 +2,7 @@
 //! transitions between the last song of one set and the first song of the next.
 //!
 //! ```text
-//! # DjMixScripter set chain (v2)
+//! # BeatWeave set chain (v2)
 //! chain "Festival Night" {
 //!   sample_rate = 44100
 //! }
@@ -141,7 +141,7 @@ impl SetChain {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# DjMixScripter set chain (v2)\n");
+        let mut out = String::from("# BeatWeave set chain (v2)\n");
         out.push_str(&format!("chain {} {{\n", quote(&self.name)));
         for (k, v) in &self.output {
             out.push_str(&format!("  {k} = {v}\n"));

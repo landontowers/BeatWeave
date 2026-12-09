@@ -9,7 +9,7 @@ use mix_stems::{ExecutionProviderKind, StemCache};
 use mix_types::StemKind;
 use serde::{Deserialize, Serialize};
 
-use crate::library_org::{LibraryCrate, LibraryFolder, LibraryOrganization, OrganizeAction};
+use crate::library_org::{LibraryCrate, LibraryFolder, LibraryOrganization, OrganizeAction, WatchedFolder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LibraryTrackStatus {
@@ -92,6 +92,8 @@ pub struct ImportScan {
     /// Directory trees (as component chains starting at the imported root's name) to create even
     /// if a subfolder has no new songs.
     dirs: Vec<Vec<String>>,
+    /// Normalized directory paths from `inputs` that were imported as folders.
+    roots: Vec<PathBuf>,
 }
 
 struct ScannedFile {
@@ -111,11 +113,15 @@ impl ImportScan {
     pub fn read(cache: &AnalysisCache, inputs: &[PathBuf], skip: &HashSet<String>) -> Self {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
+        let mut roots = Vec::new();
         let mut seen = HashSet::new();
         for input in inputs {
             let root = input.is_dir().then(|| normalize_path(input));
             if let Some(root_path) = &root {
                 collect_dir_chains(root_path, &mut dirs);
+                if !roots.contains(root_path) {
+                    roots.push(root_path.clone());
+                }
             }
             for path in collect_flac_files(std::slice::from_ref(input)) {
                 let key = path.to_string_lossy().into_owned();
@@ -128,7 +134,7 @@ impl ImportScan {
                 files.push(ScannedFile { path, root: root.clone(), hash, title, artist, duration_sec, cached });
             }
         }
-        ImportScan { files, dirs }
+        ImportScan { files, dirs, roots }
     }
 }
 
@@ -489,12 +495,24 @@ impl LibraryIndex {
         self.entries.iter().filter(|(_, e)| e.status != LibraryTrackStatus::Failed).map(|(k, _)| k.clone()).collect()
     }
 
+    /// Filesystem folders that have been added to the library.
+    pub fn watched_folders(&self) -> Vec<WatchedFolder> {
+        self.org.watched_folders.clone()
+    }
+
     /// Adds the songs an [`ImportScan`] found; see [`Self::import_into`]. Only reads memory and
     /// writes the index, so it is quick enough to run under the library's lock.
     pub fn merge_import(&mut self, scan: ImportScan, folder: Option<&str>) -> ImportReport {
         let mut report = ImportReport::default();
         let base_ts = now_ms();
         let folder = folder.filter(|f| self.org.folder(f).is_some()).map(str::to_string);
+        let prev_folders = self.org.folders.len();
+        let mut watched_changed = false;
+        for root in &scan.roots {
+            if self.org.watch_folder(root.to_string_lossy().into_owned(), folder.clone()) {
+                watched_changed = true;
+            }
+        }
         for chain in &scan.dirs {
             let mut target = folder.clone();
             for d in chain {
@@ -589,8 +607,14 @@ impl LibraryIndex {
                 }
             }
         }
-        self.persist();
-        self.persist_org();
+        let index_changed = report.added > 0 || report.relocated > 0 || report.queued > 0;
+        let org_changed = index_changed || watched_changed || self.org.folders.len() != prev_folders;
+        if index_changed {
+            self.persist();
+        }
+        if org_changed {
+            self.persist_org();
+        }
         report
     }
 
@@ -984,5 +1008,36 @@ mod tests {
         fresh.import_paths(&cache, std::slice::from_ref(&music));
         assert_eq!(fresh.snapshot().total, 2, "re-importing restores the library from the cache");
         assert!(aside.exists());
+    }
+
+    #[test]
+    fn records_added_folders_for_rescan_without_recording_single_files() {
+        let tmp = tempfile::Builder::new().prefix("djmix-lib-watch-").tempdir().unwrap();
+        let base = tmp.path();
+        let house = base.join("House");
+        let downloads = base.join("Downloads");
+        std::fs::create_dir_all(&house).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+        let a = house.join("A.flac");
+        let b = downloads.join("Single.flac");
+        write_test_kick_flac(&a, 128.0, 8);
+        write_test_kick_flac(&b, 125.0, 8);
+
+        let cache = AnalysisCache::new(base.join("cache")).unwrap();
+        let index_path = base.join("cache").join("library").join("index.json");
+        let mut lib = LibraryIndex::load_or_new(index_path.clone(), &cache);
+
+        let parent_id = lib.organize(OrganizeAction::CreateFolder { name: "Sets".into(), parent: None }).unwrap();
+        lib.import_into(&cache, std::slice::from_ref(&house), parent_id.as_deref());
+        lib.import_into(&cache, std::slice::from_ref(&b), None);
+
+        let watched = lib.watched_folders();
+        assert_eq!(watched.len(), 1);
+        assert_eq!(watched[0].path, normalize_path(&house).to_string_lossy());
+        assert_eq!(watched[0].folder, parent_id);
+
+        // Reloading from disk preserves watched folders.
+        let reloaded = LibraryIndex::load_or_new(index_path, &cache);
+        assert_eq!(reloaded.watched_folders(), watched);
     }
 }

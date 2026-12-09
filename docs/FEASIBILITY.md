@@ -11,7 +11,7 @@
 | :--- | :--- |
 | **Language** | **Rust** (safety, performance, single-engine reuse). |
 | **License** | **GPL-compatible (GPLv2+/GPLv3)** — allows `librubberband` and GPL MIR/DSP libraries. |
-| **Audio Format** | **FLAC** input and **FLAC** output (lossless end-to-end). |
+| **Audio Format** | **Multi-format input** (`FLAC`, `WAV`, `MP3`, `M4A`/`AAC`/`ALAC`, `OGG`, `AIFF`, etc.) and **FLAC (24-bit) or MP3 (320 kbps)** export. *(Originally FLAC-only; expanded in v2.1.)* |
 | **Quality Bar** | **Release-grade studio mixing quality** (transparent time-stretching, 64-bit float internal DSP, smooth filters, LUFS leveling, true-peak limiting). |
 | **Authoring Model** | **Custom DSL** with **transition templates** & **filter presets** that expand into timecoded automation curves/sliders. |
 | **DSL ↔ GUI Sync** | **Bidirectional** (edits in the DSL update the GUI timeline/sliders, and edits in the GUI update the DSL file). |
@@ -60,9 +60,9 @@ We do **not** need to reimplement beat/downbeat detection from scratch. Strong o
 
 **Outcome so far:** `stratum-dsp` is integrated; `beat-this-rs` is not yet. On real dance tracks stratum-dsp's raw beats drift through beatless intros, so its first downbeat was often wrong. The analyzer now fits one constant grid to the beats the tracker got right, snaps it to a whole BPM, and finds beat 1 from the kick and bass energy (BACKEND_DESIGN §7.1). Octave errors (half or double tempo) are still unhandled and need a manual `bpm` override.
 
-### 3.2 FLAC I/O & Streaming — *Pure Rust*
-- **Decode:** `symphonia` or `claxon` into `f32`/`f64` samples, chunked/streamed around the active timeline window so memory stays flat across long sets.
-- **Encode:** `flacenc` (pure Rust) or `libflac` bindings (`flac-sys`).
+### 3.2 Audio I/O & Streaming — *Pure Rust + LAME*
+- **Decode:** `claxon` for `.flac` and `symphonia` (`0.6`, all codecs/formats) for `.wav`, `.mp3`, `.m4a`/`.aac`/`.alac`, `.ogg`, `.aiff`, `.caf`, `.mka`/`.webm`, streamed in bounded memory around the active timeline window.
+- **Encode:** `libflac-sys` (24-bit FLAC) and `mp3lame-encoder` (320 kbps MP3).
 
 ### 3.3 Time-Stretching & Smooth Tempo Ramps — *`librubberband` + `rubato`*
 - **Pitch-locked (Master Tempo):** `librubberband` (R3 "Finer" engine) via FFI. Supports per-block dynamic time-ratio updates, enabling **smooth tempo ramps** and **v3 live pitch faders**. GPLv2+ compatible.

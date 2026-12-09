@@ -1,7 +1,7 @@
 # DJ Set Mixing Scripter — Backend Architecture & Design Document
 
 > **Status:** v1 Architecture Reference (superseded in part by [V2_DESIGN.md](V2_DESIGN.md); updated with `mix-library`, `mix-set`, `mix-stems`, and `mix-app`)  
-> **Scope:** Rust backend engine, custom DSL + bidirectional AST, DSP pipeline, FLAC I/O, beatgrid analysis, CLI, and transport-agnostic API for the future GUI.  
+> **Scope:** Rust backend engine, custom DSL + bidirectional AST, DSP pipeline, multi-format audio I/O (FLAC/WAV/MP3/M4A/OGG/AIFF input; 24-bit FLAC or 320 kbps MP3 export), beatgrid analysis, CLI, and transport-agnostic API for the GUI.  
 > **Related:** [FEASIBILITY.md](FEASIBILITY.md) | [GUI_DESIGN.md](GUI_DESIGN.md)
 
 ---
@@ -23,22 +23,24 @@ DjMixScripter/
 ├── Cargo.toml                  # Workspace manifest (GPLv3)
 ├── crates/
 │   ├── mix-types/              # Pure data types: Timeline IR, TempoMap, DTOs, errors, IPC structs
-│   ├── mix-analysis/           # FLAC decoding (claxon), beatgrid/downbeat/key analysis, peaks, cache
+│   ├── mix-analysis/           # Audio decoding (claxon + Symphonia), 24-bit FLAC & 320 kbps MP3 export, beatgrid/key analysis, peaks, cache
 │   ├── mix-dsp/                # AudioGraph, 64-bit DSP nodes, RubberBand FFI, Rubato, LUFS, Limiter
 │   ├── mix-stems/              # HTDemucs 4-stem separation and content-addressed stem cache
 │   ├── mix-dsl/                # Lexer, span-preserving AST, template expander, IR compiler, AST patcher
-│   ├── mix-set/                # `.set` setlists, `.trans` transition store, grid overrides, v1 import
-│   ├── mix-library/            # Library index, folders/crates, album art, track relocation, data paths
-│   ├── mix-engine/             # Streaming track loader, render/preview/export, EngineService
-│   ├── mix-app/                # Shared app services: AppPaths, LibraryService, setlist/bundle/export
+│   ├── mix-set/                # `.set` setlists, `.chain` set chains, `.trans` transition store, grid overrides, v1 import
+│   ├── mix-library/            # Library index, folders/crates (with subfolder preservation), album art, track relocation, data paths
+│   ├── mix-engine/             # Streaming track loader, render/preview/export (FLAC/MP3), EngineService
+│   ├── mix-app/                # Shared app services: AppPaths, LibraryService, setlist/chain/bundle/export
 │   ├── mix-cli/                # CLI binary (`djmix render|preview|analyze|check|export-meta|set`)
-│   └── mix-tauri/              # Thin Tauri v2 desktop host (see GUI_DESIGN.md)
+│   └── mix-tauri/              # Thin Tauri v2 desktop host + timestamped diagnostics/feedback (see GUI_DESIGN.md)
 ├── ui/                         # Svelte 5 frontend for mix-tauri
 └── docs/
     ├── FEASIBILITY.md
     ├── BACKEND_DESIGN.md
     ├── GUI_DESIGN.md
-    └── DESIGN_LANGUAGE.md
+    ├── DESIGN_LANGUAGE.md
+    ├── V2_DESIGN.md
+    └── REDDIT_POST.md
 ```
 
 The workspace builds and tests on **macOS and Linux** alike; neither is a second-class target.
@@ -434,18 +436,18 @@ Internal processing runs in fixed blocks (default `512` frames, `48_000 Hz`, ste
 - **Cache:** One JSON file per track in `~/.cache/djmixscripter/` on both platforms, keyed by a BLAKE3 hash of the file's length and its first and last 64 KiB, so re-opening a project is instant. Each entry records the `ANALYSIS_VERSION` that produced it. Bump that constant whenever analysis output changes, and stale entries are recomputed on next load. *Clear Analysis Cache* in the GUI deletes all entries.
 - **Library queue (`mix-tauri`):** imported tracks are analyzed by several worker threads at once (half the cores, at most four: each analysis is single-threaded and peaks near 2 GB). A release build takes about 3 s per track on an M-series Mac; a debug build is about 20 times slower. Each finished track is saved immediately, so quitting mid-analysis loses only the tracks in progress: tracks saved as *Analyzing* are queued again on the next launch. Cache entries and `library/index.json` are written with `write_atomic` (temporary file, flushed, then renamed), so a quit or crash mid-write leaves the old file or the new one, never a truncated one; an index that still fails to load is moved aside to `index.json.unreadable` rather than overwritten.
 
-### 7.2 Streaming FLAC Reader & Writer (`mix-engine`)
-- **Reader:** `claxon` decodes only tracks active around the playhead on a background prefetcher thread, keeping memory bounded.
-- **Writer:** `libFLAC` via `libflac-sys` (24-bit FLAC output by default).
+### 7.2 Streaming Audio Reader & Writer (`mix-engine` / `mix-analysis`)
+- **Reader:** `StreamingFlacReader` uses `claxon` for `.flac` and `symphonia` (`0.6`, all codecs/formats) for `.wav`, `.mp3`, `.m4a`/`.aac`/`.alac`, `.ogg`, `.aiff`, `.caf`, `.mka`/`.webm`, decoding only tracks active around the playhead on a background prefetcher thread.
+- **Writer:** `libFLAC` via `libflac-sys` (24-bit FLAC) or `mp3lame-encoder` (`320 kbps` CBR MP3), selected via `ExportFormat`.
 
 ### 7.3 Debugging, Previewing & Metadata Export
-- **Transition / Range Export:** `render_range(start, end, output_path)` renders any time window or named transition (with configurable pre-roll/post-roll, e.g., ±4 bars) to FLAC in seconds.
+- **Transition / Range Export:** `render_mix_to_audio` / `render_range` renders any time window or named transition (with configurable pre-roll/post-roll, e.g., ±4 bars) to FLAC or MP3 in seconds.
 - **Direct Playback:** `play_range(start, end)` streams `AudioGraph` directly to the OS audio device via `cpal` with live pause/seek/loop-transition support.
   - The device is opened at the rate it is already running at, never the mix's rate. Asking for the mix's rate works on ALSA/PipeWire, which resample silently, but on CoreAudio it retunes the device for every app or fails outright (common with Bluetooth headphones).
   - Instead the preview resamples the mix to the device rate itself. `RingFeeder` pushes each engine block through `mix_dsp::StreamResampler` (fixed-ratio, block-streaming sinc) into the playback ring. The playhead cursor still counts mix samples, so seek and loop maths are unchanged. `play_audio_blocking` (CLI preview) resamples the whole buffer with `resample_stereo`.
 - **Click-Track Verification Mode:** Optional `--click-track` flag mixes a subtle metronome click on beat 1/2/3/4 per deck so users can verify beatgrids by ear in seconds.
 - **Metadata Export:**
-  - `.cue` sheet (standard `FILE "..." FLAC`, `TRACK 01 AUDIO`, `TITLE`, `PERFORMER`, `INDEX 01 MM:SS:FF`).
+  - `.cue` sheet (`FILE "..." WAVE` for FLAC or `FILE "..." MP3` for MP3, `TRACK 01 AUDIO`, `TITLE`, `PERFORMER`, `INDEX 01 MM:SS:FF`).
   - `.txt` / `.json` tracklist with exact rendered timestamps and transition durations.
 
 ---

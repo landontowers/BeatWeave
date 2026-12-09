@@ -1,4 +1,4 @@
-//! DjMixScripter v2: transitions, setlists and the setlist compiler.
+//! BeatWeave v2: transitions, setlists and the setlist compiler.
 //!
 //! See `docs/V2_DESIGN.md`. A [`Transition`] is a saved, reusable passage from one song into
 //! another, stored in the library by a [`TransitionStore`]. A [`Setlist`] is an ordered list of

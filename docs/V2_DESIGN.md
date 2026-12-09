@@ -1,10 +1,6 @@
-# DjMixScripter v2 — Transitions, Setlists & Live Playback
+# BeatWeave v2 — Transitions, Setlists & Live Playback
 
-> **Status:** In progress on the `v2` branch. The formats, the transition store, the setlist
-> model, the offline setlist compiler, v1 import, and the setlist and transition-editing GUI are
-> built ([§12](#12-implementation-status)), and a first cut of live playback: the set plays on the
-> setlist screen and takes edits ahead of the playhead. The live queue, hold and recording come
-> next. Decisions made and still open are in [§11](#11-decisions-and-open-questions).
+> **Status:** Implemented through `v2.1` (`.set` setlists, `.chain` set chains, `.trans` transition store, transition editor, live playback with playhead-safe edits, multi-format audio input + FLAC/MP3 export, optional-songs `.djmix.zip` bundles, and tester diagnostics/feedback). The live queue, hold, and recording remain future work ([§12](#12-implementation-status)). Decisions made and still open are in [§11](#11-decisions-and-open-questions).
 > **Scope:** The move from editing a whole set as one timeline to editing **transitions** between
 > two songs, saving them to the **library**, arranging them in a **setlist**, and **playing the
 > setlist live** while it is being rearranged.
@@ -398,8 +394,8 @@ Something will eventually be late: a slow disk, a huge file, or a drop made insi
 The library index, folders/crates (`organization.json`), transitions, and song grid overrides all
 live in the user data directory (migrated once from legacy cache paths):
 
-- macOS: `~/Library/Application Support/DjMixScripter`
-- Linux: `~/.local/share/djmixscripter`
+- macOS: `~/Library/Application Support/BeatWeave`
+- Linux: `~/.local/share/beatweave`
 
 Analysis results, peaks and stems stay in the cache, since they can be regenerated. Portable
 `.djmix.zip` setlist transfer bundles package the `.set`, referenced songs, transitions, extra
@@ -595,6 +591,13 @@ moving, and a later tempo change; a tempo change at the playhead re-seeks it. Pr
 playback renders sample-identical to unprefetched. Setlist edits ahead of the playhead, compiled
 to v1 mixes, leave every playing placement matchable. Through the commands, a playing setlist
 refuses edits to its playing and next songs and publishes the others.
+
+Built in `v2.1` on top of the above:
+
+- **Set Chains (`.chain`):** Link multiple independent `.set` files in sequence (`chain_new`, `chain_edit`, `flatten_chain`), preserving each set's tempo and `.set` file on disk while editing set-to-set boundary transitions in the Transition Editor and playing/exporting the combined chain seamlessly.
+- **Portable Bundles (`.djmix.zip`):** Export and import setlists with transitions, extra clip audio, beat-grid overrides, optional separated stems (`include_stems`), and optional song FLACs (`include_songs`, off by default when the destination machine already has the original song files).
+- **Multi-format Input & FLAC/MP3 Export:** Library import supports WAV, FLAC, MP3, M4A/AAC/ALAC, OGG, AIFF, CAF, and MKA/WebM (with recursive subfolder creation & auto-expand); export supports **24-bit FLAC** or **320 kbps MP3** + `.cue` and tracklists.
+- **Tester Diagnostics & Feedback (`DiagnosticsModal`):** Single rolling timestamped `.log` file (`djmixscripter.log`) capturing startup, errors/panics, and performance timings, plus a separate **Feedback** tab for dictated/typed feature requests, annoyances, and bug reports (copyable to clipboard or saved as standalone `.md`).
 
 Not built yet:
 

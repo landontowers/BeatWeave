@@ -1,15 +1,15 @@
-# DjMixScripter
+# BeatWeave
 
-Offline, script-driven DJ set mixer. A `.mix` script places FLAC tracks on decks along a
-bars-and-beats timeline and automates EQ, filters, FX and tempo; the engine renders the set to
-one 24-bit FLAC with a `.cue` sheet and tracklist. A Tauri + Svelte desktop app edits the same
-script both ways.
+Offline, script-driven DJ set mixer. A `.mix` script or `.set` setlist places audio tracks on decks along a
+bars-and-beats timeline and automates EQ, filters, FX, stems, and tempo; the engine renders the set
+to 24-bit FLAC or MP3 with a `.cue` sheet and tracklist. A Tauri + Svelte desktop app edits the
+same mix both ways.
 
 Developed on both **macOS** and **Linux**; keep both working.
 
 Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.md),
 [GUI](docs/GUI_DESIGN.md), [design language](docs/DESIGN_LANGUAGE.md),
-[v2: transitions, setlists & live playback](docs/V2_DESIGN.md) (in progress on the `v2` branch).
+[v2: transitions, setlists & live playback](docs/V2_DESIGN.md).
 
 ## Prerequisites
 
@@ -92,7 +92,7 @@ bar (or press `?`). Then point at any button, panel or lane: a small card follow
 and says what it does, how to use it, and what any DJ terms mean. Tutorials are on at first
 launch; the same button turns them off. With the keyboard, tabbing to a control shows its card.
 
-### 0. Setlists and saved transitions (v2, in progress)
+### 0. Setlists and saved transitions
 
 The **Setlist | Transition | Set** switch at the left of the top bar picks one of three views
 (`Ctrl/Cmd+1`, `2`, `3`):
@@ -178,13 +178,13 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   Next skips to the transition into the next song. Below that, **Up next** shows the next song,
   how long until it comes in, and which transition brings it in.
 - **Set timeline** opens the whole set in the Set view.
-- **Export…** renders the set as it plays now to a 24-bit FLAC in `exports/<name>/` beside the
+- **Export…** renders the set as it plays now to 24-bit FLAC or MP3 in `exports/<name>/` beside the
   setlist file. With **CUE sheet and tracklist** on (the default), it also writes a `.cue` and a
   `tracklist.txt`, timing each song from where its transition starts. Rendering uses its own
   engine, so you can keep listening and editing while it runs. A long set takes a few minutes,
   with progress shown, and **Show in Finder** opens the folder when it's done.
 - Transitions and song grid fixes are saved in the library data folder
-  (macOS `~/Library/Application Support/DjMixScripter`, Linux `~/.local/share/djmixscripter`;
+  (macOS `~/Library/Application Support/BeatWeave`, Linux `~/.local/share/beatweave`;
   `DJMIX_DATA_DIR` overrides it), so every setlist can use them. Setlists are `.set` files kept
   wherever you like. See [the v2 design](docs/V2_DESIGN.md).
 
@@ -194,16 +194,17 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   turns one into a setlist with its transitions saved. The timeline no longer opens `.mix` files
   by itself: it shows a transition being edited, or the whole set.
 - **Import audio into the Library:** Open the **Library** tab in the left Console Dock (`B` toggles dock collapse):
-  - **+ Files** imports one or more `.flac` files into the selected library folder.
-  - **+ Folder** recursively scans a folder for `.flac` tracks. It comes in as a library folder
-    of the same name, its subfolders as folders inside it.
+  - **+ Files** imports one or more audio files (FLAC, WAV, MP3, M4A/AAC, ALAC, OGG, AIFF, CAF, etc.) into the selected library folder.
+  - **+ Folder** recursively scans a folder for supported audio tracks. It comes in as a library folder
+    of the same name, its subfolders as folders inside it, and is automatically rescanned on future
+    app launches to pick up any newly added tracks.
   - The Library holds each song once, recognised by its audio fingerprint: a file it already
     has at another path is skipped (the status bar says how many). If the old copy's file is
     gone, the song moves to the new path instead, keeping its folder, crates and analysis.
   - Imported tracks are analyzed in the background for **BPM**, **first downbeat**, **musical key**, **integrated loudness (LUFS)**, and dual-band waveform peaks, then cached locally on disk. Several tracks are analyzed at once (about 1 s per track in a release build). You can quit at any time: finished tracks are kept and the rest resume on the next launch.
 - **Folders and crates** (**Folders & crates** in the Library tab, and on the setlist screen's
-  library panel). Both are saved with the library (`library/organization.json` in the cache
-  folder) and leave the files on disk where they are.
+  library panel). Both are saved with the library (`library/organization.json` beside `library/index.json`
+  in the data folder) and leave the files on disk where they are.
   - **Folders** nest, and each song is in exactly one folder or in none (**Not in a folder**).
     Click a folder to list its songs, its subfolders' included. **+** makes a folder (inside
     the selected one), a double-click (or `F2`) renames it, and **×** deletes it: its songs and
@@ -285,7 +286,7 @@ Select a parameter under **Automation & FX** in the Inspector (or click a stem l
 
 ### 6. Hardware-Accelerated Stem Splitting (HTDemucs)
 
-DjMixScripter integrates local 4-stem separation (**Vocals**, **Drums**, **Bass**, **Other**) using HTDemucs via Burn (`burn-wgpu`):
+BeatWeave integrates local 4-stem separation (**Vocals**, **Drums**, **Bass**, **Other**) using HTDemucs via Burn (`burn-wgpu`):
 
 - Uses **Metal GPU** on macOS and **Vulkan GPU** on Linux when available, falling back automatically to **CPU SIMD**.
 - On your first stem split, the open-source `htdemucs` model weights (~84 MB) download once into your local cache; separated stem FLACs are also content-cached per track so you never split the same song twice.
@@ -306,9 +307,10 @@ DjMixScripter integrates local 4-stem separation (**Vocals**, **Drums**, **Bass*
   playhead; dragging along the tempo strip below it scrubs. **`I`** and **`O`** set the range's
   ends at the playhead. The same range is the **In–Out Range** for exports.
 - **Exporting (`Ctrl/Cmd+E`):** Opens the **Render & Export** popover:
-  - Choose **Full Mix** or **In–Out Range**, and toggle `.cue` sheet + `.json`/`.txt` tracklist generation.
-  - Renders a 24-bit FLAC mix to `exports/<bundle_name>/` beside your open setlist or script (or `~/Music/DjMixScripter/exports/<bundle_name>/` for unsaved workspaces).
+  - Choose **24-bit FLAC** or **MP3**, **Full Mix** or **In–Out Range**, and toggle `.cue` sheet + `.json`/`.txt` tracklist generation.
+  - Renders the mix to `exports/<bundle_name>/` beside your open setlist or script (or `~/Music/BeatWeave/exports/<bundle_name>/` for unsaved workspaces).
 - **Portable Setlist Bundles (`.djmix.zip`):** Export/import from the **Setlist** view packages the `.set` file, library songs, saved transitions & variants, extra clip audio, beat-grid overrides, and optional separated stems for moving a set between machines.
+- **Feedback & Diagnostic Logs:** Open the feedback/logs modal from the top bar to copy feedback, save a `.md` report or `.log` file, or click **Submit on GitHub…** to open a pre-filled GitHub issue.
 
 ### 8. `.mix` DSL & CLI (`djmix`)
 
@@ -384,7 +386,7 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
   and the same `.mix` opens on both. Songs the Library does not have are named when the mix
   opens, and load as soon as you import their folder. `djmix check` reports them too.
 - Track analysis (BPM, downbeat, key, loudness), `htdemucs` weights, and cached stems live in
-  `~/.cache/djmixscripter/` on Linux (`$XDG_CACHE_HOME/djmixscripter`) and
-  `~/Library/Caches/com.djmixscripter.studio` on macOS (preserving `~/.cache/djmixscripter` if already present); analysis is recomputed automatically when the analyzer version changes.
+  `~/.cache/beatweave/` on Linux (`$XDG_CACHE_HOME/beatweave`) and
+  `~/Library/Caches/com.beatweave.studio` on macOS (migrating legacy `~/.cache/djmixscripter` or `com.djmixscripter.studio` if present); analysis is recomputed automatically when the analyzer version changes.
 - Preview playback opens the output device at the rate it is already running at and resamples
   the mix to it, so it behaves the same under CoreAudio and ALSA/PipeWire.
