@@ -8,6 +8,7 @@ import type {
   ChainEdit,
   CopiedSong,
   DiagSummary,
+  ExportFormat,
   FxSettingSchema,
   LibrarySnapshot,
   LibraryImported,
@@ -102,8 +103,8 @@ export const backendIpc = {
   },
 
   /** Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with `cueSheet`. */
-  setlistExport(name: string, cueSheet: boolean): Promise<SetlistExported> {
-    return invoke('setlist_export', { name, cueSheet });
+  setlistExport(name: string, cueSheet: boolean, format: ExportFormat = 'flac'): Promise<SetlistExported> {
+    return invoke('setlist_export', { name, cueSheet, format });
   },
 
   /** Packages the open setlist, transitions, clips, grids, and optional songs/stems into `.djmix.zip`. */
@@ -443,6 +444,7 @@ export const backendIpc = {
     toSec: number | null,
     options: RenderOptions,
     exportCue: boolean,
+    format: ExportFormat = 'flac',
   ): Promise<string> {
     return invoke('render_bundle', {
       name,
@@ -450,6 +452,7 @@ export const backendIpc = {
       toSec,
       options,
       exportCue,
+      format,
     });
   },
 

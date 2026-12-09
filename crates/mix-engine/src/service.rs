@@ -240,14 +240,37 @@ impl EngineService {
         on_progress: Option<&mut dyn FnMut(f64)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), MixError> {
+        self.render_to_audio(
+            start_sec,
+            end_sec,
+            output_flac,
+            mix_analysis::ExportFormat::Flac,
+            opts,
+            on_progress,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_audio(
+        &self,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        output_path: &Path,
+        format: mix_analysis::ExportFormat,
+        opts: &RenderOptions,
+        on_progress: Option<&mut dyn FnMut(f64)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), MixError> {
         let mix = self.compiled()?;
-        crate::renderer::render_mix_to_flac(
+        crate::renderer::render_mix_to_audio(
             mix,
             start_sec,
             end_sec,
             opts,
             Some(&self.stem_cache),
-            output_flac,
+            output_path,
+            format,
             on_progress,
             cancel,
         )

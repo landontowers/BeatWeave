@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { ExportFormat } from '../ipc/types';
   import { formatBarBeat, formatTimecode } from '../lib/manipSpecs';
   import { parseNumberField } from '../lib/numberField';
   import { modKey } from '../lib/platform';
@@ -10,6 +11,7 @@
 
   let exportName = $state('mix_export');
   let exportScope = $state<'full' | 'range'>('full');
+  let exportFormat = $state<ExportFormat>('flac');
   let includeCue = $state(true);
 
   const masterBpm = $derived(projectStore.snapshot?.compiled.initial_bpm ?? 128.0);
@@ -86,7 +88,7 @@
 
   async function handleStartExport() {
     const sliceOnly = exportScope === 'range' && transportStore.hasValidInOut;
-    await projectStore.exportBundle(exportName, sliceOnly, includeCue);
+    await projectStore.exportBundle(exportName, sliceOnly, includeCue, exportFormat);
     if (!projectStore.error && exportPopEl && typeof exportPopEl.hidePopover === 'function') {
       exportPopEl.hidePopover();
     }
@@ -524,7 +526,25 @@
 >
   <div class="pop-header">
     <span>Render &amp; Export</span>
-    <span class="badge tabular">24-bit FLAC</span>
+    <span class="badge tabular">{exportFormat === 'mp3' ? '320 kbps MP3' : '24-bit FLAC'}</span>
+  </div>
+  <div class="seg-group" role="group" aria-label="Export format">
+    <button
+      type="button"
+      class="seg-btn"
+      aria-pressed={exportFormat === 'flac'}
+      onclick={() => (exportFormat = 'flac')}
+    >
+      FLAC (24-bit)
+    </button>
+    <button
+      type="button"
+      class="seg-btn"
+      aria-pressed={exportFormat === 'mp3'}
+      onclick={() => (exportFormat = 'mp3')}
+    >
+      MP3 (320 kbps)
+    </button>
   </div>
   <label class="pop-row" use:tutorial={'timeline.export-name'}>
     <span>Bundle</span>
@@ -571,7 +591,7 @@
     onclick={handleStartExport}
   >
     {projectStore.isExporting
-      ? `Rendering 24-bit FLAC… ${Math.floor((projectStore.exportProgress ?? 0) * 100)}%`
+      ? `Rendering ${exportFormat === 'mp3' ? 'MP3' : '24-bit FLAC'}… ${Math.floor((projectStore.exportProgress ?? 0) * 100)}%`
       : 'Start Export'}
   </button>
   {#if projectStore.isExporting}

@@ -30,6 +30,8 @@ rubato = "0.16"
 ebur128 = "0.1"
 claxon = "0.4"
 libflac-sys = { version = "0.3", default-features = false, features = ["build-flac"] }
+symphonia = { version = "0.6", features = ["all"] }
+mp3lame-encoder = "0.3"
 stratum-dsp = "1.4"
 blake3 = "1.8"
 cpal = "0.18"
@@ -57,6 +59,8 @@ stratum-dsp = { opt-level = 3 }
 claxon = { opt-level = 3 }
 ebur128 = { opt-level = 3 }
 libflac-sys = { opt-level = 3 }
+symphonia = { opt-level = 3 }
+mp3lame-encoder = { opt-level = 3 }
 blake3 = { opt-level = 3 }
 num-complex = { opt-level = 3 }
 transpose = { opt-level = 3 }

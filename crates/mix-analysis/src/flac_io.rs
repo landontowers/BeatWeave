@@ -47,21 +47,36 @@ pub struct FlacMetadata {
 }
 
 pub fn read_flac_info(path: &Path) -> Result<FlacInfo, MixError> {
-    let reader = claxon::FlacReader::open(path)
-        .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
-    let si = reader.streaminfo();
-    Ok(FlacInfo {
-        sample_rate: si.sample_rate,
-        channels: si.channels,
-        bits_per_sample: si.bits_per_sample,
-        total_samples: si.samples,
-    })
+    if !crate::audio_io::is_flac_extension(path) {
+        return crate::audio_io::read_symphonia_info(path);
+    }
+    match claxon::FlacReader::open(path) {
+        Ok(reader) => {
+            let si = reader.streaminfo();
+            Ok(FlacInfo {
+                sample_rate: si.sample_rate,
+                channels: si.channels,
+                bits_per_sample: si.bits_per_sample,
+                total_samples: si.samples,
+            })
+        }
+        Err(e) => crate::audio_io::read_symphonia_info(path)
+            .map_err(|_| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display()))),
+    }
 }
 
-/// Reads stream duration and optional `TITLE`/`ARTIST` tags from a FLAC header without decoding.
+/// Reads stream duration and optional `TITLE`/`ARTIST` tags from an audio file without decoding.
 pub fn read_flac_metadata(path: &Path) -> Result<FlacMetadata, MixError> {
-    let reader = claxon::FlacReader::open(path)
-        .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
+    if !crate::audio_io::is_flac_extension(path) {
+        return crate::audio_io::read_symphonia_metadata(path);
+    }
+    let reader = match claxon::FlacReader::open(path) {
+        Ok(r) => r,
+        Err(e) => {
+            return crate::audio_io::read_symphonia_metadata(path)
+                .map_err(|_| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())));
+        }
+    };
     let si = reader.streaminfo();
     let info = FlacInfo {
         sample_rate: si.sample_rate,
@@ -97,6 +112,9 @@ pub struct FlacPicture {
 /// Reads the embedded front cover (picture type 3), else the first embedded picture, from the
 /// FLAC metadata blocks. Stops at the last metadata block, so no audio is read.
 pub fn read_flac_picture(path: &Path) -> Result<Option<FlacPicture>, MixError> {
+    if !crate::audio_io::is_flac_extension(path) {
+        return crate::audio_io::read_symphonia_picture(path);
+    }
     use std::io::{Read, Seek, SeekFrom};
     let fail = |e: std::io::Error| MixError::DspInit(format!("failed to read FLAC {}: {e}", path.display()));
     let mut f = BufReader::new(File::open(path).map_err(fail)?);
@@ -177,6 +195,12 @@ fn decode_flac_stereo_inner<T>(
     convert: impl Fn(f64) -> T,
     limits: DecodeLimits,
 ) -> Result<(FlacInfo, Vec<T>, Vec<T>), MixError> {
+    if !crate::audio_io::is_flac_extension(path) {
+        let max_frames = (u64::from(44_100u32) * limits.max_seconds)
+            .min(limits.max_output_bytes / (2 * std::mem::size_of::<T>().max(1) as u64))
+            as usize;
+        return crate::audio_io::decode_symphonia_stereo(path, cancel, convert, max_frames);
+    }
     let mut reader = claxon::FlacReader::open(path)
         .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
     let si = reader.streaminfo();
@@ -471,20 +495,33 @@ pub fn encode_flac_24bit_streaming(
     tmp.commit(path)
 }
 
-/// Incremental frame-by-frame FLAC reader for bounded-memory streaming.
+enum ReaderBackend {
+    Claxon {
+        reader: claxon::FlacReader<BufReader<File>>,
+        scale: f64,
+        pending_l: Vec<f64>,
+        pending_r: Vec<f64>,
+        pending_pos: usize,
+        decoded_frames: u64,
+        eof: bool,
+    },
+    Symphonia(crate::audio_io::SymphoniaStreamReader),
+}
+
+/// Incremental frame-by-frame audio reader for bounded-memory streaming (FLAC via Claxon, or any
+/// other supported format via Symphonia).
 pub struct StreamingFlacReader {
-    reader: claxon::FlacReader<BufReader<File>>,
+    backend: ReaderBackend,
     info: FlacInfo,
-    scale: f64,
-    pending_l: Vec<f64>,
-    pending_r: Vec<f64>,
-    pending_pos: usize,
-    decoded_frames: u64,
-    eof: bool,
 }
 
 impl StreamingFlacReader {
     pub fn open(path: &Path) -> Result<Self, MixError> {
+        if !crate::audio_io::is_flac_extension(path) {
+            let sym = crate::audio_io::SymphoniaStreamReader::open(path)?;
+            let info = sym.info();
+            return Ok(Self { backend: ReaderBackend::Symphonia(sym), info });
+        }
         let file = BufReader::new(File::open(path)?);
         let reader = claxon::FlacReader::new(file)
             .map_err(|e| MixError::DspInit(format!("failed to open FLAC {}: {e}", path.display())))?;
@@ -497,14 +534,16 @@ impl StreamingFlacReader {
         };
         let scale = 1.0 / (1_u64 << (si.bits_per_sample.saturating_sub(1))) as f64;
         Ok(Self {
-            reader,
+            backend: ReaderBackend::Claxon {
+                reader,
+                scale,
+                pending_l: Vec::new(),
+                pending_r: Vec::new(),
+                pending_pos: 0,
+                decoded_frames: 0,
+                eof: false,
+            },
             info,
-            scale,
-            pending_l: Vec::new(),
-            pending_r: Vec::new(),
-            pending_pos: 0,
-            decoded_frames: 0,
-            eof: false,
         })
     }
 
@@ -514,89 +553,85 @@ impl StreamingFlacReader {
 
     /// Reads up to `frames` stereo samples into `out_l` / `out_r`, returning frames read.
     pub fn read_frames(&mut self, out_l: &mut [f64], out_r: &mut [f64]) -> Result<usize, MixError> {
-        let want = out_l.len().min(out_r.len());
-        let mut written = 0;
+        let info = self.info;
+        match &mut self.backend {
+            ReaderBackend::Symphonia(sym) => sym.read_frames(out_l, out_r),
+            ReaderBackend::Claxon { reader, scale, pending_l, pending_r, pending_pos, decoded_frames, eof } => {
+                let want = out_l.len().min(out_r.len());
+                let mut written = 0;
 
-        while written < want {
-            if self.pending_pos < self.pending_l.len() {
-                let avail = self.pending_l.len() - self.pending_pos;
-                let take = avail.min(want - written);
-                out_l[written..written + take]
-                    .copy_from_slice(&self.pending_l[self.pending_pos..self.pending_pos + take]);
-                out_r[written..written + take]
-                    .copy_from_slice(&self.pending_r[self.pending_pos..self.pending_pos + take]);
-                self.pending_pos += take;
-                written += take;
-                continue;
+                while written < want {
+                    if *pending_pos < pending_l.len() {
+                        let avail = pending_l.len() - *pending_pos;
+                        let take = avail.min(want - written);
+                        out_l[written..written + take].copy_from_slice(&pending_l[*pending_pos..*pending_pos + take]);
+                        out_r[written..written + take].copy_from_slice(&pending_r[*pending_pos..*pending_pos + take]);
+                        *pending_pos += take;
+                        written += take;
+                        continue;
+                    }
+
+                    if *eof {
+                        break;
+                    }
+
+                    pending_l.clear();
+                    pending_r.clear();
+                    *pending_pos = 0;
+
+                    let raw_buf = Vec::new();
+                    match reader
+                        .blocks()
+                        .read_next_or_eof(raw_buf)
+                        .map_err(|e| MixError::DspProcess(format!("FLAC block decode error: {e}")))?
+                    {
+                        Some(block) => {
+                            let frames = block.duration() as usize;
+                            pending_l.reserve(frames);
+                            pending_r.reserve(frames);
+                            if info.channels == 1 {
+                                for i in 0..frames {
+                                    let v = block.sample(0, i as u32) as f64 * *scale;
+                                    pending_l.push(v);
+                                    pending_r.push(v);
+                                }
+                            } else {
+                                for i in 0..frames {
+                                    let l = block.sample(0, i as u32) as f64 * *scale;
+                                    let r = block.sample(1, i as u32) as f64 * *scale;
+                                    pending_l.push(l);
+                                    pending_r.push(r);
+                                }
+                            }
+                            *decoded_frames += frames as u64;
+                            let _ = block.into_buffer();
+                        }
+                        None => {
+                            *eof = true;
+                        }
+                    }
+                }
+
+                if written < want {
+                    out_l[written..want].fill(0.0);
+                    out_r[written..want].fill(0.0);
+                }
+                Ok(written)
             }
-
-            if self.eof {
-                break;
-            }
-
-            self.decode_next_block()?;
         }
-
-        if written < want {
-            out_l[written..want].fill(0.0);
-            out_r[written..want].fill(0.0);
-        }
-        Ok(written)
     }
 
     /// Skips `frames` from the current position without allocating output buffers.
     pub fn skip_frames(&mut self, mut frames: u64) -> Result<(), MixError> {
         let mut scratch_l = vec![0.0; 2048];
         let mut scratch_r = vec![0.0; 2048];
-        while frames > 0 && !self.eof {
+        while frames > 0 {
             let chunk = (frames as usize).min(2048);
             let read = self.read_frames(&mut scratch_l[..chunk], &mut scratch_r[..chunk])?;
             if read == 0 {
                 break;
             }
             frames -= read as u64;
-        }
-        Ok(())
-    }
-
-    fn decode_next_block(&mut self) -> Result<(), MixError> {
-        self.pending_l.clear();
-        self.pending_r.clear();
-        self.pending_pos = 0;
-
-        let mut raw_buf = Vec::new();
-        match self
-            .reader
-            .blocks()
-            .read_next_or_eof(raw_buf)
-            .map_err(|e| MixError::DspProcess(format!("FLAC block decode error: {e}")))?
-        {
-            Some(block) => {
-                let frames = block.duration() as usize;
-                self.pending_l.reserve(frames);
-                self.pending_r.reserve(frames);
-                let ch = self.info.channels;
-                if ch == 1 {
-                    for i in 0..frames {
-                        let v = block.sample(0, i as u32) as f64 * self.scale;
-                        self.pending_l.push(v);
-                        self.pending_r.push(v);
-                    }
-                } else {
-                    for i in 0..frames {
-                        let l = block.sample(0, i as u32) as f64 * self.scale;
-                        let r = block.sample(1, i as u32) as f64 * self.scale;
-                        self.pending_l.push(l);
-                        self.pending_r.push(r);
-                    }
-                }
-                self.decoded_frames += frames as u64;
-                raw_buf = block.into_buffer();
-                let _ = raw_buf;
-            }
-            None => {
-                self.eof = true;
-            }
         }
         Ok(())
     }

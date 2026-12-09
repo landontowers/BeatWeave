@@ -1145,7 +1145,9 @@ test('parseNumberField rejects blank or invalid inputs and dialog filters cover 
   assert.equal(parseNumberField(' 0 '), 0);
   assert.equal(parseNumberField('-4'), -4);
 
-  assert.deepEqual(FLAC_FILTER.extensions, ['flac', 'FLAC']);
+  assert.ok(FLAC_FILTER.extensions.includes('flac') && FLAC_FILTER.extensions.includes('FLAC'));
+  assert.ok(FLAC_FILTER.extensions.includes('mp3') && FLAC_FILTER.extensions.includes('MP3'));
+  assert.ok(FLAC_FILTER.extensions.includes('wav') && FLAC_FILTER.extensions.includes('WAV'));
   assert.deepEqual(SETLIST_FILTER.extensions, ['set', 'SET']);
   assert.deepEqual(MIX_FILTER.extensions, ['mix', 'MIX']);
 

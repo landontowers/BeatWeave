@@ -514,6 +514,8 @@ export interface BundleImported {
   notes: string[];
 }
 
+export type ExportFormat = 'flac' | 'mp3';
+
 export interface DiagSummary {
   log_path: string;
   total_events: number;

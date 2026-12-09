@@ -147,8 +147,11 @@ pub async fn setlist_export(
     app: State<'_, AppState>,
     name: String,
     cue_sheet: bool,
+    format: Option<String>,
 ) -> Result<SetlistExported, String> {
     use tauri::Emitter;
+    let export_fmt =
+        mix_analysis::ExportFormat::parse(format.as_deref().unwrap_or("flac")).map_err(|e| e.to_string())?;
     let mut last = -1.0;
     let mut progress = |f: f64| {
         if f - last >= 0.002 || f >= 1.0 {
@@ -158,8 +161,13 @@ pub async fn setlist_export(
     };
     app.export_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let res = blocking(|| setlist_export_impl(&v2, &*app, name, cue_sheet, &mut progress, &app.export_cancel));
-    crate::diag::perf("setlist.export", started.elapsed().as_millis(), &format!("cue={cue_sheet} ok={}", res.is_ok()));
+    let res =
+        blocking(|| setlist_export_impl(&v2, &*app, name, export_fmt, cue_sheet, &mut progress, &app.export_cancel));
+    crate::diag::perf(
+        "setlist.export",
+        started.elapsed().as_millis(),
+        &format!("format={} cue={cue_sheet} ok={}", export_fmt.extension(), res.is_ok()),
+    );
     res
 }
 

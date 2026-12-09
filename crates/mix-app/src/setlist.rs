@@ -1030,13 +1030,14 @@ pub struct SetlistExported {
     pub warnings: Vec<String>,
 }
 
-/// Renders the open setlist, as it plays now, to `<setlist folder>/exports/<name>/<name>.flac`
-/// (24-bit), with a CUE sheet and a tracklist when `cue_sheet` is set. Rendering uses an engine
+/// Renders the open setlist, as it plays now, to `<setlist folder>/exports/<name>/<name>.<flac|mp3>`,
+/// with a CUE sheet and a tracklist when `cue_sheet` is set. Rendering uses an engine
 /// of its own, so playback carries on meanwhile. Progress goes to `progress` (0 to 1).
 pub fn setlist_export_impl(
     v2: &V2State,
     app: &dyn AppAccess,
     name: String,
+    format: mix_analysis::ExportFormat,
     cue_sheet: bool,
     progress: &mut dyn FnMut(f64),
     cancel: &std::sync::atomic::AtomicBool,
@@ -1059,12 +1060,13 @@ pub fn setlist_export_impl(
         let names: Vec<String> = snapshot.missing_tracks.iter().map(|m| m.path.clone()).collect();
         return Err(format!("these files can't be found, so the export would have silence: {}", names.join(", ")));
     }
-    let flac_name = format!("{safe}.flac");
+    let audio_name = format!("{safe}.{}", format.extension());
     engine
-        .render_to_flac(
+        .render_to_audio(
             0.0,
             None,
-            &dir.join(&flac_name),
+            &dir.join(&audio_name),
+            format,
             &mix_engine::RenderOptions::default(),
             Some(progress),
             Some(cancel),
@@ -1073,7 +1075,7 @@ pub fn setlist_export_impl(
             e if e.contains(mix_engine::RENDER_CANCELLED) => mix_engine::RENDER_CANCELLED.to_string(),
             e => format!("rendering failed: {e}"),
         })?;
-    let mut files = vec![flac_name.clone()];
+    let mut files = vec![audio_name.clone()];
 
     if cue_sheet {
         // Each song from where it comes in (the start of the transition into it).
@@ -1090,7 +1092,7 @@ pub fn setlist_export_impl(
         let txt_file = format!("{safe} tracklist.txt");
         mix_engine::export_cue_and_tracklist(
             &loaded.set.name,
-            &flac_name,
+            &audio_name,
             &tracks,
             &dir.join(&cue_file),
             &dir.join(&txt_file),
@@ -1753,9 +1755,16 @@ pub(crate) mod tests {
         }
         let view = setlist_open_impl(&v2, &lib, dir.join("t.set").to_string_lossy().into_owned()).unwrap();
         let mut last = 0.0;
-        let done =
-            setlist_export_impl(&v2, &lib, "My set: take 1".into(), true, &mut |f| last = f, &Default::default())
-                .unwrap();
+        let done = setlist_export_impl(
+            &v2,
+            &lib,
+            "My set: take 1".into(),
+            mix_analysis::ExportFormat::Flac,
+            true,
+            &mut |f| last = f,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(last, 1.0);
         let out = dir.join("exports").join("My set_ take 1");
         assert_eq!(PathBuf::from(&done.dir), out);

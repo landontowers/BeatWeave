@@ -50,7 +50,8 @@ pub fn format_hms_timestamp(sec: f64) -> String {
 pub fn format_cue_tracks(title: &str, audio_filename: &str, tracks: &[CueTrack]) -> String {
     let mut out = String::new();
     out.push_str(&format!("TITLE \"{}\"\n", clean_cue_quoted(title)));
-    out.push_str(&format!("FILE \"{}\" WAVE\n", clean_cue_quoted(audio_filename)));
+    let cue_type = if audio_filename.to_ascii_lowercase().ends_with(".mp3") { "MP3" } else { "WAVE" };
+    out.push_str(&format!("FILE \"{}\" {cue_type}\n", clean_cue_quoted(audio_filename)));
 
     for (idx, m) in tracks.iter().enumerate() {
         let track_num = idx + 1;

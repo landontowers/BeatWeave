@@ -12,6 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 claxon.workspace = true
 libflac-sys.workspace = true
+symphonia.workspace = true
+mp3lame-encoder.workspace = true
 stratum-dsp.workspace = true
 blake3.workspace = true
 
