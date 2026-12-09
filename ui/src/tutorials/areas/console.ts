@@ -341,6 +341,28 @@ export const consoleTutorials = {
     how: 'Drag the slider or click a preset. 1/4 means a quarter of a beat.',
     terms: ['beat'],
   },
+  'console.keyshift-amount': {
+    title: 'Keyshift amount',
+    what: 'How many semitones the buttons below shift a song.',
+    how: 'Click a preset, use − and +, or type a number from -12 to 12.',
+    terms: ['semitone'],
+  },
+  'console.keyshift-apply': {
+    title: 'Apply a keyshift',
+    what: 'Puts the amount on the selected song.',
+    how: 'Whole song shifts all of it. At playhead adds a point there. Reset removes its keyshift.',
+  },
+  'console.keyshift-snap': {
+    title: 'Keyshift snap',
+    what: 'What the points you draw or drag land on.',
+    how: 'Semitone for key changes, ½ step for half steps, Fine to tune by the cent.',
+    terms: ['semitone'],
+  },
+  'console.keyshift-motion': {
+    title: 'Glide or jump',
+    what: 'How pitch moves from one keyshift point to the next.',
+    how: 'Glide slides there. Jump holds the key, then changes at the next point. Sets the selected song and what you draw.',
+  },
   'console.fx-deselect': {
     title: 'Deselect effect',
     what: 'Unpicks the effect, so clicks select and move songs again.',

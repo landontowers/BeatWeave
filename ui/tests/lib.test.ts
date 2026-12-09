@@ -1373,3 +1373,38 @@ test('buildLibraryPathIndex resolves main and stem paths in O(1)', () => {
   });
   assert.equal(stemLabel.displayName, 'Track (Vocals) - Artist');
 });
+
+test('keyshift snaps to the chosen step, formats as semitones, and finds songs to make jump', async () => {
+  const { formatSemitones, snapSemitones, songKeyshiftMotion, songsToJump } = await import('../src/lib/keyshift.ts');
+  assert.equal(snapSemitones(2.3, 1), 2);
+  assert.equal(snapSemitones(2.3, 0.5), 2.5);
+  assert.equal(snapSemitones(2.337, 0), 2.34);
+  assert.equal(snapSemitones(-0.2, 1), 0);
+  assert.equal(snapSemitones(40, 1), 12);
+  assert.equal(formatSemitones(2), '+2 st');
+  assert.equal(formatSemitones(-1.5), '-1.5 st');
+  assert.equal(formatSemitones(0), '0 st');
+
+  const kf = (beat: number, value: number, song: number, curve: unknown = 'Linear') => ({
+    time: { beat, sample: beat * 1000 },
+    value,
+    curve,
+    origin: { node_id: 0, byte_start: 0, byte_end: 0, template_call_id: null, stmt_id: 0, song },
+  });
+  const mix = (keyframes: unknown[]) =>
+    ({
+      automations: [
+        { target: { DeckInsertFx: { deck: 'A', fx_id: 'pitch', param: 'shift' } }, default_value: 0, keyframes },
+        { target: { DeckFader: { deck: 'A' } }, default_value: 1, keyframes: [kf(0, 1, 1), kf(4, 0, 1)] },
+      ],
+    }) as never;
+  const jumping = mix([kf(0, 2, 1, 'Step'), kf(8, 0, 1)]);
+  assert.equal(songKeyshiftMotion(jumping, 1), 'jump');
+  assert.equal(songKeyshiftMotion(jumping, 2), null);
+  // A point added to song 1 glides into it: song 1 must be made to jump; song 2 is untouched.
+  const drawn = mix([kf(0, 2, 1, 'Step'), kf(8, 0, 1), kf(12, 3, 1), kf(40, 1, 2), kf(48, 0, 2)]);
+  assert.equal(songKeyshiftMotion(drawn, 1), 'glide');
+  const before = mix([kf(0, 2, 1, 'Step'), kf(8, 0, 1), kf(40, 1, 2), kf(48, 0, 2)]);
+  assert.deepEqual(songsToJump(before, drawn), [1]);
+  assert.deepEqual(songsToJump(drawn, drawn), []);
+});

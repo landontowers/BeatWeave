@@ -237,7 +237,13 @@ export interface AstPatchPayload {
     | 'SetSegmentCurve'
     | 'ExtendFromPoint'
     | 'DeleteStatements'
-    | 'UnrollTemplate';
+    | 'UnrollTemplate'
+    | 'SetSongKeyshiftMotion'
+    | 'SetSongKeyshift';
+  /** The song placement (`SetSongKeyshiftMotion`, `SetSongKeyshift`). */
+  song?: number;
+  jump?: boolean;
+  semitones?: number;
   byte_start?: number;
   byte_end?: number;
   origin?: AstOrigin;
