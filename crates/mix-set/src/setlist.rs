@@ -25,6 +25,7 @@ use std::collections::HashMap;
 
 use crate::SetError;
 use crate::text::{self, fmt_beats, quote};
+use crate::track_edit::TrackEdit;
 
 /// Output settings a setlist header may hold, passed to the v1 `set { }` block.
 pub const OUTPUT_KEYS: &[&str] = &["sample_rate", "target_lufs", "true_peak_ceiling"];
@@ -53,6 +54,8 @@ pub struct SetEntry {
     pub bpm: Option<f64>,
     /// The joint into the next song.
     pub out: JointChoice,
+    /// What this setlist does to the song (its track edit): written after it as `track` items.
+    pub edit: TrackEdit,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -120,7 +123,15 @@ impl Setlist {
                         file,
                         bpm: text::want_number(src, &props, "bpm")?,
                         out: JointChoice::Resolve,
+                        edit: TrackEdit::default(),
                     });
+                }
+                "track" => {
+                    let last = set
+                        .entries
+                        .last_mut()
+                        .ok_or_else(|| SetError::at(src, item.at, "`track` must follow a `song`".into()))?;
+                    last.edit.read_item(src, &item)?;
                 }
                 "then" => {
                     let choice = match item.args.first().map(|t| &t.kind) {
@@ -184,6 +195,7 @@ impl Setlist {
                 out.push_str(&format!("  bpm = {bpm:.3}"));
             }
             out.push_str(" }\n");
+            out.push_str(&e.edit.to_text());
             if i + 1 < self.entries.len() {
                 match &e.out {
                     JointChoice::Resolve => {}
@@ -226,7 +238,14 @@ impl Setlist {
     /// Adds a song at `index` (the end if past it) and returns its uid.
     pub fn insert(&mut self, index: usize, hash: &str, file: &str) -> u64 {
         let uid = self.next_uid();
-        let entry = SetEntry { uid, hash: hash.into(), file: file.into(), bpm: None, out: JointChoice::Resolve };
+        let entry = SetEntry {
+            uid,
+            hash: hash.into(),
+            file: file.into(),
+            bpm: None,
+            out: JointChoice::Resolve,
+            edit: TrackEdit::default(),
+        };
         self.edit(|entries| entries.insert(index.min(entries.len()), entry));
         uid
     }
@@ -247,6 +266,8 @@ impl Setlist {
         self.entries[i].file = file.into();
         self.entries[i].bpm = None;
         self.entries[i].out = JointChoice::Resolve;
+        // The edit was made on the old song's grid.
+        self.entries[i].edit = TrackEdit::default();
         if i > 0 {
             self.entries[i - 1].out = JointChoice::Resolve;
         }
@@ -349,6 +370,47 @@ mod tests {
     }
 
     #[test]
+    fn a_songs_track_edit_is_written_after_it_and_read_back() {
+        let src = r#"setlist "t" { }
+song "a.flac" { uid = 1  hash = "a" }
+track {
+  gain_trim = -2.00
+  ramp lpf.mix from 0% at 96b to 60% at 112b
+}
+track clip "Acapella.flac" {
+  hash = "m1"
+  bpm = 128.000
+  downbeat = 0.2000s
+  start = 64b
+  cue_in = 32b
+  duration = 16b
+  ramp fader from 0% at 64b to 100% at 68b
+}
+then auto
+song "b.flac" { uid = 2  hash = "b" }
+"#;
+        let set = Setlist::parse(src).unwrap();
+        let e = &set.entries[0].edit;
+        assert_eq!(e.prop("gain_trim"), Some("-2.00"));
+        assert_eq!(e.effects.len(), 1);
+        assert_eq!((e.clips.len(), e.clips[0].start, e.clips[0].effects.len()), (1, 64.0, 1));
+        assert_eq!(set.entries[0].out, JointChoice::Auto);
+        assert!(set.entries[1].edit.is_empty());
+        let text = set.to_text();
+        assert!(text.contains("song \"a.flac\" { uid = 1  hash = \"a\" }\ntrack {\n  gain_trim = -2.00\n"), "{text}");
+        assert!(text.contains("}\ntrack clip \"Acapella.flac\" {\n"), "{text}");
+        assert_eq!(Setlist::parse(&text).unwrap(), set);
+
+        // Only a `play` setting a song has may be set; replacing the song drops its edit.
+        let bad = src.replace("gain_trim = -2.00", "duration = 8b");
+        assert!(Setlist::parse(&bad).unwrap_err().to_string().contains("can't set `duration`"));
+        assert!(Setlist::parse("track { }").is_err());
+        let mut replaced = set.clone();
+        replaced.replace(1, "c", "c.flac").unwrap();
+        assert!(replaced.entries[0].edit.is_empty());
+    }
+
+    #[test]
     fn moving_a_transition_takes_its_songs_and_forgets_only_broken_joints() {
         let mut set = five();
         // a b c d e: move b→c (songs 2 and 3) to the end.
@@ -403,6 +465,7 @@ mod tests {
                         1 => JointChoice::Auto,
                         _ => JointChoice::Transition(format!("tr_{tr_id}")),
                     },
+                    edit: TrackEdit::default(),
                 },
             )
         }

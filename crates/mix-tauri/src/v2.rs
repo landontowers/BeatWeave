@@ -10,8 +10,9 @@ use mix_app::{
         AppAccess, ChainEdit, Playing, RendersFolded, SetlistExported, SetlistImported, TransitionSaved,
         chain_edit_impl, chain_new_impl, setlist_current_impl, setlist_edit_impl, setlist_export_impl,
         setlist_fold_renders_impl, setlist_import_impl, setlist_new_impl, setlist_open_impl, setlist_preview_impl,
-        setlist_redo_impl, setlist_undo_impl, transition_cancel_impl, transition_delete_impl, transition_edit_impl,
-        transition_rename_impl, transition_resize_impl, transition_save_impl, transition_set_default_impl,
+        setlist_redo_impl, setlist_undo_impl, track_edit_impl, track_save_impl, transition_cancel_impl,
+        transition_delete_impl, transition_edit_impl, transition_rename_impl, transition_resize_impl,
+        transition_save_impl, transition_set_default_impl,
     },
 };
 use mix_library::LibraryEntry;
@@ -280,10 +281,8 @@ pub fn open_external_url(url: String) -> Result<(), String> {
         #[cfg(not(target_os = "macos"))]
         let cmd = "xdg-open";
 
-        let mut child = std::process::Command::new(cmd)
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("couldn't open browser: {e}"))?;
+        let mut child =
+            std::process::Command::new(cmd).arg(&url).spawn().map_err(|e| format!("couldn't open browser: {e}"))?;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -381,6 +380,20 @@ pub async fn transition_save(
     variant_name: Option<String>,
 ) -> Result<TransitionSaved, String> {
     blocking(|| transition_save_impl(&v2, &*app, variant_name))
+}
+
+/// Opens the track of song `uid`, with the transitions either side of it, in a working mix and
+/// returns its path, for the timeline to open.
+#[tauri::command]
+pub async fn track_edit(v2: State<'_, V2State>, app: State<'_, AppState>, uid: u64) -> Result<String, String> {
+    blocking(|| track_edit_impl(&v2, &*app, uid))
+}
+
+/// Saves the track open in the editor into its setlist (and the transitions either side, when
+/// they changed).
+#[tauri::command]
+pub async fn track_save(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<TransitionSaved, String> {
+    blocking(|| track_save_impl(&v2, &*app))
 }
 
 /// The transition editor's working mix `script` with the transition made `length` beats long:

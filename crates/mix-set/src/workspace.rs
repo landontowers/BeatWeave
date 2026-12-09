@@ -322,17 +322,38 @@ type TakenClips = (String, Vec<Clip>, Vec<(String, PathBuf)>);
 /// The working file's clips (whatever plays on a deck other than A and B), and the file
 /// without them.
 fn take_clips(src: &str, files: &ClipFiles) -> Result<TakenClips, SetError> {
+    // `t = 0` is where B comes in.
+    let zero = |mix: &mix_types::CompiledMix, _: &TrackPlacement| {
+        let zero =
+            mix.placements.iter().filter(|p| p.deck == "B").map(|p| p.set_start_beat).fold(f64::INFINITY, f64::min);
+        if zero.is_finite() {
+            Ok(zero)
+        } else {
+            Err(SetError::Invalid("the song coming in must stay on deck B".into()))
+        }
+    };
+    let (rest, clips, paths) = take_clips_by(src, files, &zero)?;
+    Ok((rest, clips.into_iter().map(|(c, _)| c).collect(), paths))
+}
+
+/// The working file without its clips, each clip with the placement it was read from, and each
+/// clip's fingerprint with the file it plays from.
+pub(crate) type PlacedClips = (String, Vec<(Clip, TrackPlacement)>, Vec<(String, PathBuf)>);
+
+/// The working file's clips (whatever plays on a deck other than A and B), each with the
+/// placement it was, and the file without them. `zero` gives the mix beat each clip is timed
+/// from (`t = 0`).
+pub(crate) fn take_clips_by(
+    src: &str,
+    files: &ClipFiles,
+    zero: &dyn Fn(&mix_types::CompiledMix, &TrackPlacement) -> Result<f64, SetError>,
+) -> Result<PlacedClips, SetError> {
     let dsl = |e| SetError::from_dsl(src, 0, e);
     let ast = parse_script(src).map_err(dsl)?;
     let mix = compile_script(&ast, &HashMap::new()).map_err(dsl)?;
     let placed: Vec<&TrackPlacement> = mix.placements.iter().filter(|p| p.deck != "A" && p.deck != "B").collect();
     if placed.is_empty() {
         return Ok((src.to_string(), Vec::new(), Vec::new()));
-    }
-    // `t = 0` is where B comes in.
-    let zero = mix.placements.iter().filter(|p| p.deck == "B").map(|p| p.set_start_beat).fold(f64::INFINITY, f64::min);
-    if !zero.is_finite() {
-        return Err(SetError::Invalid("the song coming in must stay on deck B".into()));
     }
     let mut clips = Vec::new();
     let mut paths = Vec::new();
@@ -372,7 +393,8 @@ fn take_clips(src: &str, files: &ClipFiles) -> Result<TakenClips, SetError> {
             .ok_or_else(|| SetError::Invalid(format!("the clip {file} has no `bpm` in its track declaration")))?;
         paths.push((hash.clone(), path));
         let downbeat = num("downbeat").unwrap_or(0.0);
-        clips.push(clip_from_placement(src, &mix, p, zero, file, hash, bpm, downbeat)?);
+        let zero = zero(&mix, p)?;
+        clips.push((clip_from_placement(src, &mix, p, zero, file, hash, bpm, downbeat)?, p.clone()));
     }
     let rest = delete_statements(src, &stmt_ids).map_err(dsl)?;
     Ok((rest, clips, paths))
@@ -541,7 +563,18 @@ pub fn read_workspace(
         let info = songs.song(hash).ok_or("not in the library")?;
         Ok(FoundSong { hash: hash.to_string(), info })
     };
-    let imported = import_with_clips(&rest, "", &mut find, clips)?;
+    let mut imported =
+        import_with_clips(&rest, "", &mut find, clips.into_iter().map(|c| (0, c)).collect(), &|_, _| false)?;
+    // A transition keeps only what lies in it: what the songs do elsewhere is a track edit, made
+    // in the track editor.
+    for e in &mut imported.setlist.entries {
+        for fx in std::mem::take(&mut e.edit.effects) {
+            imported.notes.push(format!(
+                "{}: effect outside the transition not kept (edit the track to change the song's body): `{fx}`",
+                e.file
+            ));
+        }
+    }
     let n = imported.setlist.entries.len();
     if n != 2 || imported.transitions.len() != 1 {
         return Err(SetError::Invalid(format!(
@@ -598,7 +631,7 @@ pub fn read_workspace(
 /// writes a stem lane's `fader`, or the `vocals` alias) back into stem lanes, so the lanes
 /// survive the editor: read as plain effects, they would lose their place in the stem rows.
 /// Lanes keep the order `original` had them in; new ones follow.
-fn take_stem_lanes(t: &mut Transition, original: &Transition) {
+pub(crate) fn take_stem_lanes(t: &mut Transition, original: &Transition) {
     let mut lanes: Vec<Lane> = Vec::new();
     for side in [Side::From, Side::To] {
         let effects = if side == Side::From { &mut t.from_effects } else { &mut t.to_effects };

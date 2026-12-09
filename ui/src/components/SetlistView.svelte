@@ -1057,6 +1057,18 @@
                 <button
                   type="button"
                   class="ctl"
+                  aria-label={`Edit the track of ${song.title}`}
+                  aria-disabled={live || setlistStore.busy !== null || !song.found}
+                  title={live
+                    ? 'Stop the set to edit a track'
+                    : 'Edit this song in the timeline, with the transitions either side (its effects are kept in this setlist)'}
+                  onclick={() => {
+                    if (!live && setlistStore.busy === null && song.found) void setlistStore.editTrack(song.uid);
+                  }}>✎</button
+                >
+                <button
+                  type="button"
+                  class="ctl"
                   aria-pressed={replacing(song)}
                   aria-label={`Swap ${song.title} for another song`} use:tutorial={'setlist.song-swap'}
                   aria-disabled={songZone(i) !== 'future'}

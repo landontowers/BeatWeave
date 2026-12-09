@@ -102,6 +102,53 @@ pub struct Clip {
     pub effects: Vec<EffectStmt>,
 }
 
+impl Clip {
+    /// Reads a clip from `item`'s block (`clip "file" { ... }`, or `track clip "file" { ... }`).
+    pub(crate) fn parse(src: &str, item: &text::Item, file: String) -> Result<Clip, SetError> {
+        let body = item.body.ok_or_else(|| SetError::at(src, item.at, "`clip` needs a `{ }` block".into()))?;
+        let (props, effects) = text::props_and_effects(src, body)?;
+        let need =
+            |key: &str, v: Option<f64>| v.ok_or_else(|| SetError::at(src, item.at, format!("`clip` needs `{key}`")));
+        let mut kept = Vec::new();
+        for a in &props {
+            if CLIP_PROPS.contains(&a.key.as_str()) {
+                kept.push((a.key.clone(), text::lane_value_text(src, body, a).to_string()));
+            }
+        }
+        Ok(Clip {
+            hash: text::want_string(src, &props, "hash")?
+                .ok_or_else(|| SetError::at(src, item.at, "`clip` needs `hash = \"...\"`".into()))?,
+            file,
+            bpm: need("bpm", text::want_number(src, &props, "bpm")?)?,
+            downbeat_sec: text::want_seconds(src, &props, "downbeat")?.unwrap_or(0.0),
+            start: need("start", text::want_beats(src, &props, "start")?)?,
+            cue: text::want_beats(src, &props, "cue_in")?.unwrap_or(0.0),
+            duration: need("duration", text::want_beats(src, &props, "duration")?)?,
+            props: kept,
+            effects,
+        })
+    }
+
+    /// `"file" { ... }`: the clip as written after `clip`.
+    pub(crate) fn body_text(&self) -> String {
+        let mut out = format!("{} {{\n", quote(&self.file));
+        out.push_str(&format!("  hash = {}\n", quote(&self.hash)));
+        out.push_str(&format!("  bpm = {:.3}\n", self.bpm));
+        out.push_str(&format!("  downbeat = {:.4}s\n", self.downbeat_sec));
+        out.push_str(&format!("  start = {}\n", fmt_beats(self.start)));
+        out.push_str(&format!("  cue_in = {}\n", fmt_beats(self.cue)));
+        out.push_str(&format!("  duration = {}\n", fmt_beats(self.duration)));
+        for (k, v) in &self.props {
+            out.push_str(&format!("  {k} = {v}\n"));
+        }
+        for e in &self.effects {
+            out.push_str(&format!("  {e}\n"));
+        }
+        out.push_str("}\n");
+        out
+    }
+}
+
 /// The `play` settings a clip keeps.
 pub(crate) const CLIP_PROPS: [&str; 4] = ["pitch_mode", "sync_mode", "gain_trim", "target_bpm"];
 
@@ -252,30 +299,7 @@ impl Transition {
                 }
                 "clip" => {
                     let file = text::string_arg(src, &item, 0)?;
-                    let body =
-                        item.body.ok_or_else(|| SetError::at(src, item.at, "`clip` needs a `{ }` block".into()))?;
-                    let (props, effects) = text::props_and_effects(src, body)?;
-                    let need = |key: &str, v: Option<f64>| {
-                        v.ok_or_else(|| SetError::at(src, item.at, format!("`clip` needs `{key}`")))
-                    };
-                    let mut kept = Vec::new();
-                    for a in &props {
-                        if CLIP_PROPS.contains(&a.key.as_str()) {
-                            kept.push((a.key.clone(), text::lane_value_text(src, body, a).to_string()));
-                        }
-                    }
-                    clips.push(Clip {
-                        hash: text::want_string(src, &props, "hash")?
-                            .ok_or_else(|| SetError::at(src, item.at, "`clip` needs `hash = \"...\"`".into()))?,
-                        file,
-                        bpm: need("bpm", text::want_number(src, &props, "bpm")?)?,
-                        downbeat_sec: text::want_seconds(src, &props, "downbeat")?.unwrap_or(0.0),
-                        start: need("start", text::want_beats(src, &props, "start")?)?,
-                        cue: text::want_beats(src, &props, "cue_in")?.unwrap_or(0.0),
-                        duration: need("duration", text::want_beats(src, &props, "duration")?)?,
-                        props: kept,
-                        effects,
-                    });
+                    clips.push(Clip::parse(src, &item, file)?);
                 }
                 other => return Err(SetError::at(src, item.at, format!("unknown item `{other}` in a transition"))),
             }
@@ -370,20 +394,7 @@ impl Transition {
             out.push_str("}\n");
         }
         for c in &self.clips {
-            out.push_str(&format!("\nclip {} {{\n", quote(&c.file)));
-            out.push_str(&format!("  hash = {}\n", quote(&c.hash)));
-            out.push_str(&format!("  bpm = {:.3}\n", c.bpm));
-            out.push_str(&format!("  downbeat = {:.4}s\n", c.downbeat_sec));
-            out.push_str(&format!("  start = {}\n", fmt_beats(c.start)));
-            out.push_str(&format!("  cue_in = {}\n", fmt_beats(c.cue)));
-            out.push_str(&format!("  duration = {}\n", fmt_beats(c.duration)));
-            for (k, v) in &c.props {
-                out.push_str(&format!("  {k} = {v}\n"));
-            }
-            for e in &c.effects {
-                out.push_str(&format!("  {e}\n"));
-            }
-            out.push_str("}\n");
+            out.push_str(&format!("\nclip {}", c.body_text()));
         }
         out
     }

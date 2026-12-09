@@ -1683,6 +1683,8 @@ fn main() {
             v2::transition_edit,
             v2::transition_save,
             v2::transition_cancel,
+            v2::track_edit,
+            v2::track_save,
             v2::reveal_path,
             v2::open_external_url,
             v2::setlist_export,

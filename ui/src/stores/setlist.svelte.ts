@@ -448,13 +448,27 @@ class SetlistStore {
   /** The index of the joint open in the editor, in the setlist shown. */
   get editingJoint(): number | null {
     const e = this.setlist?.editing;
-    if (!e) return null;
+    if (!e || e.kind === 'track') return null;
     const j = this.setlist!.joints.findIndex((x) => x.from_uid === e.from_uid && x.to_uid === e.to_uid);
     return j >= 0 ? j : null;
   }
 
-  /** Whether there is a transition after the one being edited. */
+  /** The song whose track is open in the editor (rather than a transition), if any. */
+  get editingTrackUid(): number | null {
+    return this.setlist?.editing?.track_uid ?? null;
+  }
+
+  /** The song after the one whose track is open, if any. */
+  private get nextTrackUid(): number | null {
+    const uid = this.editingTrackUid;
+    const songs = this.setlist?.songs ?? [];
+    const i = songs.findIndex((s) => s.uid === uid);
+    return uid !== null && i >= 0 && i + 1 < songs.length ? songs[i + 1].uid : null;
+  }
+
+  /** Whether there is a transition (or, editing a track, a song) after the one being edited. */
   get hasNextTransition(): boolean {
+    if (this.editingTrackUid !== null) return this.nextTrackUid !== null;
     const j = this.editingJoint;
     return j !== null && j + 1 < (this.setlist?.joints.length ?? 0);
   }
@@ -487,9 +501,10 @@ class SetlistStore {
    */
   private async settleOpenTransition(): Promise<boolean> {
     if (!this.transitionDirty) return true;
-    const name = this.openedTransition?.name || 'The open transition';
+    const track = this.editingTrackUid !== null;
+    const name = this.openedTransition?.name || (track ? 'The open track' : 'The open transition');
     const answer = await message(`${name} has changes that are not saved.`, {
-      title: 'Save the transition?',
+      title: track ? 'Save the track?' : 'Save the transition?',
       kind: 'warning',
       buttons: { yes: 'Save', no: 'Don’t Save', cancel: 'Cancel' },
     });
@@ -529,11 +544,38 @@ class SetlistStore {
   }
 
   /**
+   * Opens song `uid`'s track in the timeline editor: the whole song, with the end of the song
+   * before it and the start of the song after it, so both its transitions can be edited too.
+   */
+  async editTrack(uid: number) {
+    if (this.editingTrackUid === uid) {
+      await this.show('transition');
+      return;
+    }
+    if (!(await this.settleOpenTransition())) return;
+    const path = await this.run('Opening track', () => backendIpc.trackEdit(uid));
+    if (!path) return;
+    await this.refresh();
+    if (transportStore.isPlaying || transportStore.isPaused) await transportStore.stop();
+    await projectStore.openProject(path);
+    const snap = projectStore.snapshot;
+    this.openedTransition =
+      snap?.script_path === path
+        ? { name: this.setlist?.editing?.name ?? '', workspace: path, script: snap.script_text }
+        : null;
+    this.editorHistory = null;
+    this.notes = [];
+    this.setView('transition');
+  }
+
+  /**
    * The transition being edited, from the timeline: its signed length in beats (how long decks
    * A and B overlap; negative for a gap, A stopping before B comes in), and its reach in
    * timeline beats (the overlap or gap, and its clips on the other decks).
    */
   private get shape(): { length: number; start: number; end: number } | null {
+    // A track's working mix has three songs: no one overlap to measure.
+    if (this.editingTrackUid !== null) return null;
     const placements = projectStore.snapshot?.compiled.placements ?? [];
     const a = placements.filter((p) => p.deck === 'A');
     const b = placements.filter((p) => p.deck === 'B');
@@ -623,13 +665,16 @@ class SetlistStore {
 
   private async save(variantName: string | null) {
     const wasPlayingIt = this.editingInTimeline;
-    const saved = await this.run('Saving transition', () => backendIpc.transitionSave(variantName));
+    const track = this.editingTrackUid !== null;
+    const saved = track
+      ? await this.run('Saving track', () => backendIpc.trackSave())
+      : await this.run('Saving transition', () => backendIpc.transitionSave(variantName));
     if (!saved) return undefined;
     this.openedTransition = null;
     await this.stopTransition(wasPlayingIt);
     this.setlist = saved.view;
     this.notes = saved.notes;
-    this.notesTitle = 'Transition saved. Notes:';
+    this.notesTitle = track ? 'Track saved. Notes:' : 'Transition saved. Notes:';
     return saved;
   }
 
@@ -642,7 +687,22 @@ class SetlistStore {
   /** Saves, then opens the next transition in the setlist (looping it if this one was playing). */
   async saveAndNext(variantName: string | null = null) {
     const joint = this.editingJoint;
+    const nextTrack = this.nextTrackUid;
     const wasPlaying = this.editingInTimeline && transportStore.isPlaying;
+    if (this.editingTrackUid !== null) {
+      const saved = await this.save(null);
+      if (!saved) return;
+      const notes = this.notes;
+      if (nextTrack === null || !saved.view.songs.some((s) => s.uid === nextTrack)) {
+        this.restoreLoop();
+        this.setView('setlist');
+        return;
+      }
+      await this.editTrack(nextTrack);
+      if (notes.length > 0) this.notes = notes;
+      if (wasPlaying && this.editingInTimeline) await transportStore.play();
+      return;
+    }
     const saved = await this.save(variantName);
     if (!saved || joint === null) return;
     const next = joint + 1;
@@ -660,7 +720,7 @@ class SetlistStore {
   async discardTransition() {
     if (this.transitionDirty) {
       const answer = await message('Its changes since it was opened are lost.', {
-        title: 'Close the transition without saving?',
+        title: this.editingTrackUid !== null ? 'Close the track without saving?' : 'Close the transition without saving?',
         kind: 'warning',
         buttons: { ok: 'Close Without Saving', cancel: 'Keep Editing' },
       });

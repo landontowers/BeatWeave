@@ -52,14 +52,27 @@
 </script>
 
 {#if setlistStore.editingInTimeline && editing}
-  <div class="bar editing" role="region" aria-label="Transition being edited" use:tutorial={'editor.bar'}>
-    <span class="tag">Transition</span>
-    <span class="what">
-      <strong>{songTitle(editing.from_uid)}</strong> → <strong>{songTitle(editing.to_uid)}</strong>
-      <span class="muted">
-        {editing.kind === 'saved' ? `· ${editing.name}` : '· auto transition: saving makes it a saved one'}
+  <div
+    class="bar editing"
+    role="region"
+    aria-label={editing.track_uid !== null ? 'Track being edited' : 'Transition being edited'}
+    use:tutorial={'editor.bar'}
+  >
+    {#if editing.track_uid !== null}
+      <span class="tag">Track</span>
+      <span class="what">
+        <strong>{songTitle(editing.track_uid)}</strong>
+        <span class="muted">· with the transitions either side, saved in this setlist</span>
       </span>
-    </span>
+    {:else}
+      <span class="tag">Transition</span>
+      <span class="what">
+        <strong>{songTitle(editing.from_uid)}</strong> → <strong>{songTitle(editing.to_uid)}</strong>
+        <span class="muted">
+          {editing.kind === 'saved' ? `· ${editing.name}` : '· auto transition: saving makes it a saved one'}
+        </span>
+      </span>
+    {/if}
     {#if lengthBars !== null}
       <span class="length" role="group" aria-label="Transition length" use:tutorial={'editor.length'}>
         <span class="muted">Length</span>
@@ -107,6 +120,14 @@
         </select>
       </span>
     {/if}
+    {#if editing.track_uid !== null}
+      <span
+        class="hint"
+        title="Effects and clips on the song are saved with it in this setlist. Ones inside a transition are saved with that transition, which every setlist using it shares."
+      >
+        Song effects stay with this setlist; transition effects go to the transition.
+      </span>
+    {:else}
     <span
       class="hint"
       use:tutorial={'editor.extra-decks'}
@@ -114,6 +135,7 @@
     >
       Overlap loops (drag the ruler for part of it). Extra audio: + Add Deck, then deck C or D.
     </span>
+    {/if}
     <span class="spacer"></span>
     {#if variantOpen}
       <input
@@ -145,9 +167,11 @@
         type="button"
         class="ui-btn primary"
         disabled={Boolean(setlistStore.busy)}
-        title={editing.kind === 'saved'
-          ? 'Save over this transition, in every setlist that uses it'
-          : 'Save as a new transition in the library'}
+        title={editing.track_uid !== null
+          ? 'Save the track in this setlist, and either transition if it changed'
+          : editing.kind === 'saved'
+            ? 'Save over this transition, in every setlist that uses it'
+            : 'Save as a new transition in the library'}
         onclick={() => void setlistStore.saveTransition(null)} use:tutorial={'editor.save'}>Save</button
       >
       {#if setlistStore.hasNextTransition}
@@ -155,7 +179,10 @@
           type="button"
           class="ui-btn primary"
           disabled={Boolean(setlistStore.busy)}
-          title="Save, then edit the next transition in the setlist (it keeps looping if this one was playing)" use:tutorial={'editor.save-next'}
+          title={editing.track_uid !== null
+            ? 'Save, then edit the next track in the setlist'
+            : 'Save, then edit the next transition in the setlist (it keeps looping if this one was playing)'}
+          use:tutorial={'editor.save-next'}
           onclick={() => void setlistStore.saveAndNext()}>Save &amp; next →</button
         >
       {/if}

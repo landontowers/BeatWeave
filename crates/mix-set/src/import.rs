@@ -7,8 +7,9 @@
 //! an overlap move onto that transition, timed from its start; a negative overlap is a gap (the
 //! outgoing song stops before the next comes in). Files made with Combine into file
 //! (`combined/combined_….flac`) are not songs of the set: each becomes a clip of the transition
-//! it plays in. Whatever has no v2 home (effects in song bodies, loops, three songs at once,
-//! effects outside every song) is listed in the notes, never dropped silently.
+//! it plays in. Effects in a song's body, and its own `play` settings, become its track edit in
+//! the setlist. Whatever has no v2 home (loops, three songs at once, effects outside every song)
+//! is listed in the notes, never dropped silently.
 
 use std::collections::HashMap;
 
@@ -187,16 +188,19 @@ pub type FindSong<'a> = dyn FnMut(&str, Option<&str>) -> Result<FoundSong, Strin
 /// Converts a v1 script. `find` looks up each track by the path the script declares (relative
 /// paths as written) and the `hash` it declares, if any.
 pub fn import_mix(src: &str, name: &str, find: &mut FindSong) -> Result<Imported, SetError> {
-    import_with_clips(src, name, find, Vec::new())
+    import_with_clips(src, name, find, Vec::new(), &|_, _| false)
 }
 
-/// [`import_mix`], with `given` clips (timed from where the second song comes in) put in the
-/// first transition before its effects are gathered, so effects over them are kept.
+/// [`import_mix`], with `given` clips put in the transitions before their effects are gathered,
+/// so effects over them are kept: `(joint, clip)`, the clip timed from where that joint's second
+/// song comes in. Song `i`'s effect `e` (on the song's grid) for which `in_body(i, e)` holds goes
+/// to its track edit even when it lies inside a transition.
 pub(crate) fn import_with_clips(
     src: &str,
     name: &str,
     find: &mut FindSong,
-    given: Vec<Clip>,
+    given: Vec<(usize, Clip)>,
+    in_body: &dyn Fn(usize, &mix_types::EffectStmt) -> bool,
 ) -> Result<Imported, SetError> {
     let ast = parse_script(src).map_err(|e| SetError::from_dsl(src, 0, e))?;
     let mix = compile_script(&ast, &HashMap::new()).map_err(|e| SetError::from_dsl(src, 0, e))?;
@@ -355,9 +359,12 @@ pub(crate) fn import_with_clips(
         });
     }
 
-    // Clips the caller found (the transition editor's decks C and D) go to the first joint.
-    if let Some(t) = transitions.first_mut() {
-        t.clips = given;
+    // Clips the caller found (the editor's decks C and on) go to the joints it says.
+    for (j, c) in given {
+        match transitions.get_mut(j) {
+            Some(t) => t.clips.push(c),
+            None => notes.push(format!("{}: not imported (there is no transition {} to put it in)", c.file, j + 1)),
+        }
     }
     // Each rendered file goes to the transition it plays in (or nearest to).
     for p in clip_parts {
@@ -390,7 +397,8 @@ pub(crate) fn import_with_clips(
         transitions[j].clips.push(clip_from_placement(src, &mix, p, zero, file, song.hash, bpm, downbeat)?);
     }
 
-    // Each song's effects go to the transition they lie in.
+    // Each song's effects go to the transition they lie in, or else to its track edit.
+    let mut body_effects: Vec<Vec<mix_types::EffectStmt>> = vec![Vec::new(); n];
     for (i, s) in songs.iter().enumerate() {
         let ids: Vec<u64> = s.parts.iter().map(|p| p.id).collect();
         let mut effects = Vec::new();
@@ -417,17 +425,16 @@ pub(crate) fn import_with_clips(
             };
             let incoming = i.checked_sub(1).filter(|&j| inside(transitions[j].entry, &transitions[j]));
             let outgoing = (i + 1 < n).then_some(i).filter(|&j| inside(transitions[j].exit, &transitions[j]));
-            if let Some(j) = incoming {
+            if in_body(i, &e) {
+                body_effects[i].push(e);
+            } else if let Some(j) = incoming {
                 let shifted = e.shift(-transitions[j].entry);
                 transitions[j].to_effects.push(shifted);
             } else if let Some(j) = outgoing {
                 let shifted = e.shift(-transitions[j].exit);
                 transitions[j].from_effects.push(shifted);
             } else {
-                notes.push(format!(
-                    "{}: effect in the song's body not imported (songs play straight through): `{e}`",
-                    file_of(s)
-                ));
+                body_effects[i].push(e);
             }
         }
     }
@@ -447,8 +454,17 @@ pub(crate) fn import_with_clips(
     setlist.start = Some(songs[0].cue()).filter(|c| c.abs() > 1e-4);
     setlist.fx = fx;
     setlist.output = output;
-    for (i, s) in songs.iter().enumerate() {
+    for (i, (s, effects)) in songs.iter().zip(body_effects).enumerate() {
+        // Its own `play` settings, where they differ from how a setlist plays a song.
+        let mut props = Vec::new();
+        if s.first().gain_trim_db.abs() > 1e-9 {
+            props.push(("gain_trim".to_string(), format!("{:.2}", s.first().gain_trim_db)));
+        }
+        if s.first().pitch_mode == PitchMode::VinylWarp {
+            props.push(("pitch_mode".to_string(), "vinyl_warp".to_string()));
+        }
         setlist.entries.push(SetEntry {
+            edit: crate::TrackEdit { props, effects, clips: Vec::new() },
             uid: i as u64 + 1,
             hash: song_of(s).0.hash.clone(),
             file: file_of(s),
@@ -640,7 +656,13 @@ timeline {
         assert_eq!(set.entries[0].out, JointChoice::Transition(ab.id.clone()));
 
         let notes = imported.notes.join("\n");
-        assert!(notes.contains("set eq.high = 50% at 8b"), "{notes}");
+        // a's effect in its body is kept as its track edit, on its own grid.
+        assert!(!notes.contains("eq.high"), "{notes}");
+        assert_eq!(
+            set.entries[0].edit.effects.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["set eq.high = 50% at 8b"]
+        );
+        assert!(set.entries[1].edit.is_empty() && set.entries[2].edit.is_empty());
         assert!(notes.contains("set crossfader = 50% at 10b"), "{notes}");
         // b's grid differs from the library's; c declared only its bpm.
         let fixed: Vec<(&str, f64, f64)> =

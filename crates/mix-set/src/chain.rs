@@ -270,6 +270,7 @@ pub fn flatten_chain(
                 file: entry.file.clone(),
                 bpm: entry.bpm.or(setlist.master_bpm),
                 out,
+                edit: entry.edit.clone(),
             });
             next_uid += 1;
 
@@ -318,6 +319,7 @@ mod tests {
                 file: (*file).into(),
                 bpm: None,
                 out: JointChoice::Resolve,
+                edit: Default::default(),
             });
         }
         s

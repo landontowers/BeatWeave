@@ -410,14 +410,18 @@ export interface SetlistJoint {
   variants: TransitionSummary[];
 }
 
+/** A transition open in the editor, or a track (kind `track`) with the transitions either side. */
 export interface EditingTransition {
   setlist: string;
+  /** For a track: the first and last song shown. */
   from_uid: number;
   to_uid: number;
-  kind: JointKind;
+  kind: JointKind | 'track';
   name: string;
   id: string;
   workspace: string;
+  /** The song whose track is open; null for a transition. */
+  track_uid: number | null;
 }
 
 export interface LiveRules {

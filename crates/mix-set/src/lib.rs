@@ -14,6 +14,8 @@ mod live;
 mod setlist;
 mod store;
 mod text;
+mod track_edit;
+mod track_workspace;
 mod transition;
 mod workspace;
 
@@ -29,6 +31,8 @@ pub use live::{LOCK_MIN_BEATS, LOCK_MIN_SEC, STARTED_GUARD_BEATS, check_live_edi
 pub use mix_types::{BeatTime, EffectRampLeg, EffectStmt};
 pub use setlist::{JointChoice, SetEntry, Setlist};
 pub use store::{TransitionStore, default_data_dir};
+pub use track_edit::{TRACK_PROPS, TrackEdit};
+pub use track_workspace::{EditedTrack, TrackContext, read_track_workspace, track_workspace};
 pub use transition::{
     Clip, Keep, Lane, Side, SongRef, TempoChange, TempoCurve, Transition, is_valid_id, new_transition_id,
 };
