@@ -1248,6 +1248,35 @@ test('timeline gesture state transitions compute ruler intents, trim bounds, and
   assert.deepEqual(finishRulerDrag(pressStart, 8, false, false), { kind: 'seek', beat: 8 });
   assert.deepEqual(finishRulerDrag(pressMoved.nextDrag, 12, true, false), { kind: 'setLoopTrue' });
 
+  // A short drag never snaps to an empty range: it is one snap step long, toward the pointer.
+  const ruler = (x: number, rawBeat: number, snappedBeat: number) => ({
+    x,
+    rawBeat,
+    snappedBeat,
+    step: 4,
+    totalBeats: 128,
+    inBeat: null,
+    outBeat: null,
+    snapShift: (b: number) => b,
+  });
+  assert.deepEqual(stepRulerDrag(pressStart, ruler(90, 9, 8)).intent, { kind: 'setInOut', inBeat: 8, outBeat: 12 });
+  assert.deepEqual(stepRulerDrag(pressStart, ruler(70, 7, 8)).intent, { kind: 'setInOut', inBeat: 4, outBeat: 8 });
+  assert.deepEqual(stepRulerDrag({ mode: 'inout', anchorBeat: 2 }, ruler(10, 1, 0)).intent, {
+    kind: 'setInOut',
+    inBeat: 0,
+    outBeat: 4,
+  });
+
+  // A click on an edge of the range acts as a click beside it; a drag resizes.
+  const edge = { mode: 'cycle-edge' as const, edge: 'in' as const, x0: 100, moved: false, click: { kind: 'toggleLoop' as const } };
+  const edgeRuler = { ...ruler(101, 10, 10), step: 1, inBeat: 10, outBeat: 20 };
+  const still = stepRulerDrag(edge, edgeRuler);
+  assert.deepEqual(still.intent, { kind: 'none' });
+  assert.deepEqual(finishRulerDrag(still.nextDrag, 0, true, false), { kind: 'toggleLoop' });
+  const dragged = stepRulerDrag(edge, { ...edgeRuler, x: 80, rawBeat: 8, snappedBeat: 8 });
+  assert.deepEqual(dragged.intent, { kind: 'setInOut', inBeat: 8, outBeat: 20 });
+  assert.deepEqual(finishRulerDrag(dragged.nextDrag, 0, true, true), { kind: 'refreshLoop' });
+
   const placement = {
     id: 1,
     track_id: 'song',
