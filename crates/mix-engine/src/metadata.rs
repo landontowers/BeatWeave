@@ -72,7 +72,7 @@ pub fn format_cue_sheet(mix: &CompiledMix, audio_filename: &str) -> String {
         .into_iter()
         .map(|m| CueTrack { title: m.title, performer: m.performer, start_sec: m.start_sec })
         .collect();
-    format_cue_tracks("DjMixScripter Set", audio_filename, &tracks)
+    format_cue_tracks("BeatWeave Set", audio_filename, &tracks)
 }
 
 pub fn format_readable_tracklist(heading: &str, tracks: &[CueTrack]) -> String {

@@ -328,7 +328,7 @@ impl Transition {
 
     /// Writes the `.trans` file text.
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# DjMixScripter transition (v2)\n");
+        let mut out = String::from("# BeatWeave transition (v2)\n");
         out.push_str(&format!("transition {} {{\n", quote(&self.name)));
         out.push_str(&format!("  id = {}\n", quote(&self.id)));
         out.push_str(&format!("  revision = {}\n", self.revision));

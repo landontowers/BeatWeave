@@ -158,7 +158,7 @@ impl Setlist {
 
     /// Writes the `.set` file text.
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# DjMixScripter setlist (v2)\n");
+        let mut out = String::from("# BeatWeave setlist (v2)\n");
         out.push_str(&format!("setlist {} {{\n", quote(&self.name)));
         if let Some(bpm) = self.master_bpm {
             out.push_str(&format!("  master_bpm = {bpm:.3}\n"));

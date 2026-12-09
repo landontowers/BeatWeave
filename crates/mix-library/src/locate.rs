@@ -168,7 +168,7 @@ mod tests {
         let other_hash = fingerprint_file(&other).unwrap();
         assert_eq!(locator.locate(Path::new("/x/Kungs - Nasty.flac"), Some(&other_hash)), Some(other));
         // Stems from another machine's cache, in this one's.
-        let far_stem = PathBuf::from("../../../../.cache/djmixscripter/stems").join("a".repeat(64)).join("vocals.flac");
+        let far_stem = PathBuf::from("../../../../.cache/beatweave/stems").join("a".repeat(64)).join("vocals.flac");
         assert_eq!(locator.locate(&far_stem, None), Some(stem));
         // Not in the library (or no longer on disk): not found.
         assert_eq!(locator.locate(Path::new("/x/Unknown.flac"), None), None);

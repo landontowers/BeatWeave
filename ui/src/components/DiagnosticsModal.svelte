@@ -64,7 +64,7 @@
 
   function formatFeedbackMarkdown(): string {
     const lines = [
-      '# DjMixScripter Tester Feedback',
+      '# BeatWeave Tester Feedback',
       '',
       `- **Category:** ${category}`,
       `- **Submitted:** ${new Date().toISOString()}`,
@@ -93,6 +93,45 @@
     }
   }
 
+  const MAX_GITHUB_URL_LEN = 6000;
+
+  async function openGitHubIssue() {
+    feedbackError = null;
+    if (!title.trim() && !details.trim()) {
+      feedbackError = 'Enter a summary or details first.';
+      return;
+    }
+    const issueTitle = title.trim() || `[${category}] Tester feedback`;
+    const fullBody = formatFeedbackMarkdown();
+    const url = new URL('https://github.com/landontowers/DjMixScripter/issues/new');
+    url.searchParams.set('title', issueTitle);
+    url.searchParams.set('body', fullBody);
+
+    if (url.toString().length > MAX_GITHUB_URL_LEN) {
+      // Truncate body to stay safely under GitHub/OS URL limits, and copy full text to clipboard.
+      try {
+        await navigator.clipboard.writeText(fullBody);
+      } catch {
+        // Ignore clipboard failure; still open with truncated body.
+      }
+      let truncated = fullBody;
+      while (truncated.length > 200) {
+        truncated = truncated.slice(0, Math.floor(truncated.length * 0.75));
+        url.searchParams.set(
+          'body',
+          `${truncated}\n\n…(truncated to fit URL — full feedback copied to clipboard; paste here to replace)`,
+        );
+        if (url.toString().length <= MAX_GITHUB_URL_LEN) break;
+      }
+    }
+
+    try {
+      await backendIpc.openExternalUrl(url.toString());
+    } catch (e) {
+      feedbackError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
   async function saveFeedbackFile() {
     feedbackError = null;
     feedbackSavedPath = null;
@@ -102,7 +141,7 @@
     }
     const dest = await save({
       filters: [FEEDBACK_FILE_FILTER],
-      defaultPath: `djmixscripter-feedback-${fileTimestamp()}.md`,
+      defaultPath: `beatweave-feedback-${fileTimestamp()}.md`,
     });
     if (typeof dest !== 'string') return;
     savingFeedback = true;
@@ -121,7 +160,7 @@
     logSavedPath = null;
     const dest = await save({
       filters: [LOG_FILE_FILTER],
-      defaultPath: `djmixscripter-logs-${fileTimestamp()}.log`,
+      defaultPath: `beatweave-logs-${fileTimestamp()}.log`,
     });
     if (typeof dest !== 'string') return;
     logLoading = true;
@@ -239,11 +278,14 @@
             </button>
             <button
               type="button"
-              class="btn-primary"
+              class="btn-secondary"
               disabled={savingFeedback}
               onclick={() => void saveFeedbackFile()}
             >
               {savingFeedback ? 'Saving…' : 'Save Feedback File…'}
+            </button>
+            <button type="button" class="btn-primary" onclick={() => void openGitHubIssue()}>
+              Submit on GitHub…
             </button>
           </footer>
         </div>

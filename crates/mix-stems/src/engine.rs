@@ -279,7 +279,7 @@ mod tests {
             eprintln!("skipped: set DJMIX_GPU_TESTS=1 to run");
             return;
         }
-        // Never the user's cache: creating ~/.cache/djmixscripter switches the macOS app to it.
+        // Never the user's cache: creating ~/.cache/beatweave switches the macOS app to it.
         // DJMIX_STEMS_TEST_CACHE keeps the downloaded weights between runs.
         let cache_root = std::env::var_os("DJMIX_STEMS_TEST_CACHE")
             .map(PathBuf::from)

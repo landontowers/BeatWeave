@@ -29,7 +29,7 @@ pub fn is_flac_extension(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
 }
 
-/// Export formats supported by DjMixScripter (strictly FLAC or MP3).
+/// Export formats supported by BeatWeave (strictly FLAC or MP3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportFormat {
     #[default]

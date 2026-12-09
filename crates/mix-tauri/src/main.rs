@@ -1474,7 +1474,7 @@ fn resolve_export_dir(
         .or_else(|_| app.path().download_dir())
         .or_else(|_| app.path().home_dir())
         .unwrap_or_else(|_| std::env::temp_dir())
-        .join("DjMixScripter")
+        .join("BeatWeave")
         .join("exports")
         .join(safe_name);
     std::fs::create_dir_all(&user_base).map_err(|e| e.to_string())?;
@@ -1563,9 +1563,9 @@ fn open_engine_and_library() -> (EngineService, Arc<LibraryService>, Option<Stri
     match opened {
         Ok((engine, library)) => (engine, library, None),
         Err(e) => {
-            let temp = std::env::temp_dir().join("djmixscripter-fallback");
+            let temp = std::env::temp_dir().join("beatweave-fallback");
             let warning = format!(
-                "DjMixScripter could not open its cache in {}: {e}\n\nIt is using a temporary \
+                "BeatWeave could not open its cache in {}: {e}\n\nIt is using a temporary \
                  folder instead, so analyses, stems and the library made in this session will \
                  not be kept.",
                 paths.cache_dir.display()
@@ -1654,6 +1654,7 @@ fn main() {
             v2::transition_save,
             v2::transition_cancel,
             v2::reveal_path,
+            v2::open_external_url,
             v2::setlist_export,
             v2::setlist_export_bundle,
             v2::setlist_import_bundle,
@@ -1713,7 +1714,7 @@ fn main() {
             render_bundle,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running DjMixScripter GUI");
+        .expect("error while running BeatWeave GUI");
 }
 
 #[cfg(test)]

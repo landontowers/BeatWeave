@@ -1,4 +1,4 @@
-# DjMixScripter v2 — Transitions, Setlists & Live Playback
+# BeatWeave v2 — Transitions, Setlists & Live Playback
 
 > **Status:** In progress on the `v2` branch. The formats, the transition store, the setlist
 > model, the offline setlist compiler, v1 import, and the setlist and transition-editing GUI are
@@ -398,8 +398,8 @@ Something will eventually be late: a slow disk, a huge file, or a drop made insi
 The library index, folders/crates (`organization.json`), transitions, and song grid overrides all
 live in the user data directory (migrated once from legacy cache paths):
 
-- macOS: `~/Library/Application Support/DjMixScripter`
-- Linux: `~/.local/share/djmixscripter`
+- macOS: `~/Library/Application Support/BeatWeave`
+- Linux: `~/.local/share/beatweave`
 
 Analysis results, peaks and stems stay in the cache, since they can be regenerated. Portable
 `.djmix.zip` setlist transfer bundles package the `.set`, referenced songs, transitions, extra

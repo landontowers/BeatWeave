@@ -1,6 +1,6 @@
-# DjMixScripter Design Language & UX Specification (v1.1)
+# BeatWeave Design Language & UX Specification (v1.1)
 
-> **Scope:** Canonical UX architecture, critique & replacement of prototype testing components, visual token system, interaction state machines, and Svelte 5 component blueprint for DjMixScripter (`mix-tauri` + `ui`).
+> **Scope:** Canonical UX architecture, critique & replacement of prototype testing components, visual token system, interaction state machines, and Svelte 5 component blueprint for BeatWeave (`mix-tauri` + `ui`).
 > **Theme Policy:** Single theme — **Studio Dark Mode only**. No light mode or runtime theme switching.
 > **Selected Layout Architecture:** **Proposal B — "Console Dock" (Refined with Per-Deck Track Headers, Master Tempo Strip, and Minimap Scrollbar)**.
 
@@ -8,7 +8,7 @@
 
 ## 1. Core UX Philosophy & Non-Negotiable Principles
 
-DjMixScripter bridges deterministic mix scripting (`.mix` DSL) and tactile DAW/DJ timeline editing. Every design decision follows six strict rules:
+BeatWeave bridges deterministic mix scripting (`.mix` DSL) and tactile DAW/DJ timeline editing. Every design decision follows six strict rules:
 
 1. **Function Over Form, Zero Visual Noise:** Every border, label, and pixel earns its place by communicating audio/timeline state or enabling a direct action. Decorative gradients, drop shadows, glassmorphism, and sluggish UI animations are forbidden.
 2. **Waveform & Playhead Supremacy:** At least **78–85%** of the viewport belongs to the multi-deck waveform canvas. Surrounding chrome stays flat, compact, and peripheral.

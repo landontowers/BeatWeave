@@ -268,6 +268,29 @@ pub fn reveal_path(path: String) -> Result<(), String> {
     })
 }
 
+/// Opens an `https://` URL in the system's default browser.
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    crate::catch_command(|| {
+        if !url.starts_with("https://") {
+            return Err("only https:// URLs can be opened externally".into());
+        }
+        #[cfg(target_os = "macos")]
+        let cmd = "open";
+        #[cfg(not(target_os = "macos"))]
+        let cmd = "xdg-open";
+
+        let mut child = std::process::Command::new(cmd)
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("couldn't open browser: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    })
+}
+
 #[tauri::command]
 pub fn setlist_undo(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<SetlistView, String> {
     crate::catch_command(|| setlist_undo_impl(&v2, &*app))

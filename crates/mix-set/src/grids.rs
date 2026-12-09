@@ -127,7 +127,7 @@ impl GridOverrides {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        let mut out = String::from("# DjMixScripter song grids: BPM and first downbeat, overriding analysis\n");
+        let mut out = String::from("# BeatWeave song grids: BPM and first downbeat, overriding analysis\n");
         for (hash, g) in &self.grids {
             out.push_str(&format!(
                 "song {} {{ hash = {}  bpm = {:.3}  downbeat = {:.4}s }}\n",

@@ -107,7 +107,7 @@ fn workspace_text(
     let deck_count = (2 + decks.iter().collect::<BTreeSet<_>>().len()).min(4);
 
     let mut out = format!(
-        "# DjMixScripter transition workspace: {}.\n# Edit it here, then save it from the bar above the timeline.\n\nset {{\n",
+        "# BeatWeave transition workspace: {}.\n# Edit it here, then save it from the bar above the timeline.\n\nset {{\n",
         quote(&t.name)
     );
     for (k, v) in &set.output {

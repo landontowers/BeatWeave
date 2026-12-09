@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for DjMixScripter GUI",
+  "description": "Default capability for BeatWeave GUI",
   "windows": ["main"],
   "permissions": [
     "core:default",

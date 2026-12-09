@@ -107,7 +107,7 @@ fn trim_log_if_needed(path: &Path) {
 pub fn init(log_dir: &Path) {
     let _ = LOGGER.get_or_init(|| {
         let _ = std::fs::create_dir_all(log_dir);
-        let log_path = log_dir.join("djmixscripter.log");
+        let log_path = log_dir.join("beatweave.log");
         trim_log_if_needed(&log_path);
         DiagLogger {
             inner: Mutex::new(DiagInner {
@@ -221,7 +221,7 @@ pub fn export_log(dest_path: &str, library_stats: Option<(usize, usize, usize)>)
 
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut out = String::new();
-    out.push_str("# DjMixScripter Diagnostic Log\n");
+    out.push_str("# BeatWeave Diagnostic Log\n");
     out.push_str(&format!("# Generated: {}\n", iso_timestamp_now()));
     out.push_str(&format!(
         "# App Version: {} ({} / {}, {} CPU threads)\n",
@@ -262,7 +262,7 @@ pub fn save_feedback(
     }
 
     let mut md = String::new();
-    md.push_str("# DjMixScripter Tester Feedback\n\n");
+    md.push_str("# BeatWeave Tester Feedback\n\n");
     md.push_str(&format!("- **Category:** {}\n", category.trim()));
     md.push_str(&format!("- **Submitted:** {}\n", iso_timestamp_now()));
     md.push_str(&format!(
@@ -312,7 +312,7 @@ mod tests {
         )
         .unwrap();
         let text = std::fs::read_to_string(&saved).unwrap();
-        assert!(text.contains("# DjMixScripter Tester Feedback"));
+        assert!(text.contains("# BeatWeave Tester Feedback"));
         assert!(text.contains("**Category:** Feature Request"));
         assert!(text.contains("**Summary:** Batch reorder"));
         assert!(text.contains("Allow dragging multiple songs together."));
