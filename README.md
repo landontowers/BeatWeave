@@ -84,6 +84,16 @@ cargo run -p mix-tauri --no-default-features
 For `cargo run`, rebuild `ui/dist` after changing anything under `ui/` (`tauri dev` hot-reloads UI changes automatically). The tests synthesize their own audio, so
 they need nothing in `examples/` or `songs/`.
 
+### Installing on macOS
+
+The macOS app is signed ad hoc, not notarized by Apple, so the first time you open a downloaded
+copy macOS blocks it ("can't be opened" or "is damaged"). Allow it once, either way:
+
+- Open it, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- Or, after copying it to Applications: `xattr -dr com.apple.quarantine /Applications/BeatWeave.app`
+
+An app you build yourself opens without this, since it was never downloaded.
+
 ---
 
 ## User Guide

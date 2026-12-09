@@ -1585,6 +1585,34 @@ fn open_engine_and_library() -> (EngineService, Arc<LibraryService>, Option<Stri
     }
 }
 
+/// A bundled app gets its Dock icon from its `Info.plist`. Run as a bare binary (`cargo run`),
+/// macOS has none to show and uses the generic terminal icon, so the app sets its own.
+#[cfg(target_os = "macos")]
+mod dock_icon {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
+    fn in_bundle() -> bool {
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|p| p.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")))
+    }
+
+    pub fn set_when_unbundled() {
+        if in_bundle() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let data = NSData::with_bytes(ICON_PNG);
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe { app.setApplicationIconImage(Some(&image)) };
+    }
+}
+
 fn main() {
     let (mut engine, library, startup_warning) = open_engine_and_library();
     diag::init(&library.cache_dir().join("logs"));
@@ -1611,6 +1639,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            dock_icon::set_when_unbundled();
             *app_handle_for_setup.relock() = Some(app.handle().clone());
             lib_for_setup
                 .start(Arc::new(TauriLibraryEvents {
