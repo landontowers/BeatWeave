@@ -46,4 +46,4 @@ Since this is actively being developed (`v2.1`), I'd love honest feedback from r
 3. **Stem Separation & Performance:** How does HTDemucs perform on your hardware, and are there any UI freezes or crashes?
 4. **Bugs & Edge Cases:** Any import/export issues, weird file formats, or OS-specific quirks on macOS or Linux.
 
-You can drop feedback right here in the comments, open an issue on GitHub, or use the built-in feedback modal in the app (**Submit on GitHub…** opens a pre-filled issue directly). Thanks to anyone willing to give it a spin!
+You can drop feedback right here in the comments, open an issue on GitHub, or use the built-in **Feedback** / **Logs** buttons in the app's footer (**Copy Feedback** / **Save Feedback File…** and **Save Logs…**). Thanks to anyone willing to give it a spin!
