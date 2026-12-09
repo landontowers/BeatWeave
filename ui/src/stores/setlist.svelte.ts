@@ -301,9 +301,15 @@ class SetlistStore {
 
   /**
    * Renders the set as it plays now to `exports/<name>/` beside the setlist file. Playback and
-   * editing carry on meanwhile; an edit made during the export is not in the file.
+   * editing carry on meanwhile; an edit made during the export is not in the file. With `songs`
+   * (setlist indexes, inclusive), only those songs, as a set of their own.
    */
-  async exportSet(name: string, cueSheet: boolean, format: ExportFormat = 'flac') {
+  async exportSet(
+    name: string,
+    cueSheet: boolean,
+    format: ExportFormat = 'flac',
+    songs: { first: number; last: number } | null = null,
+  ) {
     if (this.exportProgress !== null) return;
     this.error = null;
     this.exported = null;
@@ -312,7 +318,7 @@ class SetlistStore {
       if (this.exportProgress !== null) this.exportProgress = f;
     });
     try {
-      this.exported = await backendIpc.setlistExport(name, cueSheet, format);
+      this.exported = await backendIpc.setlistExport(name, cueSheet, format, songs);
       projectStore.statusMessage = `Exported to ${this.exported.dir}`;
     } catch (e) {
       if (String(e).includes(EXPORT_CANCELLED)) projectStore.statusMessage = 'Export cancelled';

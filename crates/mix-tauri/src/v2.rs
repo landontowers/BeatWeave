@@ -140,8 +140,10 @@ pub async fn setlist_fold_renders(v2: State<'_, V2State>, app: State<'_, AppStat
 /// Renders the open setlist, as it plays now, to `<setlist folder>/exports/<name>/<name>.flac`
 /// (24-bit), with a CUE sheet and a tracklist when `cue_sheet` is set. Rendering uses an engine
 /// of its own, so playback carries on meanwhile. Progress goes to the `setlist-export-progress`
-/// event (0 to 1).
+/// event (0 to 1). `first_song` and `last_song` (setlist indexes, inclusive) export only those
+/// songs, as a set of their own.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn setlist_export(
     handle: tauri::AppHandle,
     v2: State<'_, V2State>,
@@ -149,6 +151,8 @@ pub async fn setlist_export(
     name: String,
     cue_sheet: bool,
     format: Option<String>,
+    first_song: Option<usize>,
+    last_song: Option<usize>,
 ) -> Result<SetlistExported, String> {
     use tauri::Emitter;
     let export_fmt =
@@ -162,8 +166,10 @@ pub async fn setlist_export(
     };
     app.export_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let res =
-        blocking(|| setlist_export_impl(&v2, &*app, name, export_fmt, cue_sheet, &mut progress, &app.export_cancel));
+    let songs = first_song.zip(last_song);
+    let res = blocking(|| {
+        setlist_export_impl(&v2, &*app, name, export_fmt, cue_sheet, songs, &mut progress, &app.export_cancel)
+    });
     crate::diag::perf(
         "setlist.export",
         started.elapsed().as_millis(),

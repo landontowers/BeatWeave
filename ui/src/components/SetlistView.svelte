@@ -104,18 +104,52 @@
   let bundleIncludeStems = $state(false);
   let fileMenuOpen = $state(false);
 
+  /** The songs to export (setlist indexes, inclusive): the whole set unless narrowed. */
+  let exportFirst = $state(0);
+  let exportLast = $state(0);
+  /** Whether the name is still the one suggested for the songs picked (so it follows them). */
+  let exportNameSuggested = $state(true);
+
+  /** The name suggested for songs `first` to `last` of the set. */
+  function exportNameFor(first: number, last: number): string {
+    const v = setlistStore.setlist;
+    if (!v) return '';
+    if (first === 0 && last === v.songs.length - 1) return v.name;
+    if (first === last) return `${v.name} - ${v.songs[first]?.title ?? `song ${first + 1}`}`;
+    return `${v.name} - songs ${first + 1}-${last + 1}`;
+  }
+
   function openExport() {
-    exportName = setlistStore.setlist?.name ?? '';
+    const n = setlistStore.setlist?.songs.length ?? 0;
+    exportFirst = 0;
+    exportLast = Math.max(0, n - 1);
+    exportName = exportNameFor(exportFirst, exportLast);
+    exportNameSuggested = true;
     setlistStore.exported = null;
     bundleOpen = false;
     exportOpen = true;
   }
+
+  /** Picks the first or last song to export, keeping the range in order. */
+  function pickExportSong(which: 'first' | 'last', index: number) {
+    if (which === 'first') {
+      exportFirst = index;
+      if (exportLast < index) exportLast = index;
+    } else {
+      exportLast = index;
+      if (exportFirst > index) exportFirst = index;
+    }
+    if (exportNameSuggested) exportName = exportNameFor(exportFirst, exportLast);
+  }
+
+  const exportWhole = $derived(exportFirst === 0 && exportLast === (setlistStore.setlist?.songs.length ?? 1) - 1);
 
   function startExport() {
     void setlistStore.exportSet(
       exportName.trim() || (setlistStore.setlist?.name ?? 'setlist'),
       exportCue,
       exportFormat,
+      exportWhole ? null : { first: exportFirst, last: exportLast },
     );
   }
 
@@ -755,12 +789,37 @@
                 <input
                   class="ui-input export-name"
                   bind:value={exportName}
+                  oninput={() => (exportNameSuggested = false)}
                   onkeydown={(e) => {
                     if (e.key === 'Enter') startExport();
                     if (e.key === 'Escape') exportOpen = false;
                     e.stopPropagation();
                   }}
                 />
+              </label>
+              <label>
+                Songs
+                <select
+                  class="ui-input export-song"
+                  aria-label="First song to export"
+                  value={exportFirst}
+                  onchange={(e) => pickExportSong('first', Number(e.currentTarget.value))}
+                >
+                  {#each view.songs as s, i (s.uid)}
+                    <option value={i}>{i + 1}. {s.title}</option>
+                  {/each}
+                </select>
+                to
+                <select
+                  class="ui-input export-song"
+                  aria-label="Last song to export"
+                  value={exportLast}
+                  onchange={(e) => pickExportSong('last', Number(e.currentTarget.value))}
+                >
+                  {#each view.songs as s, i (s.uid)}
+                    <option value={i}>{i + 1}. {s.title}</option>
+                  {/each}
+                </select>
               </label>
               <label>
                 Format
@@ -777,6 +836,10 @@
               <button type="button" class="link" onclick={() => (exportOpen = false)}>Cancel</button>
             </div>
             <p class="muted">
+              {#if !exportWhole}
+                {exportFirst === exportLast ? 'That song' : 'Those songs and the transitions between them'}, on
+                their own: the first from its start, the last to its end, with their track edits.
+              {/if}
               The set as it plays now, as a 24-bit FLAC in <code>exports/{exportName.trim() || view.name}/</code> beside
               the setlist file. The tracklist times each song from where its transition starts. A long set takes a few
               minutes.
@@ -1642,6 +1705,10 @@
 
   .export-name {
     width: 260px;
+  }
+
+  .export-song {
+    max-width: 200px;
   }
 
   .progress {

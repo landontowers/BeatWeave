@@ -112,9 +112,23 @@ export const backendIpc = {
     return invoke('setlist_fold_renders');
   },
 
-  /** Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with `cueSheet`. */
-  setlistExport(name: string, cueSheet: boolean, format: ExportFormat = 'flac'): Promise<SetlistExported> {
-    return invoke('setlist_export', { name, cueSheet, format });
+  /**
+   * Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with
+   * `cueSheet`. With `songs` (setlist indexes, inclusive), only those songs, as a set of their own.
+   */
+  setlistExport(
+    name: string,
+    cueSheet: boolean,
+    format: ExportFormat = 'flac',
+    songs: { first: number; last: number } | null = null,
+  ): Promise<SetlistExported> {
+    return invoke('setlist_export', {
+      name,
+      cueSheet,
+      format,
+      firstSong: songs?.first ?? null,
+      lastSong: songs?.last ?? null,
+    });
   },
 
   /** Packages the open setlist, transitions, clips, grids, and optional songs/stems into `.djmix.zip`. */

@@ -1047,17 +1047,31 @@ pub struct SetlistExported {
 /// Renders the open setlist, as it plays now, to `<setlist folder>/exports/<name>/<name>.<flac|mp3>`,
 /// with a CUE sheet and a tracklist when `cue_sheet` is set. Rendering uses an engine
 /// of its own, so playback carries on meanwhile. Progress goes to `progress` (0 to 1).
+#[allow(clippy::too_many_arguments)]
 pub fn setlist_export_impl(
     v2: &V2State,
     app: &dyn AppAccess,
     name: String,
     format: mix_analysis::ExportFormat,
     cue_sheet: bool,
+    songs: Option<(usize, usize)>,
     progress: &mut dyn FnMut(f64),
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<SetlistExported, String> {
     let path = current_path(v2)?;
-    let loaded = Loaded::open(v2, app, &path)?;
+    let mut loaded = Loaded::open(v2, app, &path)?;
+    // Part of the set: those songs (and the transitions between them) as a set of their own, so
+    // the first plays from its start and the last to its end, with their track edits.
+    if let Some((first, last)) = songs {
+        let n = loaded.set.entries.len();
+        if first > last || last >= n {
+            return Err(format!("songs {} to {} are not in the setlist of {n}", first + 1, last + 1));
+        }
+        if (first, last) != (0, n - 1) {
+            loaded.set.entries = loaded.set.entries[first..=last].to_vec();
+            loaded.chain = None;
+        }
+    }
     let compiled = loaded.compile().map_err(|e| format!("the setlist can't be built: {e}"))?;
     let view = build_view(v2, &loaded, &path)?;
     let safe = mix_engine::safe_file_name(&name, &mix_engine::safe_file_name(&loaded.set.name, "setlist"));
@@ -1916,6 +1930,7 @@ pub(crate) mod tests {
             "My set: take 1".into(),
             mix_analysis::ExportFormat::Flac,
             true,
+            None,
             &mut |f| last = f,
             &Default::default(),
         )
@@ -1931,6 +1946,43 @@ pub(crate) mod tests {
         assert!(cue.contains("TRACK 03 AUDIO") && cue.contains("TITLE \"Song cc\""), "{cue}");
         let txt = std::fs::read_to_string(out.join("My set_ take 1 tracklist.txt")).unwrap();
         assert!(txt.contains("00:00:00  Song aa") && txt.contains("00:01:36  Song bb"), "{txt}");
+
+        // One song alone, with its track edit: the whole song, and nothing of its neighbours.
+        let set_path = dir.join("t.set");
+        let mut set = read_setlist(&set_path).unwrap();
+        set.entries[1].edit.effects.push(mix_dsl::parse_effect_stmt("set eq.low = 30% at 40b").unwrap());
+        write_setlist(&set_path, &set).unwrap();
+        let done = setlist_export_impl(
+            &v2,
+            &lib,
+            "Just bb".into(),
+            mix_analysis::ExportFormat::Flac,
+            true,
+            Some((1, 1)),
+            &mut |_| {},
+            &Default::default(),
+        )
+        .unwrap();
+        let out = PathBuf::from(&done.dir);
+        let info = mix_analysis::read_flac_info(&out.join("Just bb.flac")).unwrap();
+        let secs = info.total_samples.unwrap() as f64 / info.sample_rate as f64;
+        assert!((secs - 128.0).abs() < 1.0, "{secs} s rendered, the song is 128 s");
+        let cue = std::fs::read_to_string(out.join("Just bb.cue")).unwrap();
+        assert!(cue.contains("TITLE \"Song bb\"") && !cue.contains("TRACK 02") && !cue.contains("Song aa"), "{cue}");
+        // A range must be inside the setlist.
+        let bad = setlist_export_impl(
+            &v2,
+            &lib,
+            "x".into(),
+            mix_analysis::ExportFormat::Flac,
+            false,
+            Some((2, 3)),
+            &mut |_| {},
+            &Default::default(),
+        );
+        assert!(bad.is_err());
+        // The open setlist itself is untouched.
+        assert_eq!(read_setlist(&set_path).unwrap().entries.len(), 3);
     }
 
     #[test]
