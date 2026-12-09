@@ -109,6 +109,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   saved transitions. Try things freely there: changes in the Set view are not kept. To keep one,
   edit that transition.
 
+![BeatWeave Setlist view](docs/screenshots/setlist.png)
+
 - **Start:** **New setlist**, **Open setlist**, or **Import a v1 mix…**. Importing saves each
   overlap between two songs in the mix as a transition, and keeps a gap (the first song
   stopping before the next comes in) as a transition with a gap. Files made with **Combine into
@@ -145,6 +147,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   **Discard** leaves it unchanged. **Save & next →** saves and opens the next transition in the
   setlist. The editor opens with the overlap set as the loop range and Loop on, so **Space**
   repeats the transition while you work. Drag on the ruler to loop just part of it.
+
+![BeatWeave Transition editor](docs/screenshots/transition.png)
 - **Add extra audio to a transition:** in the editor, use **+ Add Deck** and put audio on deck
   C or D. It can be another song from the library, or one of its stems: solo it with **S**, or
   an effect on just one stem mutes the others. It can also be an acapella or sample, or a file
@@ -179,6 +183,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   Previous goes back to the song's start; press it again near the start for the song before.
   Next skips to the transition into the next song. Below that, **Up next** shows the next song,
   how long until it comes in, and which transition brings it in.
+
+![BeatWeave Now Playing card](docs/screenshots/nowplaying.png)
 - **Set timeline** opens the whole set in the Set view.
 - **Export…** renders the set as it plays now to 24-bit FLAC or MP3 in `exports/<name>/` beside the
   setlist file. With **CUE sheet and tracklist** on (the default), it also writes a `.cue` and a
@@ -224,7 +230,7 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
 
 ### 2. Timeline, Waveforms & Decks
 
-![BeatWeave Transition & Timeline Editor](docs/images/timeline-editor.png)
+![BeatWeave Set timeline view](docs/screenshots/timeline.png)
 
 - **Dual-band waveforms:** Audio is colored by frequency energy—low end (`< 250 Hz`) in **warm orange** and mids/highs (`>= 250 Hz`) in **sky cyan**—with zoom-adaptive beat and bar ticks along the top/bottom edges of each clip.
 - **Clip badges:** Each clip header displays `<song_name> - <artist_name> - <bpm> - <key>` with an emerald key badge next to the tempo. When time-stretched away from native tempo, it shows `<fileBpm> → <playBpm> BPM (<delta>%)`.
@@ -315,6 +321,8 @@ BeatWeave integrates local 4-stem separation (**Vocals**, **Drums**, **Bass**, *
   - Renders the mix to `exports/<bundle_name>/` beside your open setlist or script (or `~/Music/BeatWeave/exports/<bundle_name>/` for unsaved workspaces).
 - **Portable Setlist Bundles (`.djmix.zip`):** Export/import from the **Setlist** view packages the `.set` file, library songs, saved transitions & variants, extra clip audio, beat-grid overrides, and optional separated stems for moving a set between machines.
 - **Feedback & Diagnostic Logs:** Open the feedback/logs modal from the top bar to copy feedback, save a `.md` report or `.log` file, or click **Submit on GitHub…** to open a pre-filled GitHub issue.
+
+![BeatWeave Feedback and Diagnostic Logs modal](docs/screenshots/feedback.png)
 
 ### 8. `.mix` DSL & CLI (`djmix`)
 
