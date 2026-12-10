@@ -9,6 +9,15 @@
   } from '../lib/manipSpecs';
   import { autoMutedStems } from '../lib/stemIsolation';
   import {
+    KEYSHIFT_MAX,
+    KEYSHIFT_PRESETS,
+    KEYSHIFT_SNAPS,
+    formatSemitones,
+    songKeyshiftMotion,
+    type KeyshiftMotion,
+  } from '../lib/keyshift';
+  import { keyshiftStore } from '../stores/keyshift.svelte';
+  import {
     selectEffectsForSongs,
     type EffectSelection,
   } from '../lib/effectRange';
@@ -153,6 +162,47 @@
     if (!snap || selectionStore.selectedPlacementId === null) return null;
     return snap.compiled.placements.find((p) => p.id === selectionStore.selectedPlacementId) ?? null;
   });
+
+  /** Where the playhead is inside the selected song, or `null` when it is outside it. */
+  const playheadInSelected = $derived.by(() => {
+    const p = selectedPlacement;
+    const beat = transportStore.cursorBeat;
+    if (!p || beat < p.set_start_beat || beat > p.set_start_beat + p.duration_beats) return null;
+    return beat;
+  });
+
+  /** How the selected song's keyshift moves between its points, if it has joined points. */
+  const selectedKeyshiftMotion = $derived.by(() => {
+    const snap = projectStore.snapshot;
+    const p = selectedPlacement;
+    return snap && p ? songKeyshiftMotion(snap.compiled, p.id) : null;
+  });
+
+  function keyshiftStep(): number {
+    return keyshiftStore.snap > 0 ? keyshiftStore.snap : 0.01;
+  }
+
+  async function shiftWholeSong(st: number) {
+    const p = selectedPlacement;
+    if (!p) return;
+    await projectStore.setSongKeyshift(p.id, st, selectedDisplayName || p.track_id);
+  }
+
+  async function addKeyshiftAtPlayhead() {
+    const p = selectedPlacement;
+    const beat = playheadInSelected;
+    if (!p || beat === null) return;
+    const v = Number(keyshiftStore.amount.toFixed(2)) + 0;
+    await projectStore.addEffectKeyframe(p.deck, beat, 'pitch.shift', `${v}`, true);
+  }
+
+  async function chooseKeyshiftMotion(motion: KeyshiftMotion) {
+    keyshiftStore.setMotion(motion);
+    const p = selectedPlacement;
+    if (p && selectedKeyshiftMotion !== null && selectedKeyshiftMotion !== motion) {
+      await projectStore.setSongKeyshiftMotion(p.id, motion === 'jump', selectedDisplayName || p.track_id);
+    }
+  }
 
   const selectedAsset = $derived.by(() => {
     const snap = projectStore.snapshot;
@@ -1492,6 +1542,141 @@
               Select an effect below to draw it and edit its settings; Esc or clicking it again
               deselects it. Shift+drag across the lanes to clear the effects inside a window.
             </p>
+          {:else if activeSpec.kind === 'pitch.shift'}
+            {@const step = keyshiftStep()}
+            <div class="fx-ctl tabular" use:tutorial={'console.keyshift-amount'}>
+              <div class="row">
+                <span class="lbl">Shift</span>
+                <span class="fx-val">{formatSemitones(keyshiftStore.amount)}</span>
+              </div>
+              <div class="bpm-ctrl">
+                <button
+                  type="button"
+                  class="step-btn tabular"
+                  title="One step down"
+                  disabled={keyshiftStore.amount <= -KEYSHIFT_MAX}
+                  onclick={() => keyshiftStore.setAmount(keyshiftStore.amount - step)}
+                >
+                  &minus;
+                </button>
+                <input
+                  type="number"
+                  class="ui-input bpm-input tabular"
+                  min={-KEYSHIFT_MAX}
+                  max={KEYSHIFT_MAX}
+                  {step}
+                  value={keyshiftStore.amount}
+                  aria-label="Keyshift amount in semitones"
+                  onchange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const val = parseNumberField(input.value);
+                    if (val !== null) keyshiftStore.setAmount(val);
+                    input.value = String(keyshiftStore.amount);
+                  }}
+                />
+                <button
+                  type="button"
+                  class="step-btn tabular"
+                  title="One step up"
+                  disabled={keyshiftStore.amount >= KEYSHIFT_MAX}
+                  onclick={() => keyshiftStore.setAmount(keyshiftStore.amount + step)}
+                >
+                  +
+                </button>
+              </div>
+              <div class="seg-group keyshift-presets" role="group" aria-label="Shift presets">
+                {#each KEYSHIFT_PRESETS as pre}
+                  <button
+                    type="button"
+                    class="seg-btn tabular"
+                    aria-pressed={Math.abs(keyshiftStore.amount - pre) < 0.005}
+                    title={`Shift: ${formatSemitones(pre)}`}
+                    onclick={() => keyshiftStore.setAmount(pre)}
+                  >
+                    {pre > 0 ? `+${pre}` : `${pre}`}
+                  </button>
+                {/each}
+              </div>
+              <div class="keyshift-apply" use:tutorial={'console.keyshift-apply'}>
+                <button
+                  type="button"
+                  class="ui-btn"
+                  disabled={!selectedPlacement}
+                  title={selectedPlacement
+                    ? `Shift all of ${selectedDisplayName} by ${formatSemitones(keyshiftStore.amount)}, replacing its keyshift`
+                    : 'Select a song first'}
+                  onclick={() => void shiftWholeSong(keyshiftStore.amount)}
+                >
+                  Whole song
+                </button>
+                <button
+                  type="button"
+                  class="ui-btn"
+                  disabled={playheadInSelected === null}
+                  title={playheadInSelected !== null
+                    ? `Add a ${formatSemitones(keyshiftStore.amount)} point at the playhead`
+                    : 'Select a song and put the playhead inside it'}
+                  onclick={() => void addKeyshiftAtPlayhead()}
+                >
+                  At playhead
+                </button>
+                <button
+                  type="button"
+                  class="ui-btn"
+                  disabled={!selectedPlacement}
+                  title={selectedPlacement ? `Remove all keyshift from ${selectedDisplayName}` : 'Select a song first'}
+                  onclick={() => void shiftWholeSong(0)}
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+            <div class="fx-ctl" use:tutorial={'console.keyshift-snap'}>
+              <div class="row">
+                <span class="lbl">Snap points to</span>
+              </div>
+              <div class="seg-group" role="group" aria-label="Keyshift snap">
+                {#each KEYSHIFT_SNAPS as opt (opt.value)}
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    aria-pressed={keyshiftStore.snap === opt.value}
+                    title={opt.title}
+                    onclick={() => keyshiftStore.setSnap(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="fx-ctl" use:tutorial={'console.keyshift-motion'}>
+              <div class="row">
+                <span class="lbl">Between points</span>
+                {#if selectedPlacement && selectedKeyshiftMotion}
+                  <span class="lbl muted">this song {selectedKeyshiftMotion === 'jump' ? 'jumps' : 'glides'}</span>
+                {/if}
+              </div>
+              <div class="seg-group" role="group" aria-label="Keyshift motion">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  aria-pressed={keyshiftStore.motion === 'glide'}
+                  title="Pitch slides from one point to the next"
+                  onclick={() => void chooseKeyshiftMotion('glide')}
+                >
+                  Glide
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  aria-pressed={keyshiftStore.motion === 'jump'}
+                  title="Pitch holds its key, then jumps at the next point"
+                  onclick={() => void chooseKeyshiftMotion('jump')}
+                >
+                  Jump
+                </button>
+              </div>
+            </div>
           {:else if effectControls.length === 0}
             <p class="fx-empty">
               {activeSpec.label} has no extra settings — draw its curve on the timeline.
@@ -2267,6 +2452,24 @@
   .fx-val {
     font-size: 11px;
     color: var(--accent-bright);
+  }
+
+  .keyshift-presets .seg-btn {
+    min-width: 0;
+    padding: 0 2px;
+    font-size: 10px;
+  }
+
+  .keyshift-apply {
+    display: flex;
+    gap: 4px;
+  }
+
+  .keyshift-apply .ui-btn {
+    flex: 1;
+    min-width: 0;
+    padding: 0 4px;
+    font-size: 11px;
   }
 
   .fx-slider {

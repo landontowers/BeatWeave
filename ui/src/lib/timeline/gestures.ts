@@ -23,7 +23,9 @@ export type RulerDrag =
   | { mode: 'scrub' }
   | { mode: 'press'; anchorBeat: number; x0: number }
   | { mode: 'inout'; anchorBeat: number }
-  | { mode: 'cycle-edge'; edge: 'in' | 'out' }
+  /** `click` is what the press does if the pointer never moves: an edge is thin, so a click
+   *  on it acts as a click beside it would (toggle looping in the band, else seek). */
+  | { mode: 'cycle-edge'; edge: 'in' | 'out'; x0: number; moved: boolean; click: RulerReleaseIntent }
   | { mode: 'cycle-move'; grabBeat: number; in0: number; out0: number; x0: number; moved: boolean };
 
 export type RulerMoveIntent =
@@ -211,26 +213,18 @@ export function stepRulerDrag(
     if (Math.abs(x - drag.x0) > 4) {
       return {
         nextDrag: { mode: 'inout', anchorBeat: drag.anchorBeat },
-        intent: {
-          kind: 'setInOut',
-          inBeat: Math.min(drag.anchorBeat, snappedBeat),
-          outBeat: Math.max(drag.anchorBeat, snappedBeat),
-        },
+        intent: dragRange(drag.anchorBeat, rawBeat, snappedBeat, step, totalBeats),
       };
     }
     return { nextDrag: drag, intent: { kind: 'none' } };
   }
   if (drag.mode === 'inout') {
-    return {
-      nextDrag: drag,
-      intent: {
-        kind: 'setInOut',
-        inBeat: Math.min(drag.anchorBeat, snappedBeat),
-        outBeat: Math.max(drag.anchorBeat, snappedBeat),
-      },
-    };
+    return { nextDrag: drag, intent: dragRange(drag.anchorBeat, rawBeat, snappedBeat, step, totalBeats) };
   }
   if (drag.mode === 'cycle-edge') {
+    const moved = drag.moved || Math.abs(x - drag.x0) > 3;
+    if (!moved) return { nextDrag: drag, intent: { kind: 'none' } };
+    if (!drag.moved) drag = { ...drag, moved };
     const other = (drag.edge === 'in' ? outBeat : inBeat) ?? 0;
     const minStep = step || 0.25;
     if (drag.edge === 'in') {
@@ -247,6 +241,28 @@ export function stepRulerDrag(
   return { nextDrag, intent: { kind: 'setInOut', inBeat: start, outBeat: start + len } };
 }
 
+/**
+ * The range a drag from `anchor` makes: at least one snap step long, toward the pointer, so a
+ * short drag never snaps both ends onto the same grid line (and leaves no range at all).
+ */
+function dragRange(anchor: number, rawBeat: number, snappedBeat: number, step: number, totalBeats: number): RulerMoveIntent {
+  const minStep = step || 0.25;
+  let lo = Math.min(anchor, snappedBeat);
+  let hi = Math.max(anchor, snappedBeat);
+  if (hi - lo < minStep) {
+    if (rawBeat >= anchor) {
+      lo = anchor;
+      hi = anchor + minStep;
+    } else {
+      lo = anchor - minStep;
+      hi = anchor;
+    }
+  }
+  if (lo < 0) [lo, hi] = [0, Math.max(hi, minStep)];
+  if (totalBeats > minStep && hi > totalBeats) [lo, hi] = [Math.min(lo, totalBeats - minStep), totalBeats];
+  return { kind: 'setInOut', inBeat: lo, outBeat: hi };
+}
+
 export function finishRulerDrag(
   drag: RulerDrag,
   cursorBeat: number,
@@ -256,6 +272,7 @@ export function finishRulerDrag(
   if (drag.mode === 'scrub') return { kind: 'seek', beat: cursorBeat };
   if (drag.mode === 'press') return { kind: 'seek', beat: drag.anchorBeat };
   if (drag.mode === 'cycle-move' && !drag.moved) return { kind: 'toggleLoop' };
+  if (drag.mode === 'cycle-edge' && !drag.moved) return drag.click;
   if (drag.mode === 'inout') {
     if (!hasValidInOut) return { kind: 'none' };
     return loopRange ? { kind: 'refreshLoop' } : { kind: 'setLoopTrue' };

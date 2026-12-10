@@ -1248,6 +1248,35 @@ test('timeline gesture state transitions compute ruler intents, trim bounds, and
   assert.deepEqual(finishRulerDrag(pressStart, 8, false, false), { kind: 'seek', beat: 8 });
   assert.deepEqual(finishRulerDrag(pressMoved.nextDrag, 12, true, false), { kind: 'setLoopTrue' });
 
+  // A short drag never snaps to an empty range: it is one snap step long, toward the pointer.
+  const ruler = (x: number, rawBeat: number, snappedBeat: number) => ({
+    x,
+    rawBeat,
+    snappedBeat,
+    step: 4,
+    totalBeats: 128,
+    inBeat: null,
+    outBeat: null,
+    snapShift: (b: number) => b,
+  });
+  assert.deepEqual(stepRulerDrag(pressStart, ruler(90, 9, 8)).intent, { kind: 'setInOut', inBeat: 8, outBeat: 12 });
+  assert.deepEqual(stepRulerDrag(pressStart, ruler(70, 7, 8)).intent, { kind: 'setInOut', inBeat: 4, outBeat: 8 });
+  assert.deepEqual(stepRulerDrag({ mode: 'inout', anchorBeat: 2 }, ruler(10, 1, 0)).intent, {
+    kind: 'setInOut',
+    inBeat: 0,
+    outBeat: 4,
+  });
+
+  // A click on an edge of the range acts as a click beside it; a drag resizes.
+  const edge = { mode: 'cycle-edge' as const, edge: 'in' as const, x0: 100, moved: false, click: { kind: 'toggleLoop' as const } };
+  const edgeRuler = { ...ruler(101, 10, 10), step: 1, inBeat: 10, outBeat: 20 };
+  const still = stepRulerDrag(edge, edgeRuler);
+  assert.deepEqual(still.intent, { kind: 'none' });
+  assert.deepEqual(finishRulerDrag(still.nextDrag, 0, true, false), { kind: 'toggleLoop' });
+  const dragged = stepRulerDrag(edge, { ...edgeRuler, x: 80, rawBeat: 8, snappedBeat: 8 });
+  assert.deepEqual(dragged.intent, { kind: 'setInOut', inBeat: 8, outBeat: 20 });
+  assert.deepEqual(finishRulerDrag(dragged.nextDrag, 0, true, true), { kind: 'refreshLoop' });
+
   const placement = {
     id: 1,
     track_id: 'song',
@@ -1343,4 +1372,39 @@ test('buildLibraryPathIndex resolves main and stem paths in O(1)', () => {
     libraryIndex: index,
   });
   assert.equal(stemLabel.displayName, 'Track (Vocals) - Artist');
+});
+
+test('keyshift snaps to the chosen step, formats as semitones, and finds songs to make jump', async () => {
+  const { formatSemitones, snapSemitones, songKeyshiftMotion, songsToJump } = await import('../src/lib/keyshift.ts');
+  assert.equal(snapSemitones(2.3, 1), 2);
+  assert.equal(snapSemitones(2.3, 0.5), 2.5);
+  assert.equal(snapSemitones(2.337, 0), 2.34);
+  assert.equal(snapSemitones(-0.2, 1), 0);
+  assert.equal(snapSemitones(40, 1), 12);
+  assert.equal(formatSemitones(2), '+2 st');
+  assert.equal(formatSemitones(-1.5), '-1.5 st');
+  assert.equal(formatSemitones(0), '0 st');
+
+  const kf = (beat: number, value: number, song: number, curve: unknown = 'Linear') => ({
+    time: { beat, sample: beat * 1000 },
+    value,
+    curve,
+    origin: { node_id: 0, byte_start: 0, byte_end: 0, template_call_id: null, stmt_id: 0, song },
+  });
+  const mix = (keyframes: unknown[]) =>
+    ({
+      automations: [
+        { target: { DeckInsertFx: { deck: 'A', fx_id: 'pitch', param: 'shift' } }, default_value: 0, keyframes },
+        { target: { DeckFader: { deck: 'A' } }, default_value: 1, keyframes: [kf(0, 1, 1), kf(4, 0, 1)] },
+      ],
+    }) as never;
+  const jumping = mix([kf(0, 2, 1, 'Step'), kf(8, 0, 1)]);
+  assert.equal(songKeyshiftMotion(jumping, 1), 'jump');
+  assert.equal(songKeyshiftMotion(jumping, 2), null);
+  // A point added to song 1 glides into it: song 1 must be made to jump; song 2 is untouched.
+  const drawn = mix([kf(0, 2, 1, 'Step'), kf(8, 0, 1), kf(12, 3, 1), kf(40, 1, 2), kf(48, 0, 2)]);
+  assert.equal(songKeyshiftMotion(drawn, 1), 'glide');
+  const before = mix([kf(0, 2, 1, 'Step'), kf(8, 0, 1), kf(40, 1, 2), kf(48, 0, 2)]);
+  assert.deepEqual(songsToJump(before, drawn), [1]);
+  assert.deepEqual(songsToJump(drawn, drawn), []);
 });

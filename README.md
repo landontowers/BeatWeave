@@ -7,9 +7,10 @@ same mix both ways.
 
 Developed on both **macOS** and **Linux**; keep both working.
 
-Design docs: [feasibility](docs/FEASIBILITY.md), [backend](docs/BACKEND_DESIGN.md),
-[GUI](docs/GUI_DESIGN.md), [design language](docs/DESIGN_LANGUAGE.md),
-[v2: transitions, setlists & live playback](docs/V2_DESIGN.md).
+Design docs: [backend](docs/BACKEND_DESIGN.md),
+[GUI](docs/GUI_DESIGN.md), and [design language](docs/DESIGN_LANGUAGE.md).
+
+![BeatWeave Setlist View](docs/images/setlist-view.png)
 
 ## Prerequisites
 
@@ -83,6 +84,16 @@ cargo run -p mix-tauri --no-default-features
 For `cargo run`, rebuild `ui/dist` after changing anything under `ui/` (`tauri dev` hot-reloads UI changes automatically). The tests synthesize their own audio, so
 they need nothing in `examples/` or `songs/`.
 
+### Installing on macOS
+
+The macOS app is signed ad hoc, not notarized by Apple, so the first time you open a downloaded
+copy macOS blocks it ("can't be opened" or "is damaged"). Allow it once, either way:
+
+- Open it, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- Or, after copying it to Applications: `xattr -dr com.apple.quarantine /Applications/BeatWeave.app`
+
+An app you build yourself opens without this, since it was never downloaded.
+
 ---
 
 ## User Guide
@@ -106,6 +117,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
 - **Set** shows the whole set in the timeline, every deck, song and transition, built from the
   saved transitions. Try things freely there: changes in the Set view are not kept. To keep one,
   edit that transition.
+
+![BeatWeave Setlist view](docs/screenshots/setlist.png)
 
 - **Start:** **New setlist**, **Open setlist**, or **Import a v1 mix…**. Importing saves each
   overlap between two songs in the mix as a transition, and keeps a gap (the first song
@@ -143,6 +156,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   **Discard** leaves it unchanged. **Save & next →** saves and opens the next transition in the
   setlist. The editor opens with the overlap set as the loop range and Loop on, so **Space**
   repeats the transition while you work. Drag on the ruler to loop just part of it.
+
+![BeatWeave Transition editor](docs/screenshots/transition.png)
 - **Add extra audio to a transition:** in the editor, use **+ Add Deck** and put audio on deck
   C or D. It can be another song from the library, or one of its stems: solo it with **S**, or
   an effect on just one stem mutes the others. It can also be an acapella or sample, or a file
@@ -177,6 +192,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   Previous goes back to the song's start; press it again near the start for the song before.
   Next skips to the transition into the next song. Below that, **Up next** shows the next song,
   how long until it comes in, and which transition brings it in.
+
+![BeatWeave Now Playing card](docs/screenshots/nowplaying.png)
 - **Set timeline** opens the whole set in the Set view.
 - **Export…** renders the set as it plays now to 24-bit FLAC or MP3 in `exports/<name>/` beside the
   setlist file. With **CUE sheet and tracklist** on (the default), it also writes a `.cue` and a
@@ -186,7 +203,7 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
 - Transitions and song grid fixes are saved in the library data folder
   (macOS `~/Library/Application Support/BeatWeave`, Linux `~/.local/share/beatweave`;
   `DJMIX_DATA_DIR` overrides it), so every setlist can use them. Setlists are `.set` files kept
-  wherever you like. See [the v2 design](docs/V2_DESIGN.md).
+  wherever you like. See [the backend design](docs/BACKEND_DESIGN.md) and [the GUI design](docs/GUI_DESIGN.md).
 
 ### 1. Projects & Track Library
 
@@ -221,6 +238,8 @@ The **Setlist | Transition | Set** switch at the left of the top bar picks one o
   - Set **Target Deck** (`A`–`D`) and click **+** on any track (or click **+** inside a deck header) to append it cleanly at the next measure boundary, or **drag & drop** a track straight onto any deck lane at the exact beat you want.
 
 ### 2. Timeline, Waveforms & Decks
+
+![BeatWeave Set timeline view](docs/screenshots/timeline.png)
 
 - **Dual-band waveforms:** Audio is colored by frequency energy—low end (`< 250 Hz`) in **warm orange** and mids/highs (`>= 250 Hz`) in **sky cyan**—with zoom-adaptive beat and bar ticks along the top/bottom edges of each clip.
 - **Clip badges:** Each clip header displays `<song_name> - <artist_name> - <bpm> - <key>` with an emerald key badge next to the tempo. When time-stretched away from native tempo, it shows `<fileBpm> → <playBpm> BPM (<delta>%)`.
@@ -312,6 +331,8 @@ BeatWeave integrates local 4-stem separation (**Vocals**, **Drums**, **Bass**, *
 - **Portable Setlist Bundles (`.djmix.zip`):** Export/import from the **Setlist** view packages the `.set` file, library songs, saved transitions & variants, extra clip audio, beat-grid overrides, and optional separated stems for moving a set between machines.
 - **Feedback & Diagnostic Logs:** Open the feedback/logs modal from the top bar to copy feedback, save a `.md` report or `.log` file, or click **Submit on GitHub…** to open a pre-filled GitHub issue.
 
+![BeatWeave Feedback and Diagnostic Logs modal](docs/screenshots/feedback.png)
+
 ### 8. `.mix` DSL & CLI (`djmix`)
 
 Every GUI action edits the underlying `.mix` text script atomically (and undoably) so you can mix visually, in code, or from the CLI:
@@ -342,7 +363,7 @@ CLI commands (`cargo run --release -p mix-cli -- <command>` or `djmix`):
 - `render <script.mix> [--from SEC] [--to SEC] [-o OUT.flac] [--name NAME] [--cue OUT.cue] [--solo DECK] [--click-track]` — render offline 24-bit FLAC.
 - `preview <script.mix> [--from SEC] [--to SEC] [--solo DECK] [--click-track]` — render and play a slice through the system audio output.
 - `export-meta <script.mix> --audio-name <FILE.flac> [--cue ...] [--json ...] [--txt ...]` — generate `.cue`, JSON, or TXT tracklists.
-- `set new | import | check | script | render | grid` — v2 setlists: start one from FLAC files, import a v1 mix (`set import old.mix new.set`), list its songs and transitions, print the `.mix` it plays as, render it (`--joint N` renders one transition), or fix a song's BPM and downbeat for every setlist (`set grid song.flac --bpm 125`). `--data <dir>` uses another library data folder.
+- `set new | import | check | script | render | grid` — setlists: start one from audio files, import a `.mix` (`set import old.mix new.set`), list its songs and transitions, print the `.mix` it plays as, render it (`--joint N` renders one transition), or fix a song's BPM and downbeat for every setlist (`set grid song.flac --bpm 125`). `--data <dir>` uses another library data folder.
 
 ### 9. Keyboard & Mouse Shortcuts
 

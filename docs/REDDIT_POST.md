@@ -40,7 +40,7 @@ Instead of recording a mix live in one take, BeatWeave lets you assemble a setli
 
 ### What I'm Looking For
 
-Since this is actively being developed (`v2.1`), I'd love honest feedback from real DJs and producers:
+Since this is actively being developed (`v1`), I'd love honest feedback from real DJs and producers:
 1. **Workflow & UX:** Does the Setlist → Transition → Set flow make sense when building a mix? Where do you get stuck?
 2. **Audio & Beatgrids:** How well do the BPM/downbeat detection, Rubber Band time-stretching, and transitions sound on your tracks?
 3. **Stem Separation & Performance:** How does HTDemucs perform on your hardware, and are there any UI freezes or crashes?

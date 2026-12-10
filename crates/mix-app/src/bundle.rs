@@ -273,12 +273,14 @@ pub fn export_bundle_impl(
         });
     }
 
-    // 3. Collect extra clip audio files referenced by bundled transitions.
+    // 3. Collect extra clip audio files referenced by bundled transitions and by the songs'
+    //    track edits.
     let mut seen_media = HashSet::new();
     let mut media = Vec::new();
     let mut media_files: Vec<(String, PathBuf)> = Vec::new();
-    for t in &transitions_list {
-        for clip in &t.clips {
+    let clip_lists = transitions_list.iter().map(|t| &t.clips).chain(loaded.set.entries.iter().map(|e| &e.edit.clips));
+    for clips in clip_lists {
+        for clip in clips {
             all_hashes.insert(clip.hash.clone());
             if song_hashes.contains(&clip.hash) || !seen_media.insert(clip.hash.clone()) {
                 continue;
@@ -1053,6 +1055,7 @@ mod tests {
         set_a.master_bpm = Some(124.0);
         set_a.entries = vec![
             mix_set::SetEntry {
+                edit: Default::default(),
                 uid: 1,
                 hash: hash_a.clone(),
                 file: "Opening.flac".into(),
@@ -1060,6 +1063,7 @@ mod tests {
                 out: JointChoice::Transition(t1_alt_id.clone()),
             },
             mix_set::SetEntry {
+                edit: Default::default(),
                 uid: 2,
                 hash: hash_b.clone(),
                 file: "Middle.flac".into(),
@@ -1067,6 +1071,7 @@ mod tests {
                 out: JointChoice::Resolve,
             },
             mix_set::SetEntry {
+                edit: Default::default(),
                 uid: 3,
                 hash: hash_c.clone(),
                 file: "Finale.flac".into(),
@@ -1258,8 +1263,22 @@ mod tests {
 
         let mut set_a = Setlist::new("Real Audio Set");
         set_a.entries = vec![
-            mix_set::SetEntry { uid: 1, hash: ha, file: "One.flac".into(), bpm: None, out: JointChoice::Resolve },
-            mix_set::SetEntry { uid: 2, hash: hb, file: "Two.flac".into(), bpm: None, out: JointChoice::Resolve },
+            mix_set::SetEntry {
+                edit: Default::default(),
+                uid: 1,
+                hash: ha,
+                file: "One.flac".into(),
+                bpm: None,
+                out: JointChoice::Resolve,
+            },
+            mix_set::SetEntry {
+                edit: Default::default(),
+                uid: 2,
+                hash: hb,
+                file: "Two.flac".into(),
+                bpm: None,
+                out: JointChoice::Resolve,
+            },
         ];
         let set_path = a.root.join("Real Audio Set.set");
         mix_types::write_replace(&set_path, set_a.to_text()).unwrap();
@@ -1319,6 +1338,7 @@ mod tests {
         let mut set_a = Setlist::new("Light Bundle");
         set_a.entries = vec![
             mix_set::SetEntry {
+                edit: Default::default(),
                 uid: 1,
                 hash: ha.clone(),
                 file: "One.flac".into(),
@@ -1326,6 +1346,7 @@ mod tests {
                 out: JointChoice::Resolve,
             },
             mix_set::SetEntry {
+                edit: Default::default(),
                 uid: 2,
                 hash: hb.clone(),
                 file: "Two.flac".into(),
@@ -1383,5 +1404,65 @@ mod tests {
         assert_eq!(imported_c.songs_extracted, 0);
         assert_eq!(imported_c.media_restored, 1);
         assert_eq!(imported_c.notes.len(), 2);
+    }
+
+    #[test]
+    fn a_track_edits_clip_audio_and_effects_travel_in_the_bundle() {
+        let a = Machine::new("TrackEditA");
+        let (_, ha) = a.add_song_file("One.flac", b"song-one-bytes", 120.0, 5_644_800);
+        let (_, hb) = a.add_song_file("Two.flac", b"song-two-bytes", 120.0, 5_644_800);
+        let clip_src = a.root.join("vox.flac");
+        std::fs::write(&clip_src, b"vocal-clip-audio").unwrap();
+        let clip_hash = fingerprint_file(&clip_src).unwrap();
+        let store_a = TransitionStore::open(a.v2.transitions_dir()).unwrap();
+        store_a.keep_media(&clip_hash, &clip_src).unwrap();
+
+        // No saved transitions: the clip is only in the second song's track edit.
+        let mut set_a = Setlist::new("Track Edits");
+        set_a.insert(0, &ha, "One.flac");
+        set_a.insert(1, &hb, "Two.flac");
+        set_a.entries[1].edit.effects.push(mix_dsl::parse_effect_stmt("set eq.low = 30% at 40b").unwrap());
+        set_a.entries[1].edit.clips.push(Clip {
+            file: "vox.flac".into(),
+            hash: clip_hash.clone(),
+            bpm: 120.0,
+            downbeat_sec: 0.0,
+            start: 48.0,
+            cue: 0.0,
+            duration: 8.0,
+            props: vec![],
+            effects: vec![],
+        });
+        let set_path = a.root.join("Track Edits.set");
+        mix_types::write_replace(&set_path, set_a.to_text()).unwrap();
+        crate::setlist::setlist_open_impl(&a.v2, &a, set_path.to_string_lossy().into_owned()).unwrap();
+
+        let bundle = a.root.join("track.djmix.zip");
+        let exported = export_bundle_impl(&a.v2, &a, bundle.to_string_lossy().into_owned(), false, false).unwrap();
+        assert_eq!((exported.transitions, exported.media), (0, 1), "the track edit's clip is bundled");
+        let archive = ZipArchive::new(BufReader::new(File::open(&bundle).unwrap())).unwrap();
+        let media_name = format!("media/{clip_hash}.flac");
+        assert!(archive.file_names().any(|n| n == media_name), "missing {media_name}");
+
+        // Another machine with the songs but not the clip gets both the clip and the edit.
+        let b = Machine::new("TrackEditB");
+        b.add_song_file("One.flac", b"song-one-bytes", 120.0, 5_644_800);
+        b.add_song_file("Two.flac", b"song-two-bytes", 120.0, 5_644_800);
+        let imported = import_bundle_impl(
+            &b.v2,
+            &b,
+            bundle.to_string_lossy().into_owned(),
+            b.root.join("Sets").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        assert_eq!(imported.media_restored, 1);
+        assert!(b.v2.store().unwrap().media_file(&clip_hash).is_some());
+        let set_b = crate::setlist::read_setlist(Path::new(&imported.setlist_path)).unwrap();
+        assert_eq!(set_b.entries[1].edit, set_a.entries[1].edit);
+        let json = serde_json::to_value(&imported.view).unwrap();
+        assert!(json["error"].is_null(), "{}", json["error"]);
+        // And it plays: the setlist's mix has the clip on its own deck.
+        let preview = std::fs::read_to_string(crate::setlist::setlist_preview_impl(&b.v2, &b).unwrap()).unwrap();
+        assert!(preview.contains("on deck C") && preview.contains("set eq.low = 30% at 40b"), "{preview}");
     }
 }

@@ -19,9 +19,9 @@ use crate::LibrarySongs;
 use mix_library::LibraryEntry;
 use mix_set::{
     ChainJointOwner, ChainSubSet, ClipFiles, CompiledSet, FoundSong, GridOverrides, JointChoice, JointKind, Keep,
-    ResizeRoom, SetChain, SetError, Setlist, SongSource, Transition, TransitionStore, WithGrids, check_live_edit,
-    compile_setlist, default_data_dir, flatten_chain, import_mix, is_rendered, read_workspace, resize_workspace,
-    transition_workspace_with,
+    ResizeRoom, SetChain, SetError, Setlist, SongSource, TrackContext, Transition, TransitionStore, WithGrids,
+    check_live_edit, compile_setlist, default_data_dir, flatten_chain, import_mix, is_rendered, read_track_workspace,
+    read_workspace, resize_workspace, track_workspace, transition_workspace_with,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,15 +82,18 @@ struct Session {
     editing: Option<Editing>,
 }
 
-/// A transition open in the editor.
+/// A transition open in the editor, or a track with the transitions either side of it.
 #[derive(Clone)]
 struct Editing {
     setlist: PathBuf,
     from_uid: u64,
     to_uid: u64,
     kind: JointKind,
-    original: Transition,
+    /// The transition as opened (none for a track).
+    original: Option<Transition>,
     workspace: PathBuf,
+    /// For a track: its uid, and what its working mix was made from.
+    track: Option<(u64, TrackContext)>,
 }
 
 impl Default for V2State {
@@ -323,6 +326,8 @@ pub struct EditingView {
     name: String,
     id: String,
     workspace: String,
+    /// The song whose track is open, when it is a track rather than a transition.
+    track_uid: Option<u64>,
 }
 
 fn kind_str(kind: JointKind) -> &'static str {
@@ -339,10 +344,19 @@ impl Editing {
             setlist: self.setlist.to_string_lossy().into_owned(),
             from_uid: self.from_uid,
             to_uid: self.to_uid,
-            kind: kind_str(self.kind),
-            name: self.original.name.clone(),
-            id: self.original.id.clone(),
+            kind: if self.track.is_some() { "track" } else { kind_str(self.kind) },
+            name: match (&self.original, &self.track) {
+                (Some(t), _) => t.name.clone(),
+                (None, Some((uid, ctx))) => ctx
+                    .songs
+                    .iter()
+                    .find(|(u, _, _)| u == uid)
+                    .map_or_else(String::new, |(_, _, file)| file_stem(file).to_string()),
+                (None, None) => String::new(),
+            },
+            id: self.original.as_ref().map_or_else(String::new, |t| t.id.clone()),
             workspace: self.workspace.to_string_lossy().into_owned(),
+            track_uid: self.track.as_ref().map(|(uid, _)| *uid),
         }
     }
 }
@@ -1033,17 +1047,31 @@ pub struct SetlistExported {
 /// Renders the open setlist, as it plays now, to `<setlist folder>/exports/<name>/<name>.<flac|mp3>`,
 /// with a CUE sheet and a tracklist when `cue_sheet` is set. Rendering uses an engine
 /// of its own, so playback carries on meanwhile. Progress goes to `progress` (0 to 1).
+#[allow(clippy::too_many_arguments)]
 pub fn setlist_export_impl(
     v2: &V2State,
     app: &dyn AppAccess,
     name: String,
     format: mix_analysis::ExportFormat,
     cue_sheet: bool,
+    songs: Option<(usize, usize)>,
     progress: &mut dyn FnMut(f64),
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<SetlistExported, String> {
     let path = current_path(v2)?;
-    let loaded = Loaded::open(v2, app, &path)?;
+    let mut loaded = Loaded::open(v2, app, &path)?;
+    // Part of the set: those songs (and the transitions between them) as a set of their own, so
+    // the first plays from its start and the last to its end, with their track edits.
+    if let Some((first, last)) = songs {
+        let n = loaded.set.entries.len();
+        if first > last || last >= n {
+            return Err(format!("songs {} to {} are not in the setlist of {n}", first + 1, last + 1));
+        }
+        if (first, last) != (0, n - 1) {
+            loaded.set.entries = loaded.set.entries[first..=last].to_vec();
+            loaded.chain = None;
+        }
+    }
     let compiled = loaded.compile().map_err(|e| format!("the setlist can't be built: {e}"))?;
     let view = build_view(v2, &loaded, &path)?;
     let safe = mix_engine::safe_file_name(&name, &mix_engine::safe_file_name(&loaded.set.name, "setlist"));
@@ -1188,8 +1216,9 @@ pub fn transition_edit_impl(v2: &V2State, app: &dyn AppAccess, joint: usize) -> 
         from_uid: j.from_uid,
         to_uid: j.to_uid,
         kind: j.kind,
-        original,
+        original: Some(original),
         workspace: workspace.clone(),
+        track: None,
     });
     Ok(workspace.to_string_lossy().into_owned())
 }
@@ -1203,10 +1232,11 @@ pub fn transition_save_impl(
 ) -> Result<TransitionSaved, String> {
     let _one = v2.one_change();
     let editing = v2.session.relock().editing.clone().ok_or("no transition is being edited")?;
+    let original = editing.original.clone().ok_or("a track is being edited, not a transition")?;
     let mut loaded = Loaded::open(v2, app, &editing.setlist)?;
     let src = std::fs::read_to_string(&editing.workspace).ctx(format!("reading {}", editing.workspace.display()))?;
     let edited = with_clip_files(&loaded.store, &editing.workspace, |files| {
-        read_workspace(&src, &editing.original, &loaded.set.fx, &loaded.songs(), files)
+        read_workspace(&src, &original, &loaded.set.fx, &loaded.songs(), files)
     })
     .map_err(|e| e.to_string())?;
     v2.invalidate_caches();
@@ -1228,25 +1258,14 @@ pub fn transition_save_impl(
         ));
     }
 
-    let mut t = edited.transition;
+    let t = edited.transition;
     let saved_id = match (&variant_name, editing.kind) {
         (Some(name), _) => {
             let name = if name.trim().is_empty() { format!("{} (variant)", t.name) } else { name.trim().to_string() };
             loaded.store.save_as_variant(&t, &name)
         }
         (None, JointKind::Saved) => loaded.store.save(t),
-        (None, _) => {
-            // Saving an auto transition makes a new one.
-            t.id = String::new();
-            t.revision = 0;
-            t.is_default = false;
-            t.name = format!(
-                "{} into {}",
-                t.from.file.rsplit_once('.').map_or(t.from.file.as_str(), |(s, _)| s),
-                t.to.file.rsplit_once('.').map_or(t.to.file.as_str(), |(s, _)| s)
-            );
-            loaded.store.save(t)
-        }
+        (None, _) => loaded.store.save(as_new_transition(t)),
     }
     .map_err(|e| e.to_string())?;
     v2.invalidate_caches();
@@ -1285,28 +1304,8 @@ pub fn transition_save_impl(
             loaded = Loaded::open(v2, app, &editing.setlist)?;
         } else {
             loaded.set.entries[i].out = choice;
-            // Song tempos belong to the setlist: one changed in the editor is changed here too.
-            let changed: Vec<(usize, f64)> = {
-                let songs = loaded.songs();
-                edited
-                    .tempos
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, &tempo)| {
-                        let e = &loaded.set.entries[i + k];
-                        let now = e.bpm.or(loaded.set.master_bpm).or(songs.song(&e.hash).map(|s| s.bpm))?;
-                        if tempo <= 0.0 || (tempo - now).abs() <= 0.005 {
-                            return None;
-                        }
-                        let name = e.file.rsplit_once('.').map_or(e.file.as_str(), |(s, _)| s);
-                        notes.push(format!("{name} now plays at {tempo:.2} BPM in this setlist (it was {now:.2})"));
-                        Some((i + k, (tempo * 1000.0).round() / 1000.0))
-                    })
-                    .collect()
-            };
-            for (at, tempo) in changed {
-                loaded.set.entries[at].bpm = Some(tempo);
-            }
+            let songs = WithGrids { songs: &loaded.lib.songs, grids: &loaded.grids };
+            carry_tempos(&mut loaded.set, &songs, i, &edited.tempos, &mut notes);
             commit(v2, &editing.setlist, before, &loaded)?;
         }
     } else {
@@ -1327,6 +1326,138 @@ pub fn transition_save_impl(
     Ok(TransitionSaved { view, notes })
 }
 
+/// An auto transition edited by hand, as a new saved transition of its pair.
+fn as_new_transition(mut t: Transition) -> Transition {
+    t.id = String::new();
+    t.revision = 0;
+    t.is_default = false;
+    t.name = format!("{} into {}", file_stem(&t.from.file), file_stem(&t.to.file));
+    t
+}
+
+fn file_stem(file: &str) -> &str {
+    file.rsplit_once('.').map_or(file, |(s, _)| s)
+}
+
+/// Song tempos belong to the setlist: those the editor changed (`tempos`, for the songs from
+/// setlist index `first` on) are changed in `set` too, with a note for each.
+fn carry_tempos(set: &mut Setlist, songs: &dyn SongSource, first: usize, tempos: &[f64], notes: &mut Vec<String>) {
+    let mut changed = Vec::new();
+    for (k, &tempo) in tempos.iter().enumerate() {
+        let Some(e) = set.entries.get(first + k) else { continue };
+        let Some(now) = e.bpm.or(set.master_bpm).or(songs.song(&e.hash).map(|s| s.bpm)) else { continue };
+        if tempo <= 0.0 || (tempo - now).abs() <= 0.005 {
+            continue;
+        }
+        notes.push(format!("{} now plays at {tempo:.2} BPM in this setlist (it was {now:.2})", file_stem(&e.file)));
+        changed.push((first + k, (tempo * 1000.0).round() / 1000.0));
+    }
+    for (at, tempo) in changed {
+        set.entries[at].bpm = Some(tempo);
+    }
+}
+
+/// Opens the track of song `uid` in a working mix: the whole song, with the song before it from
+/// a few bars before the transition into it and the song after it until a few bars after the
+/// transition out. Returns its path, for the timeline to open.
+pub fn track_edit_impl(v2: &V2State, app: &dyn AppAccess, uid: u64) -> Result<String, String> {
+    let _one = v2.one_change();
+    let path = current_path(v2)?;
+    if is_chain_path(&path) {
+        return Err("tracks are edited in their own setlist: open it instead of the chain".into());
+    }
+    let loaded = Loaded::open(v2, app, &path)?;
+    let focus = loaded.set.index_of(uid).ok_or("the setlist has no such song")?;
+    let compiled = loaded.compile().map_err(|e| e.to_string())?;
+    let media = |hash: &str| loaded.store.media_file(hash);
+    let (script, ctx) =
+        track_workspace(&loaded.set, &compiled, focus, &loaded.songs(), &media).map_err(|e| e.to_string())?;
+    v2.invalidate_caches();
+    let dir = v2.workspace_dir();
+    std::fs::create_dir_all(&dir).ctx(format!("creating {}", dir.display()))?;
+    let workspace = dir.join("track.mix");
+    mix_types::write_replace(&workspace, script).ctx(format!("writing {}", workspace.display()))?;
+    v2.session.relock().editing = Some(Editing {
+        setlist: path,
+        from_uid: ctx.songs[0].0,
+        to_uid: ctx.songs[ctx.songs.len() - 1].0,
+        kind: JointKind::Saved,
+        original: None,
+        workspace: workspace.clone(),
+        track: Some((uid, ctx)),
+    });
+    Ok(workspace.to_string_lossy().into_owned())
+}
+
+/// Saves the track open in the editor: the song's track edit, its neighbours' (what was shown of
+/// them), and the transitions either side, each only when it changed. An auto transition changed
+/// by hand is saved as a new transition of its pair and picked at its joint.
+pub fn track_save_impl(v2: &V2State, app: &dyn AppAccess) -> Result<TransitionSaved, String> {
+    let _one = v2.one_change();
+    let editing = v2.session.relock().editing.clone().ok_or("no track is being edited")?;
+    let (_, ctx) = editing.track.clone().ok_or("no track is being edited")?;
+    let mut loaded = Loaded::open(v2, app, &editing.setlist)?;
+    let src = std::fs::read_to_string(&editing.workspace).ctx(format!("reading {}", editing.workspace.display()))?;
+    let edited = with_clip_files(&loaded.store, &editing.workspace, |files| {
+        read_track_workspace(&src, &ctx, &loaded.songs(), files)
+    })
+    .map_err(|e| e.to_string())?;
+    let first = loaded.set.index_of(ctx.songs[0].0);
+    let same_songs = first.is_some_and(|first| {
+        ctx.songs.iter().enumerate().all(|(r, (uid, hash, _))| {
+            loaded.set.entries.get(first + r).is_some_and(|e| e.uid == *uid && &e.hash == hash)
+        })
+    });
+    let Some(first) = first.filter(|_| same_songs) else {
+        return Err("the setlist changed while editing: discard this edit and open the track again".into());
+    };
+    v2.invalidate_caches();
+    for (hash, path) in &edited.clip_files {
+        if !loaded.lib.names.contains_key(hash) || is_rendered(&path.to_string_lossy()) {
+            loaded.store.keep_media(hash, path).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut notes = edited.notes;
+    for (hash, grid) in &edited.grids {
+        loaded.grids.set(hash, grid.clone()).map_err(|e| e.to_string())?;
+        notes.push(format!(
+            "{}: song grid set to {:.2} BPM, first downbeat {:.3}s, for every setlist",
+            grid.file, grid.bpm, grid.downbeat_sec
+        ));
+    }
+
+    let before = loaded.set.to_text();
+    for (r, t) in edited.transitions.into_iter().enumerate() {
+        let (original, kind) = &ctx.transitions[r];
+        if t.same_as(original) {
+            continue;
+        }
+        let saved = if *kind == JointKind::Saved { t } else { as_new_transition(t) };
+        let id = loaded.store.save(saved).map_err(|e| e.to_string())?;
+        let is_default = loaded.store.get(&id).is_some_and(|t| t.is_default);
+        loaded.set.entries[first + r].out = if is_default { JointChoice::Resolve } else { JointChoice::Transition(id) };
+    }
+    v2.invalidate_caches();
+    for (r, edit) in edited.edits.into_iter().enumerate() {
+        loaded.set.entries[first + r].edit = edit;
+    }
+    {
+        let songs = WithGrids { songs: &loaded.lib.songs, grids: &loaded.grids };
+        carry_tempos(&mut loaded.set, &songs, first, &edited.tempos, &mut notes);
+    }
+    commit(v2, &editing.setlist, before, &loaded)?;
+    let current = {
+        let mut s = v2.session.relock();
+        s.editing = None;
+        s.path.clone()
+    };
+    let view = match current {
+        Some(path) if path != editing.setlist => build_view(v2, &Loaded::open(v2, app, &path)?, &path)?,
+        _ => build_view(v2, &loaded, &editing.setlist)?,
+    };
+    Ok(TransitionSaved { view, notes })
+}
+
 /// The transition editor's working mix `script` with the transition made `length` beats long:
 /// its end moves (`keep_end` false) or its start (`keep_end` true), and its effects stretch to
 /// fit. Returns the new script for the timeline to load, so the change can be undone there.
@@ -1338,6 +1469,7 @@ pub fn transition_resize_impl(
     keep_end: bool,
 ) -> Result<String, String> {
     let editing = v2.session.relock().editing.clone().ok_or("no transition is being edited")?;
+    let original = editing.original.clone().ok_or("a track is being edited, not a transition")?;
     let loaded = Loaded::open(v2, app, &editing.setlist)?;
     let compiled = loaded.compile().map_err(|e| e.to_string())?;
     let i = compiled
@@ -1357,18 +1489,7 @@ pub fn transition_resize_impl(
     let room = ResizeRoom { a_from, b_until };
     let keep = if keep_end { Keep::End } else { Keep::Start };
     with_clip_files(&loaded.store, &editing.workspace, |files| {
-        resize_workspace(
-            script,
-            &editing.original,
-            &loaded.set,
-            a_bpm,
-            b_bpm,
-            &loaded.songs(),
-            files,
-            room,
-            length,
-            keep,
-        )
+        resize_workspace(script, &original, &loaded.set, a_bpm, b_bpm, &loaded.songs(), files, room, length, keep)
     })
     .map_err(|e| e.to_string())
 }
@@ -1572,6 +1693,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_track_is_edited_with_both_its_transitions_and_saved_to_its_setlist() {
+        let (tmp, v2, lib) = setup("track");
+        let dir = tmp.path();
+        let set_path = dir.join("t.set");
+        setlist_open_impl(&v2, &lib, set_path.to_string_lossy().into_owned()).unwrap();
+        let before = std::fs::read_to_string(&set_path).unwrap();
+
+        // Saved untouched, nothing changes: the auto transitions stay auto.
+        let ws = track_edit_impl(&v2, &lib, 2).unwrap();
+        let view = setlist_current_impl(&v2, &lib).unwrap().unwrap();
+        let editing = view.editing.as_ref().unwrap();
+        assert_eq!((editing.kind, editing.track_uid, editing.name.as_str()), ("track", Some(2), "bb"));
+        let src = std::fs::read_to_string(&ws).unwrap();
+        for id in ["play aa ", "play bb ", "play cc "] {
+            assert!(src.contains(id), "{src}");
+        }
+        let saved = track_save_impl(&v2, &lib).unwrap();
+        assert!(saved.notes.is_empty(), "{:?}", saved.notes);
+        let kinds: Vec<&str> = saved.view.joints.iter().map(|j| j.kind).collect();
+        assert_eq!(kinds, vec!["auto", "auto"]);
+        assert_eq!(std::fs::read_to_string(&set_path).unwrap(), before);
+        assert!(saved.view.editing.is_none());
+
+        // An effect in the middle of bb is bb's own, kept in the setlist.
+        let ws = track_edit_impl(&v2, &lib, 2).unwrap();
+        let src = std::fs::read_to_string(&ws).unwrap();
+        let at = src.find("play bb ").unwrap();
+        let body = at + src[at..].find("pitch_mode = key_lock\n").unwrap() + "pitch_mode = key_lock\n".len();
+        let edited = format!("{}    set eq.mid = 40% at 120b\n{}", &src[..body], &src[body..]);
+        std::fs::write(&ws, edited).unwrap();
+        let saved = track_save_impl(&v2, &lib).unwrap();
+        assert!(saved.notes.is_empty(), "{:?}", saved.notes);
+        let kinds: Vec<&str> = saved.view.joints.iter().map(|j| j.kind).collect();
+        assert_eq!(kinds, vec!["auto", "auto"], "the transitions were not touched");
+        let after = std::fs::read_to_string(&set_path).unwrap();
+        assert!(after.contains("set eq.mid = 40% at 120b"), "{after}");
+        let set = read_setlist(&set_path).unwrap();
+        assert_eq!(set.entries[1].edit.effects.len(), 1);
+
+        // It opens again with the effect on bb, and plays in the setlist.
+        let ws = track_edit_impl(&v2, &lib, 2).unwrap();
+        assert!(std::fs::read_to_string(&ws).unwrap().contains("set eq.mid = 40% at 120b"));
+        transition_cancel_impl(&v2).unwrap();
+        let preview = std::fs::read_to_string(setlist_preview_impl(&v2, &lib).unwrap()).unwrap();
+        assert!(preview.contains("set eq.mid = 40% at 120b"), "{preview}");
+    }
+
+    #[test]
     fn edit_save_variant_default_and_undo() {
         let (tmp, v2, lib) = setup("flow");
         let dir = tmp.path();
@@ -1761,6 +1930,7 @@ pub(crate) mod tests {
             "My set: take 1".into(),
             mix_analysis::ExportFormat::Flac,
             true,
+            None,
             &mut |f| last = f,
             &Default::default(),
         )
@@ -1776,6 +1946,43 @@ pub(crate) mod tests {
         assert!(cue.contains("TRACK 03 AUDIO") && cue.contains("TITLE \"Song cc\""), "{cue}");
         let txt = std::fs::read_to_string(out.join("My set_ take 1 tracklist.txt")).unwrap();
         assert!(txt.contains("00:00:00  Song aa") && txt.contains("00:01:36  Song bb"), "{txt}");
+
+        // One song alone, with its track edit: the whole song, and nothing of its neighbours.
+        let set_path = dir.join("t.set");
+        let mut set = read_setlist(&set_path).unwrap();
+        set.entries[1].edit.effects.push(mix_dsl::parse_effect_stmt("set eq.low = 30% at 40b").unwrap());
+        write_setlist(&set_path, &set).unwrap();
+        let done = setlist_export_impl(
+            &v2,
+            &lib,
+            "Just bb".into(),
+            mix_analysis::ExportFormat::Flac,
+            true,
+            Some((1, 1)),
+            &mut |_| {},
+            &Default::default(),
+        )
+        .unwrap();
+        let out = PathBuf::from(&done.dir);
+        let info = mix_analysis::read_flac_info(&out.join("Just bb.flac")).unwrap();
+        let secs = info.total_samples.unwrap() as f64 / info.sample_rate as f64;
+        assert!((secs - 128.0).abs() < 1.0, "{secs} s rendered, the song is 128 s");
+        let cue = std::fs::read_to_string(out.join("Just bb.cue")).unwrap();
+        assert!(cue.contains("TITLE \"Song bb\"") && !cue.contains("TRACK 02") && !cue.contains("Song aa"), "{cue}");
+        // A range must be inside the setlist.
+        let bad = setlist_export_impl(
+            &v2,
+            &lib,
+            "x".into(),
+            mix_analysis::ExportFormat::Flac,
+            false,
+            Some((2, 3)),
+            &mut |_| {},
+            &Default::default(),
+        );
+        assert!(bad.is_err());
+        // The open setlist itself is untouched.
+        assert_eq!(read_setlist(&set_path).unwrap().entries.len(), 3);
     }
 
     #[test]
@@ -1852,6 +2059,7 @@ pub(crate) mod tests {
         let mut set_a = Setlist::new("Warmup");
         set_a.master_bpm = Some(122.0);
         set_a.entries.push(mix_set::SetEntry {
+            edit: Default::default(),
             uid: 1,
             hash: "aa".into(),
             file: "aa.flac".into(),
@@ -1859,6 +2067,7 @@ pub(crate) mod tests {
             out: JointChoice::Resolve,
         });
         set_a.entries.push(mix_set::SetEntry {
+            edit: Default::default(),
             uid: 2,
             hash: "bb".into(),
             file: "bb.flac".into(),
@@ -1870,6 +2079,7 @@ pub(crate) mod tests {
         let mut set_b = Setlist::new("Peak");
         set_b.master_bpm = Some(128.0);
         set_b.entries.push(mix_set::SetEntry {
+            edit: Default::default(),
             uid: 1,
             hash: "cc".into(),
             file: "cc.flac".into(),

@@ -1,6 +1,6 @@
 # BeatWeave Design Language & UX Specification (v1.1)
 
-> **Scope:** Canonical UX architecture, critique & replacement of prototype testing components, visual token system, interaction state machines, and Svelte 5 component blueprint for BeatWeave (`mix-tauri` + `ui`). *(In v2.1, `SetlistView.svelte` also uses a split header with a `File ▾` menu, hover-revealed song row actions, left-rail transition connectors, and a `Feedback`/`Logs` modal in `StatusFooter`.)*
+> **Scope:** Canonical UX architecture, critique & replacement of prototype testing components, visual token system, interaction state machines, and Svelte 5 component blueprint for BeatWeave (`mix-tauri` + `ui`). *(`SetlistView.svelte` also uses a split header with a `File ▾` menu, hover-revealed song row actions, left-rail transition connectors, and a `Feedback`/`Logs` modal in `StatusFooter`.)*
 > **Theme Policy:** Single theme — **Studio Dark Mode only**. No light mode or runtime theme switching.
 > **Selected Layout Architecture:** **Proposal B — "Console Dock" (Refined with Per-Deck Track Headers, Master Tempo Strip, and Minimap Scrollbar)**.
 

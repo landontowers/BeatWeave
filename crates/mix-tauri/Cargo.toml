@@ -23,6 +23,12 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
+# Sets the Dock icon when the app runs outside its `.app` bundle (see `dock_icon`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+
 [features]
 # Serve the UI built into the binary from ui/dist. Without it the window loads the Vite dev server
 # at localhost:1420 instead, and stays white when none is running. On by default so a plain

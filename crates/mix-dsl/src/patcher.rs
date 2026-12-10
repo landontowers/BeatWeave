@@ -53,6 +53,10 @@ pub enum AstPatch {
     DeleteStatements { ids: Vec<u64> },
     /// Expands an `apply template(...)` call into explicit statements in place.
     UnrollTemplate { call_id: u64 },
+    /// Makes a song's pitch keyshift jump between its points (`curve step`) or glide.
+    SetSongKeyshiftMotion { song: u64, jump: bool },
+    /// Shifts a whole song by `semitones`, replacing its keyshift (`0` removes it).
+    SetSongKeyshift { song: u64, semitones: f64 },
 }
 
 fn resolve_keyframe_text(
@@ -96,6 +100,15 @@ pub fn apply_patch_with_mix(src: &str, mix: Option<&CompiledMix>, patch: &AstPat
         AstPatch::SetSegmentCurve { left, right, curve } => {
             return crate::song_edit::set_segment_curve(src, left, right, curve.as_deref());
         }
+        AstPatch::SetSongKeyshiftMotion { song, jump } => {
+            let mix =
+                mix.ok_or_else(|| DslError::Patch("the mix must compile before changing keyshift motion".into()))?;
+            return crate::song_edit::set_song_keyshift_motion(src, mix, *song, *jump);
+        }
+        AstPatch::SetSongKeyshift { song, semitones } => {
+            let mix = mix.ok_or_else(|| DslError::Patch("the mix must compile before shifting a song".into()))?;
+            return crate::song_edit::set_song_keyshift(src, mix, *song, *semitones);
+        }
         AstPatch::ExtendFromPoint { anchor, replacement, value, beat, beat_is_after } => {
             let text =
                 resolve_keyframe_text(src, mix, anchor.stmt_id, anchor.song, replacement, value.as_deref(), *beat)?;
@@ -111,6 +124,8 @@ pub fn apply_patch_with_mix(src: &str, mix: Option<&CompiledMix>, patch: &AstPat
         | AstPatch::InsertRampPoint { .. }
         | AstPatch::ConnectKeyframes { .. }
         | AstPatch::SetSegmentCurve { .. }
+        | AstPatch::SetSongKeyshiftMotion { .. }
+        | AstPatch::SetSongKeyshift { .. }
         | AstPatch::ExtendFromPoint { .. } => unreachable!(),
         AstPatch::ReplaceSpan { byte_start, byte_end, replacement } => (*byte_start, *byte_end, replacement.as_str()),
         AstPatch::UpdateKeyframe { origin, replacement, value, beat } => {

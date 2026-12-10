@@ -377,6 +377,7 @@ const SAMPLE_SETLIST_VIEW: SetlistView = {
     name: 'Auto',
     id: 't1',
     workspace: '/tmp/ws.mix',
+    track_uid: null,
   },
   live_rules: {
     lock_min_beats: 16,

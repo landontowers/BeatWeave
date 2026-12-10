@@ -201,6 +201,7 @@
       "name",
       "setlist",
       "to_uid",
+      "track_uid",
       "workspace"
     ],
     "live_rules": [

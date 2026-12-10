@@ -261,6 +261,135 @@ pub fn set_segment_curve(
     }
 }
 
+/// The script's name for a curve, or `None` for a straight line.
+fn curve_text(curve: &mix_types::CurveType) -> Option<String> {
+    use mix_types::CurveType as C;
+    match curve {
+        C::Linear => None,
+        C::SCurve => Some("s_curve".into()),
+        C::SCurveWeighted { tension } => Some(format!("s_curve({tension:.2})")),
+        C::Exponential { tension } if (tension - 2.0).abs() < 1e-9 => Some("exp".into()),
+        C::Exponential { tension } => Some(format!("exp({tension:.2})")),
+        C::Logarithmic { tension } if (tension - 2.0).abs() < 1e-9 => Some("log".into()),
+        C::Logarithmic { tension } => Some(format!("log({tension:.2})")),
+        C::Step => Some("step".into()),
+    }
+}
+
+/// Makes a song's pitch keyshift jump between its points (`jump`: every segment holds its
+/// key until the next point, `curve step`) or glide (`step` segments become straight lines;
+/// other curve shapes stay). The song's keyshift statements are rewritten in its block as
+/// ramps on its own beat grid. Unchanged when there is nothing to change.
+pub fn set_song_keyshift_motion(
+    src: &str,
+    mix: &CompiledMix,
+    placement_id: u64,
+    jump: bool,
+) -> Result<String, DslError> {
+    let placement = find_placement(mix, placement_id)?;
+    let target =
+        ParamTarget::DeckInsertFx { deck: placement.deck.clone(), fx_id: "pitch".into(), param: "shift".into() };
+    let Some(track) = mix.automations.iter().find(|a| a.target == target) else { return Ok(src.to_string()) };
+    let mine: Vec<usize> = (0..track.keyframes.len())
+        .filter(|&i| track.keyframes[i].origin.as_ref().is_some_and(|o| o.song == Some(placement_id)))
+        .collect();
+    if mine.iter().any(|&i| track.keyframes[i].origin.as_ref().is_some_and(|o| o.template_call_id.is_some())) {
+        return Err(DslError::Patch("this song's keyshift comes from a template: unroll the template first".into()));
+    }
+    let joined = |i: usize| mine.contains(&(i + 1)) && track.is_connected_segment(i);
+    let wanted = |c: &mix_types::CurveType| match (jump, c) {
+        (true, _) => mix_types::CurveType::Step,
+        (false, mix_types::CurveType::Step) => mix_types::CurveType::Linear,
+        (false, other) => *other,
+    };
+    if mine.iter().all(|&i| !joined(i) || track.keyframes[i].curve == wanted(&track.keyframes[i].curve)) {
+        return Ok(src.to_string());
+    }
+
+    let zero = zero_beat(placement);
+    let point = |i: usize| {
+        let k = &track.keyframes[i];
+        let v = format!("{:.4}", k.value);
+        let v = v.trim_end_matches('0').trim_end_matches('.');
+        format!("{} at {}", if v == "-0" { "0" } else { v }, fmt_signed_beats(k.time.beat - zero))
+    };
+    let mut lines = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut ramp = String::new();
+    for &i in &mine {
+        if run_start.is_none() {
+            run_start = Some(i);
+            ramp = format!("ramp pitch.shift from {}", point(i));
+        }
+        if joined(i) {
+            ramp.push_str(&format!(" to {}", point(i + 1)));
+            if let Some(c) = curve_text(&wanted(&track.keyframes[i].curve)) {
+                ramp.push_str(&format!(" curve {c}"));
+            }
+            continue;
+        }
+        // The run ends here: a lone point keeps its own kind.
+        if run_start == Some(i) {
+            let k = &track.keyframes[i];
+            let kw = if k.connect_prev || k.connect_next { "set" } else { "point" };
+            lines.push(format!("{kw} pitch.shift = {}", point(i)));
+        } else {
+            lines.push(std::mem::take(&mut ramp));
+        }
+        run_start = None;
+    }
+
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let (play_stmt, _) = index.play_for(placement)?;
+    let mut ids: Vec<NodeId> =
+        mine.iter().filter_map(|&i| track.keyframes[i].origin.as_ref().map(|o| o.stmt_id)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut edits = deletion_edits(src, &index, &ids)?;
+    edits.push(song_insert_edit(src, play_stmt, &lines));
+    apply_edits(src, edits)
+}
+
+/// Shifts a whole song by `semitones`: its keyshift becomes one flat line at that value from its
+/// first beat to its last, replacing any keyshift it had. `0` just removes its keyshift.
+pub fn set_song_keyshift(src: &str, mix: &CompiledMix, placement_id: u64, semitones: f64) -> Result<String, DslError> {
+    if !semitones.is_finite() {
+        return Err(DslError::Patch("the keyshift must be a number of semitones".into()));
+    }
+    let placement = find_placement(mix, placement_id)?;
+    let target =
+        ParamTarget::DeckInsertFx { deck: placement.deck.clone(), fx_id: "pitch".into(), param: "shift".into() };
+    let mut ids: Vec<NodeId> = Vec::new();
+    for k in mix.automations.iter().filter(|a| a.target == target).flat_map(|a| &a.keyframes) {
+        let Some(o) = k.origin.as_ref().filter(|o| o.song == Some(placement_id)) else { continue };
+        if o.template_call_id.is_some() {
+            return Err(DslError::Patch(
+                "this song's keyshift comes from a template: unroll the template first".into(),
+            ));
+        }
+        ids.push(o.stmt_id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+
+    let ast = parse_script(src)?;
+    let index = StmtIndex::new(&ast);
+    let (play_stmt, _) = index.play_for(placement)?;
+    let mut edits = deletion_edits(src, &index, &ids)?;
+    let st = format!("{:.2}", semitones.clamp(-12.0, 12.0));
+    let st = st.trim_end_matches('0').trim_end_matches('.');
+    if st != "0" && st != "-0" {
+        let (from, to) = (placement.track_cue_in_beat, placement.track_cue_in_beat + placement.duration_beats);
+        edits.push(song_insert_edit(
+            src,
+            play_stmt,
+            &[format!("ramp pitch.shift from {st} at {} to {st} at {}", fmt_signed_beats(from), fmt_signed_beats(to))],
+        ));
+    }
+    apply_edits(src, edits)
+}
+
 /// Connects two adjacent keyframes (`left` strictly earlier in time than `right`) while keeping
 /// both at their original beats and values.
 pub fn connect_keyframes(
@@ -2004,6 +2133,60 @@ timeline {
   apply nothing()
 }
 "#;
+
+    #[test]
+    fn keyshift_jumps_between_points_or_glides() {
+        let src = "track one \"one.flac\" {\n  bpm = 120.00\n  downbeat = 0.000s\n}\ntimeline {\n  play one on deck A at 8b {\n    cue_in = 0b\n    duration = 64b\n    set pitch.shift = 2 at 4b\n    set pitch.shift = -1.5 at 12b\n    point pitch.shift = 5 at 20b\n    ramp pitch.shift from 0 at 24b to 3 at 28b curve s_curve to 0 at 32b\n    ramp fader from 100% at 0b to 50% at 8b\n  }\n}\n";
+        let mix = compile(src);
+        let id = mix.placements[0].id;
+        let shift = ParamTarget::DeckInsertFx { deck: "A".into(), fx_id: "pitch".into(), param: "shift".into() };
+        let track = |m: &CompiledMix| m.automations.iter().find(|a| a.target == shift).unwrap().clone();
+        // Gliding already: nothing to change.
+        assert_eq!(set_song_keyshift_motion(src, &mix, id, false).unwrap(), src);
+
+        let jumped = set_song_keyshift_motion(src, &mix, id, true).unwrap();
+        assert!(jumped.contains("ramp pitch.shift from 2 at 4b to -1.5 at 12b curve step\n"), "{jumped}");
+        assert!(jumped.contains("point pitch.shift = 5 at 20b\n"), "{jumped}");
+        assert!(
+            jumped.contains("ramp pitch.shift from 0 at 24b to 3 at 28b curve step to 0 at 32b curve step"),
+            "{jumped}"
+        );
+        assert!(jumped.contains("ramp fader from 100% at 0b to 50% at 8b"), "{jumped}");
+        let jm = compile(&jumped);
+        let t = track(&jm);
+        let before = track(&mix);
+        // Same points, same times; the key holds until the next point (song beat 8 = mix beat 16).
+        assert_eq!(
+            t.keyframes.iter().map(|k| (k.time.beat, k.value)).collect::<Vec<_>>(),
+            before.keyframes.iter().map(|k| (k.time.beat, k.value)).collect::<Vec<_>>()
+        );
+        let at = |tr: &mix_types::AutomationTrack, beat: f64| {
+            let k = tr.keyframes.iter().find(|k| k.time.beat <= beat).unwrap();
+            let sample = k.time.sample as f64 + (beat - k.time.beat) * k.time.sample as f64 / k.time.beat.max(1e-9);
+            tr.evaluate_at_sample(sample as u64)
+        };
+        assert_eq!(at(&t, 19.0), 2.0);
+        assert!((at(&before, 16.0) - 0.25).abs() < 1e-6);
+        assert_eq!(set_song_keyshift_motion(&jumped, &jm, id, true).unwrap(), jumped);
+
+        // Back to gliding: steps become straight lines.
+        // Shifting the whole song replaces all of that with one flat line over the song.
+        let whole = set_song_keyshift(&jumped, &jm, id, -2.0).unwrap();
+        assert_eq!(whole.matches("pitch.shift").count(), 1, "{whole}");
+        assert!(whole.contains("ramp pitch.shift from -2 at 0b to -2 at 64b\n"), "{whole}");
+        let wm = compile(&whole);
+        assert_eq!(
+            track(&wm).keyframes.iter().map(|k| (k.time.beat, k.value)).collect::<Vec<_>>(),
+            [(8.0, -2.0), (72.0, -2.0)]
+        );
+        let none = set_song_keyshift(&whole, &wm, id, 0.0).unwrap();
+        assert!(!none.contains("pitch.shift") && none.contains("ramp fader"), "{none}");
+
+        let glided = set_song_keyshift_motion(&jumped, &jm, id, false).unwrap();
+        assert!(glided.contains("ramp pitch.shift from 2 at 4b to -1.5 at 12b\n"), "{glided}");
+        assert!(glided.contains("ramp pitch.shift from 0 at 24b to 3 at 28b to 0 at 32b\n"), "{glided}");
+        assert!(track(&compile(&glided)).keyframes.iter().all(|k| k.curve == mix_types::CurveType::Linear));
+    }
 
     fn with_template(src: &str) -> String {
         format!("template nothing() {{ }}\n{src}")

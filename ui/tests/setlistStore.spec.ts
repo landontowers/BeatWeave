@@ -181,6 +181,7 @@ describe('setlistStore', () => {
       name: 'Auto',
       id: 't1',
       workspace: '/ws/tr.mix',
+      track_uid: null,
     };
     const calls: string[] = [];
     let currentWsScript = 'initial script';
@@ -241,6 +242,7 @@ describe('setlistStore', () => {
       name: 'Auto',
       id: 't1',
       workspace: '/ws/tr.mix',
+      track_uid: null,
     };
     const calls: string[] = [];
     let answer = 'Cancel';
@@ -404,6 +406,7 @@ describe('setlistStore', () => {
       name: 'Auto',
       id: 't1',
       workspace: '/ws/tr.mix',
+      track_uid: null,
     };
     let wsText = 'ws v1';
 

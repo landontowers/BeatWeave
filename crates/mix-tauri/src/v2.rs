@@ -10,8 +10,9 @@ use mix_app::{
         AppAccess, ChainEdit, Playing, RendersFolded, SetlistExported, SetlistImported, TransitionSaved,
         chain_edit_impl, chain_new_impl, setlist_current_impl, setlist_edit_impl, setlist_export_impl,
         setlist_fold_renders_impl, setlist_import_impl, setlist_new_impl, setlist_open_impl, setlist_preview_impl,
-        setlist_redo_impl, setlist_undo_impl, transition_cancel_impl, transition_delete_impl, transition_edit_impl,
-        transition_rename_impl, transition_resize_impl, transition_save_impl, transition_set_default_impl,
+        setlist_redo_impl, setlist_undo_impl, track_edit_impl, track_save_impl, transition_cancel_impl,
+        transition_delete_impl, transition_edit_impl, transition_rename_impl, transition_resize_impl,
+        transition_save_impl, transition_set_default_impl,
     },
 };
 use mix_library::LibraryEntry;
@@ -139,8 +140,10 @@ pub async fn setlist_fold_renders(v2: State<'_, V2State>, app: State<'_, AppStat
 /// Renders the open setlist, as it plays now, to `<setlist folder>/exports/<name>/<name>.flac`
 /// (24-bit), with a CUE sheet and a tracklist when `cue_sheet` is set. Rendering uses an engine
 /// of its own, so playback carries on meanwhile. Progress goes to the `setlist-export-progress`
-/// event (0 to 1).
+/// event (0 to 1). `first_song` and `last_song` (setlist indexes, inclusive) export only those
+/// songs, as a set of their own.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn setlist_export(
     handle: tauri::AppHandle,
     v2: State<'_, V2State>,
@@ -148,6 +151,8 @@ pub async fn setlist_export(
     name: String,
     cue_sheet: bool,
     format: Option<String>,
+    first_song: Option<usize>,
+    last_song: Option<usize>,
 ) -> Result<SetlistExported, String> {
     use tauri::Emitter;
     let export_fmt =
@@ -161,8 +166,10 @@ pub async fn setlist_export(
     };
     app.export_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let res =
-        blocking(|| setlist_export_impl(&v2, &*app, name, export_fmt, cue_sheet, &mut progress, &app.export_cancel));
+    let songs = first_song.zip(last_song);
+    let res = blocking(|| {
+        setlist_export_impl(&v2, &*app, name, export_fmt, cue_sheet, songs, &mut progress, &app.export_cancel)
+    });
     crate::diag::perf(
         "setlist.export",
         started.elapsed().as_millis(),
@@ -280,10 +287,8 @@ pub fn open_external_url(url: String) -> Result<(), String> {
         #[cfg(not(target_os = "macos"))]
         let cmd = "xdg-open";
 
-        let mut child = std::process::Command::new(cmd)
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("couldn't open browser: {e}"))?;
+        let mut child =
+            std::process::Command::new(cmd).arg(&url).spawn().map_err(|e| format!("couldn't open browser: {e}"))?;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -381,6 +386,20 @@ pub async fn transition_save(
     variant_name: Option<String>,
 ) -> Result<TransitionSaved, String> {
     blocking(|| transition_save_impl(&v2, &*app, variant_name))
+}
+
+/// Opens the track of song `uid`, with the transitions either side of it, in a working mix and
+/// returns its path, for the timeline to open.
+#[tauri::command]
+pub async fn track_edit(v2: State<'_, V2State>, app: State<'_, AppState>, uid: u64) -> Result<String, String> {
+    blocking(|| track_edit_impl(&v2, &*app, uid))
+}
+
+/// Saves the track open in the editor into its setlist (and the transitions either side, when
+/// they changed).
+#[tauri::command]
+pub async fn track_save(v2: State<'_, V2State>, app: State<'_, AppState>) -> Result<TransitionSaved, String> {
+    blocking(|| track_save_impl(&v2, &*app))
 }
 
 /// The transition editor's working mix `script` with the transition made `length` beats long:

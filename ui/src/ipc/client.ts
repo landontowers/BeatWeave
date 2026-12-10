@@ -97,14 +97,38 @@ export const backendIpc = {
     return invoke('transition_save', { variantName });
   },
 
+  /** Opens song `uid`'s track, with the transitions either side, as a working mix; returns its path. */
+  trackEdit(uid: number): Promise<string> {
+    return invoke('track_edit', { uid });
+  },
+
+  /** Saves the track being edited into its setlist (and either transition, when it changed). */
+  trackSave(): Promise<TransitionSaved> {
+    return invoke('track_save');
+  },
+
   /** Turns the setlist's rendered songs into clips of the transitions around them (one undo step). */
   setlistFoldRenders(): Promise<RendersFolded> {
     return invoke('setlist_fold_renders');
   },
 
-  /** Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with `cueSheet`. */
-  setlistExport(name: string, cueSheet: boolean, format: ExportFormat = 'flac'): Promise<SetlistExported> {
-    return invoke('setlist_export', { name, cueSheet, format });
+  /**
+   * Renders the open setlist to `exports/<name>/` beside it: FLAC, plus CUE and tracklist with
+   * `cueSheet`. With `songs` (setlist indexes, inclusive), only those songs, as a set of their own.
+   */
+  setlistExport(
+    name: string,
+    cueSheet: boolean,
+    format: ExportFormat = 'flac',
+    songs: { first: number; last: number } | null = null,
+  ): Promise<SetlistExported> {
+    return invoke('setlist_export', {
+      name,
+      cueSheet,
+      format,
+      firstSong: songs?.first ?? null,
+      lastSong: songs?.last ?? null,
+    });
   },
 
   /** Packages the open setlist, transitions, clips, grids, and optional songs/stems into `.djmix.zip`. */

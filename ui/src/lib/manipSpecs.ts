@@ -1,6 +1,7 @@
 import type { ManipulationKind } from '../stores/project.svelte';
 import type { FxDefaults, FxSettingSchema, ParamTarget } from '../ipc/types';
 import { BEATS_PER_BAR } from './format.ts';
+import { formatSemitones, snapSemitones } from './keyshift.ts';
 
 export type ManipCategory = 'Core' | 'Stems' | '3-Band EQ' | 'Filter' | 'FX & Sends';
 
@@ -281,9 +282,10 @@ export const MANIP_SPECS: ManipSpec[] = [
       t.DeckInsertFx.fx_id === 'pitch' &&
       t.DeckInsertFx.param === 'shift',
     toNorm: (st) => Math.min(1, Math.max(0, (st + 12) / 24)),
-    fromNorm: (n) => Math.min(12, Math.max(-12, Math.min(1, Math.max(0, n)) * 24 - 12)),
-    formatDsl: (st) => `${Number(st.toFixed(2))}`,
-    formatDisplay: (st) => `${st > 0.05 ? '+' : ''}${st.toFixed(1)} st`,
+    // Drawn and dragged points land on the snap chosen in the Effect Controls box.
+    fromNorm: (n) => snapSemitones(Math.min(1, Math.max(0, n)) * 24 - 12),
+    formatDsl: (st) => `${Number(st.toFixed(2)) + 0}`,
+    formatDisplay: formatSemitones,
   },
   {
     kind: 'eq.low',

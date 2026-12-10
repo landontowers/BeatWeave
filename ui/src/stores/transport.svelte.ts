@@ -21,6 +21,9 @@ class TransportStore {
 
   /** The loop the engine is playing: checked when a range or tempo changes. */
   private playingLoop: { inSec: number; outSec: number } | null = null;
+  /** Bumped by each play or stop: a play still waiting on the range's timing gives way to a
+   *  later one, so toggling Loop quickly never leaves the engine on an older setting. */
+  private playSeq = 0;
   private cursorTimer: number | null = null;
   private hasDocument = false;
   private songBoundaries: number[] = [0];
@@ -126,6 +129,7 @@ class TransportStore {
    */
   async play(startSec?: number, endSec?: number | null) {
     if (!this.hasDocument) return;
+    const seq = ++this.playSeq;
     this.callbacks.onError?.(null);
     let from = startSec ?? this.cursorSec ?? 0;
     let to: number | null = endSec ?? null;
@@ -137,6 +141,7 @@ class TransportStore {
       try {
         const pIn = await backendIpc.beatToSeconds(this.inBeat!);
         const pOut = await backendIpc.beatToSeconds(this.outBeat!);
+        if (seq !== this.playSeq) return;
         if (from < pIn.sec || from >= pOut.sec) {
           from = pIn.sec;
         }
@@ -146,6 +151,7 @@ class TransportStore {
       } catch {
         // fallback to full range
       }
+      if (seq !== this.playSeq) return;
     }
 
     this.callbacks.onStatus?.(`Starting live playback from ${from.toFixed(1)}s...`);
@@ -231,6 +237,7 @@ class TransportStore {
   }
 
   async stop() {
+    this.playSeq++;
     await backendIpc.stopPlayback();
     this.isPlaying = false;
     this.isPaused = false;

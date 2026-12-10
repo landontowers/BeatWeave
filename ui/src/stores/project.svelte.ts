@@ -11,6 +11,8 @@ import type {
   ProjectSnapshot,
   StemKind,
 } from '../ipc/types';
+import { songsToJump } from '../lib/keyshift';
+import { keyshiftStore } from './keyshift.svelte';
 import { selectionStore } from './selection.svelte';
 import { transportStore } from './transport.svelte';
 
@@ -711,8 +713,40 @@ class ProjectStore {
       }
       await this.applySnapshot(snap);
       this.statusMessage = this.isolationNote ?? 'Updated mix timeline';
+      await this.followKeyshiftMotion(before);
     } catch (e) {
       this.error = String(e);
+    }
+  }
+
+  /**
+   * In Jump mode, keyshift just drawn or moved on a song jumps between its points like the
+   * rest of it. Part of the same edit: one undo takes back both.
+   */
+  private async followKeyshiftMotion(before: CompiledMix | undefined) {
+    if (this.activeManipulation !== 'pitch.shift' || keyshiftStore.motion !== 'jump' || !this.snapshot) return;
+    for (const song of songsToJump(before, this.snapshot.compiled)) {
+      const snap = await backendIpc.applyAstPatch({ kind: 'SetSongKeyshiftMotion', song, jump: true });
+      await this.applySnapshot(snap);
+    }
+  }
+
+  /** Makes a song's keyshift jump between its points, or glide. */
+  async setSongKeyshiftMotion(song: number, jump: boolean, label: string) {
+    const prev = this.snapshot?.script_text;
+    await this.patchAst({ kind: 'SetSongKeyshiftMotion', song, jump });
+    if (!this.error && prev !== this.snapshot?.script_text) {
+      this.statusMessage = `${label}: keyshift ${jump ? 'jumps' : 'glides'} between its points`;
+    }
+  }
+
+  /** Shifts a whole song by `semitones`, replacing its keyshift (`0` removes it). */
+  async setSongKeyshift(song: number, semitones: number, label: string) {
+    await this.patchAst({ kind: 'SetSongKeyshift', song, semitones });
+    if (!this.error) {
+      const v = Number(semitones.toFixed(2)) + 0;
+      this.statusMessage =
+        v === 0 ? `${label}: back to its own key` : `${label}: shifted ${v > 0 ? '+' : ''}${v} semitones`;
     }
   }
 
@@ -734,6 +768,7 @@ class ProjectStore {
       if (prev !== snap.script_text) this.pushUndo(prev);
       await this.applySnapshot(snap);
       this.statusMessage = this.isolationNote ?? `Added ${connected ? '' : 'unconnected '}${path} ${connected ? 'keyframe' : 'point'} @ ${beat.toFixed(2)}b`;
+      await this.followKeyshiftMotion(before);
     } catch (e) {
       this.error = String(e);
     }

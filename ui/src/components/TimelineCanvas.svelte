@@ -24,6 +24,7 @@
   import { drawOverlayPass } from '../lib/timeline/draw/overlay';
   import {
     CLIP_PAD_Y,
+    CYCLE_BAND_H,
     HEADER_H,
     RULER_H,
     finishRulerDrag,
@@ -41,6 +42,7 @@
     type PendingEffectAnchor,
     type PlacementDrag,
     type RulerDrag,
+    type RulerReleaseIntent,
     type TrimDrag,
   } from '../lib/timeline/gestures';
   import { modKey } from '../lib/platform';
@@ -743,7 +745,8 @@
 
     const hit = cycleHit(x, y, pxPerBeat);
     if (hit === 'in' || hit === 'out') {
-      draggingRuler = { mode: 'cycle-edge', edge: hit };
+      const click: RulerReleaseIntent = y <= CYCLE_BAND_H ? { kind: 'toggleLoop' } : { kind: 'seek', beat };
+      draggingRuler = { mode: 'cycle-edge', edge: hit, x0: x, moved: false, click };
     } else if (hit === 'body') {
       draggingRuler = {
         mode: 'cycle-move',
@@ -2189,6 +2192,7 @@
       onpointerdown={handleHeaderPointerDown}
       onpointermove={handleHeaderPointerMove}
       onpointerup={handleHeaderPointerUp}
+      onpointercancel={handleHeaderPointerUp}
       onpointerleave={() => (uiStore.hoverBeat = null)}
       ondblclick={() => transportStore.clearInOutRange()}
       use:tutorialRegions={headerRegionAt}

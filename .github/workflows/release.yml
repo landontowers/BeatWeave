@@ -54,6 +54,15 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
         run: ../../ui/node_modules/.bin/tauri build --target universal-apple-darwin --bundles dmg,app
 
+      # Ad-hoc signed (`signingIdentity: "-"`), not notarized: no Apple Developer account needed,
+      # but people who download it must allow it once (see README, "Installing on macOS").
+      - name: Verify the app's signature
+        run: |
+          app=$(find target -maxdepth 6 -path '*/release/bundle/macos/*.app' | head -n 1)
+          test -n "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc'
+
       - name: Upload bundle artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -289,6 +289,34 @@ pub(crate) fn clip_play(id: &str, deck: &str, zero: f64, c: &Clip, key: Option<&
     Ok(out)
 }
 
+/// A song's `play` statement: on `deck` from mix beat `start`, at its own beat `cue`, with its
+/// track edit's settings and effects (already on the song's own grid, as a `play` block keeps
+/// them). `uid` keys it to the setlist entry, for playback to follow it.
+pub(crate) fn song_play(
+    id: &str,
+    deck: &str,
+    start: f64,
+    cue: f64,
+    duration: f64,
+    edit: &crate::track_edit::TrackEdit,
+    uid: Option<u64>,
+) -> String {
+    let mut out = format!("  play {id} on deck {deck} at {} {{\n", fmt_beats(start));
+    if let Some(uid) = uid {
+        out.push_str(&format!("    key = {}\n", quote(&format!("song:{uid}"))));
+    }
+    out.push_str(&format!("    cue_in = {}\n    duration = {}\n", fmt_beats(cue), fmt_beats(duration)));
+    out.push_str(&format!("    pitch_mode = {}\n", edit.prop("pitch_mode").unwrap_or("key_lock")));
+    for (k, v) in edit.props.iter().filter(|(k, _)| k != "pitch_mode") {
+        out.push_str(&format!("    {k} = {v}\n"));
+    }
+    for e in &edit.effects {
+        out.push_str(&format!("    {e}\n"));
+    }
+    out.push_str("  }\n");
+    out
+}
+
 /// A v1 identifier for a song's track declaration.
 pub(crate) fn track_id(file: &str, taken: &mut BTreeSet<String>) -> String {
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
@@ -463,17 +491,36 @@ fn write_script(
 ) -> Result<String, SetError> {
     let fx_defaults = FxDefaults::default();
 
-    // The transitions' extra clips whose audio is found, each with its source and deck.
+    // The transitions' and track edits' extra clips whose audio is found, each with its source
+    // and deck.
     let mut clips: Vec<(f64, &Clip, ClipAudio, String)> = Vec::new();
-    for joint in joints {
+    // The joint each clip belongs to, by index into `clips`: `None` for a track edit's.
+    let mut clip_joint: Vec<Option<usize>> = Vec::new();
+    for (j, joint) in joints.iter().enumerate() {
         for (idx, c) in joint.transition.clips.iter().enumerate() {
             match clip_source(c, songs, media) {
                 Some(found) => {
-                    clips.push((joint.at_beat, c, found, format!("clip:{}:{}:{idx}", joint.from_uid, joint.to_uid)))
+                    clips.push((joint.at_beat, c, found, format!("clip:{}:{}:{idx}", joint.from_uid, joint.to_uid)));
+                    clip_joint.push(Some(j));
                 }
                 None => warnings.push(format!(
                     "\"{}\": the clip {} is not in the library or the transitions' media folder: it is left out",
                     joint.transition.name, c.file
+                )),
+            }
+        }
+    }
+    // A track edit's clips are timed on its song's grid: `t = 0` is the song's beat 0.
+    for (e, p) in set.entries.iter().zip(positions) {
+        for (idx, c) in e.edit.clips.iter().enumerate() {
+            match clip_source(c, songs, media) {
+                Some(found) => {
+                    clips.push((p.start_beat - p.cue_beat, c, found, format!("track:{}:{idx}", e.uid)));
+                    clip_joint.push(None);
+                }
+                None => warnings.push(format!(
+                    "{}: the clip {} in its track edit is not in the library or the transitions' media folder: it is left out",
+                    e.file, c.file
                 )),
             }
         }
@@ -529,14 +576,14 @@ fn write_script(
 
     out.push_str("timeline {\n");
     for (e, p) in set.entries.iter().zip(positions) {
-        out.push_str(&format!(
-            "  play {} on deck {} at {} {{\n    key = {}\n    cue_in = {}\n    duration = {}\n    pitch_mode = key_lock\n  }}\n",
-            ids[e.hash.as_str()],
-            p.deck,
-            fmt_beats(p.start_beat),
-            quote(&format!("song:{}", e.uid)),
-            fmt_beats(p.cue_beat),
-            fmt_beats(p.duration_beats)
+        out.push_str(&song_play(
+            &ids[e.hash.as_str()],
+            &p.deck,
+            p.start_beat,
+            p.cue_beat,
+            p.duration_beats,
+            &e.edit,
+            Some(e.uid),
         ));
     }
     for ((zero, c, _, key), deck) in clips.iter().zip(&clip_decks) {
@@ -544,7 +591,9 @@ fn write_script(
     }
 
     // Effect settings any transition changes are set at every joint, on both of its decks, to
-    // that transition's value or else the set-wide one, so each transition sounds as saved.
+    // that transition's value or else the set-wide one, so each transition sounds as saved. Its
+    // clips' decks get them too, from where each clip starts: a clip deck is shared between
+    // joints, and a clip may start before its joint.
     let fx_keys: BTreeSet<&str> = joints.iter().flat_map(|j| j.transition.fx.iter().map(|(k, _)| k.as_str())).collect();
     for key in &fx_keys {
         if fx_param(key, &fx_defaults).is_none() {
@@ -591,6 +640,9 @@ fn write_script(
             for deck in decks {
                 emit(format!("set deck[{deck}].{param} = {value} at {}", fmt_beats(joint.at_beat)));
             }
+            for (k, (zero, c, _, _)) in clips.iter().enumerate().filter(|(k, _)| clip_joint[*k] == Some(j)) {
+                emit(format!("set deck[{}].{param} = {value} at {}", clip_decks[k], fmt_beats(zero + c.start)));
+            }
         }
 
         let lanes = [(Side::From, None, &t.from_effects), (Side::To, None, &t.to_effects)]
@@ -614,6 +666,20 @@ fn write_script(
             }
         }
         out.push_str("  }\n");
+    }
+    // A track edit's clips play with the set-wide effect settings, from where each starts: a
+    // transition may have left its deck with its own.
+    for (k, (zero, c, _, _)) in clips.iter().enumerate().filter(|(k, _)| clip_joint[*k].is_none()) {
+        for key in &fx_keys {
+            let Some((param, default)) = fx_param(key, &fx_defaults) else { continue };
+            let value =
+                set.fx.iter().find(|(sk, _)| sk == key).map_or_else(|| format!("{default}"), |(_, v)| v.clone());
+            out.push_str(&format!(
+                "  set deck[{}].{param} = {value} at {}\n",
+                clip_decks[k],
+                fmt_beats(zero + c.start)
+            ));
+        }
     }
     out.push_str("}\n");
     Ok(out)
@@ -734,6 +800,77 @@ pub(crate) mod tests {
         };
         assert_eq!(at(0.5), [67.0], "{}", compiled.script);
         assert_eq!(at(0.3), [70.0], "{}", compiled.script);
+    }
+
+    #[test]
+    fn a_transitions_effect_settings_reach_its_clips_decks() {
+        let songs = library(256.0);
+        // a→b at mix beat 64, with song c as a clip starting 4 beats before the joint, rolling.
+        let mut t = sample("tr_ab", "a", "b");
+        t.fx.push(("roll_beats".into(), "0.5".into()));
+        t.clips = vec![Clip {
+            file: "c.flac".into(),
+            hash: "c".into(),
+            bpm: 120.0,
+            downbeat_sec: 0.0,
+            start: -4.0,
+            cue: 0.0,
+            duration: 16.0,
+            props: Vec::new(),
+            effects: vec![crate::text::parse_effect("ramp roll.active from 1 at 4b to 1 at 6b").unwrap()],
+        }];
+        let store = TransitionStore::in_memory(vec![t]);
+        let mut set = setlist("ab");
+        set.fx.push(("roll_beats".into(), "2".into()));
+        let compiled = compile_setlist(&set, &store, &songs).unwrap();
+        let s = &compiled.script;
+        // The clip's deck rolls as the transition says, from where the clip starts, as in the editor.
+        assert!(s.contains("set deck[C].roll.beats = 0.5 at 60b"), "{s}");
+        assert!(s.contains("set deck[C].riser.style = 1 at 60b"), "{s}");
+        assert!(s.contains("set deck[A].roll.beats = 0.5 at 64b"), "{s}");
+        let mix = compiles_in_v1(s);
+        let roll_beats = ParamTarget::DeckInsertFx { deck: "C".into(), fx_id: "roll".into(), param: "beats".into() };
+        let track = mix.automations.iter().find(|a| a.target == roll_beats).expect("deck C's roll length");
+        assert_eq!(track.keyframes.iter().map(|k| k.value).collect::<Vec<_>>(), vec![0.5]);
+    }
+
+    #[test]
+    fn a_track_edit_plays_on_its_song_even_inside_its_transitions() {
+        let songs = library(256.0);
+        let store = TransitionStore::in_memory(vec![sample("tr_ab", "a", "b")]);
+        let mut set = setlist("ab");
+        let e = &mut set.entries[1].edit;
+        e.props.push(("gain_trim".into(), "-3.00".into()));
+        // b comes in at mix beat 64 at its own beat 0: this filter starts inside the transition.
+        e.effects.push(crate::text::parse_effect("ramp lpf.mix from 0% at 8b to 50% at 40b").unwrap());
+        e.clips.push(Clip {
+            file: "c.flac".into(),
+            hash: "c".into(),
+            bpm: 120.0,
+            downbeat_sec: 0.0,
+            start: 100.0,
+            cue: 0.0,
+            duration: 8.0,
+            props: Vec::new(),
+            effects: vec![crate::text::parse_effect("ramp fader from 0% at 100b to 100% at 104b").unwrap()],
+        });
+        let compiled = compile_setlist(&set, &store, &songs).unwrap();
+        assert!(compiled.warnings.is_empty(), "{:?}", compiled.warnings);
+        let s = &compiled.script;
+        assert!(s.contains("    gain_trim = -3.00\n    ramp lpf.mix from 0% at 8b to 50% at 40b\n"), "{s}");
+        let mix = compiles_in_v1(s);
+        let b = mix.placements.iter().find(|p| p.deck == "B").unwrap();
+        assert_eq!(b.gain_trim_db, -3.0);
+        let lpf = ParamTarget::DeckInsertFx { deck: "B".into(), fx_id: "lpf".into(), param: "mix".into() };
+        let track = mix.automations.iter().find(|a| a.target == lpf).expect("b's filter");
+        assert_eq!(
+            track.keyframes.iter().map(|k| (k.time.beat, k.value)).collect::<Vec<_>>(),
+            [(72.0, 0.0), (104.0, 0.5)]
+        );
+        // The clip comes in at b's beat 100 (mix beat 164), on a deck of its own.
+        let clip = mix.placements.iter().find(|p| p.deck == "C").expect("the clip");
+        assert_eq!(clip.set_start_beat, 164.0);
+        assert!(s.contains("key = \"track:2:0\""), "{s}");
     }
 
     #[test]
