@@ -386,6 +386,8 @@ impl EngineService {
     /// about to): not every song placed, which would mean gigabytes on every edit.
     fn decode_warm_stems(&mut self, mix: &CompiledMix) -> Result<(), MixError> {
         let decoded = self.decoded_tracks.relock().clone();
+        // Only songs still decoded keep their stems (four more copies of the song each).
+        self.stems_decoded.relock().retain(|id, _| decoded.contains_key(id));
         let mut warm_mix = mix.clone();
         warm_mix.placements.retain(|p| decoded.contains_key(&p.track_id));
         if warm_mix.placements.is_empty() {

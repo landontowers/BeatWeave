@@ -1020,6 +1020,35 @@ impl MixPlaybackEngine {
     }
 
     fn evict_lru_if_needed(&mut self, max_entries: usize, protect: Option<&str>) {
+        let before = self.decoded_cache.len();
+        self.evict_lru(max_entries, protect);
+        if self.decoded_cache.len() < before {
+            self.drop_evicted_from_shared();
+        }
+    }
+
+    /// Hands a song this engine decoded to the service's cache, so playback started again
+    /// nearby (a seek) finds it decoded.
+    fn share_decoded(&self, track_id: &str, source: &Arc<DecodedAudio>) {
+        if let Some(shared) = &self.shared_decoded
+            && let Ok(mut guard) = shared.try_lock()
+        {
+            guard.retain(|id, _| self.decoded_cache.contains_key(id));
+            guard.insert(track_id.to_string(), Arc::clone(source));
+        }
+    }
+
+    /// The service's cache keeps no song this engine let go of: it would hold every song played
+    /// since playback started (tens of MB each) for as long as the set plays.
+    fn drop_evicted_from_shared(&self) {
+        if let Some(shared) = &self.shared_decoded
+            && let Ok(mut guard) = shared.try_lock()
+        {
+            guard.retain(|id, _| self.decoded_cache.contains_key(id));
+        }
+    }
+
+    fn evict_lru(&mut self, max_entries: usize, protect: Option<&str>) {
         while self.decoded_cache.len() > max_entries || self.cached_bytes() > self.max_cache_bytes {
             let victim_idx = self.lru_order.iter().position(|id| {
                 protect != Some(id.as_str())
@@ -1103,11 +1132,7 @@ impl MixPlaybackEngine {
         if let Some(mut got) = self.prefetch.as_ref().and_then(|p| p.try_take(track_id)) {
             self.evict_lru_if_needed(self.max_cached_tracks.saturating_sub(1), Some(track_id));
             self.decoded_cache.insert(track_id.to_string(), Arc::clone(&got.source));
-            if let Some(shared) = &self.shared_decoded
-                && let Ok(mut guard) = shared.try_lock()
-            {
-                guard.insert(track_id.to_string(), Arc::clone(&got.source));
-            }
+            self.share_decoded(track_id, &got.source);
             self.touch_lru(track_id);
             self.absorb_prefetched_stems(track_id, &mut got);
             self.evict_lru_if_needed(self.max_cached_tracks, Some(track_id));
@@ -1509,11 +1534,7 @@ impl MixPlaybackEngine {
                 if let Some(mut got) = prefetch.try_take(&p_track_id) {
                     self.evict_lru_if_needed(self.max_cached_tracks.saturating_sub(1), Some(&p_track_id));
                     self.decoded_cache.insert(p_track_id.clone(), Arc::clone(&got.source));
-                    if let Some(shared) = &self.shared_decoded
-                        && let Ok(mut guard) = shared.try_lock()
-                    {
-                        guard.insert(p_track_id.clone(), Arc::clone(&got.source));
-                    }
+                    self.share_decoded(&p_track_id, &got.source);
                     self.touch_lru(&p_track_id);
                     self.absorb_prefetched_stems(&p_track_id, &mut got);
                     self.evict_lru_if_needed(self.max_cached_tracks, Some(&p_track_id));
@@ -2030,6 +2051,43 @@ mod tests {
         assert_eq!(state(&mut graph, 6.0), (FilterMode::HighPass, 0.5));
         assert_eq!(state(&mut graph, 8.0), (FilterMode::HighPass, 0.0));
         assert_eq!(state(&mut graph, 8.5), (FilterMode::Bypass, 1.0));
+    }
+
+    #[test]
+    fn songs_playback_lets_go_of_leave_the_shared_cache_too() {
+        let song = |n: usize| {
+            Arc::new(DecodedAudio {
+                info: mix_analysis::FlacInfo {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    bits_per_sample: 24,
+                    total_samples: Some(n as u64),
+                },
+                left: vec![0.0; n],
+                right: vec![0.0; n],
+            })
+        };
+        let decoded: HashMap<String, Arc<DecodedAudio>> =
+            ["t1", "t2", "t3"].into_iter().map(|id| (id.to_string(), song(1024))).collect();
+        let shared: SharedDecodedCache = Arc::new(std::sync::Mutex::new(decoded.clone()));
+        let mix = CompiledMix { tempo_map: mix_types::TempoMap::constant(120.0), ..Default::default() };
+        let mut eng = MixPlaybackEngine::new(mix, decoded, 0.0, None, RenderOptions::default())
+            .unwrap()
+            .with_shared_decoded(Arc::clone(&shared));
+
+        // A song comes in from the prefetcher: the engine keeps it and room for one more.
+        let t4 = song(1024);
+        eng.evict_lru_if_needed(1, None);
+        eng.decoded_cache.insert("t4".into(), Arc::clone(&t4));
+        eng.touch_lru("t4");
+        eng.share_decoded("t4", &t4);
+        let mut held: Vec<String> = shared.lock().unwrap().keys().cloned().collect();
+        held.sort();
+        let mut kept: Vec<String> = eng.decoded_cache.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(held, kept);
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert!(held.contains(&"t4".to_string()));
     }
 
     #[test]
