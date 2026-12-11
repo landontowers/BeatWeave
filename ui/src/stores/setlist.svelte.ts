@@ -19,6 +19,11 @@ type EditorHistory = { workspace: string; script: string; undo: string[]; redo: 
 class SetlistStore {
   /** Always the setlist at launch: the other two need a transition open or the set built. */
   view = $state<AppView>('setlist');
+  /**
+   * How far down the setlist view was scrolled, per setlist file: the view is rebuilt on
+   * coming back from the editor, and picks up where it was left.
+   */
+  readonly setlistScroll = new Map<string, number>();
   setlist = $state<SetlistView | null>(null);
   /** What is in progress, in words (null when idle). */
   busy = $state<string | null>(null);

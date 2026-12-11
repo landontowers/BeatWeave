@@ -568,6 +568,42 @@
     e.stopPropagation();
     setlistStore.moveSongs(i, i, e.key === 'ArrowUp' ? i - 1 : i + 2);
   }
+
+  /**
+   * Keeps the setlist's scroll position for `path` while the view is away (editing a
+   * transition or track, or the set view), and restores it when the view comes back. The list
+   * may still be filling in on the first frames, so restoring retries until it is tall enough.
+   */
+  function keepScroll(node: HTMLElement, path: string) {
+    let key = path;
+    let frame = 0;
+    const restore = () => {
+      cancelAnimationFrame(frame);
+      const target = setlistStore.setlistScroll.get(key) ?? 0;
+      let tries = 0;
+      const step = () => {
+        node.scrollTop = target;
+        if (Math.abs(node.scrollTop - target) > 1 && tries++ < 30) frame = requestAnimationFrame(step);
+      };
+      step();
+    };
+    const save = () => setlistStore.setlistScroll.set(key, node.scrollTop);
+    node.addEventListener('scroll', save, { passive: true });
+    restore();
+    return {
+      update(next: string) {
+        if (next === key) return;
+        save();
+        key = next;
+        restore();
+      },
+      destroy() {
+        cancelAnimationFrame(frame);
+        // Not saved here: a detached element reads as scrolled to the top. Every scroll was saved.
+        node.removeEventListener('scroll', save);
+      },
+    };
+  }
 </script>
 
 <svelte:window
@@ -578,7 +614,7 @@
 />
 
 <div class="setlist-shell" class:resizing={libResizing}>
-  <section class="main" aria-label="Setlist">
+  <section class="main" aria-label="Setlist" use:keepScroll={view?.path ?? ""}>
     {#if !view}
       <div class="empty">
         <h2>Setlists</h2>
