@@ -575,6 +575,164 @@ pub fn move_songs(src: &str, mix: &CompiledMix, moves: &[SongMove]) -> Result<St
     apply_edits(src, edits)
 }
 
+/// Loops the stretch of song `placement_id` from mix beat `from` to `to` (inside the song): it
+/// plays `count` times over, then the song carries on later. Effects inside the stretch play on
+/// its first pass; effects after it move later with the rest of the song.
+///
+/// `track_deck` is for the setlist's track editor, where the track being edited has that deck to
+/// itself: only it may loop, only where no other song on decks A and B plays, not over a stretch
+/// it loops already, and everything after the stretch moves later to make room (see
+/// [`insert_time`]). Without it the rest of the mix stays put.
+#[allow(clippy::too_many_arguments)]
+pub fn loop_region(
+    src: &str,
+    mix: &CompiledMix,
+    placement_id: u64,
+    from: f64,
+    to: f64,
+    count: u32,
+    track_deck: Option<&str>,
+) -> Result<String, DslError> {
+    const MIN: f64 = 0.0625;
+    let p = find_placement(mix, placement_id)?;
+    let play_id = match &p.origin {
+        Some(o) if o.template_call_id.is_none() => o.stmt_id,
+        _ => return Err(DslError::Patch("this song is played from a template: unroll the template first".into())),
+    };
+    let (p_start, p_end) = (p.set_start_beat, song_end(p));
+    let (a, b) = (from.max(p_start), to.min(p_end));
+    let len = b - a;
+    if len < MIN {
+        return Err(DslError::Patch("loop region must be at least 0.0625 beats".into()));
+    }
+    let count = count.clamp(2, 64);
+    if let Some(deck) = track_deck {
+        check_track_loop(mix, p, deck, a, b)?;
+    }
+    let starts = song_effect_starts(src, mix, placement_id)?;
+    let starting_in = |lo: f64, hi: f64| {
+        let mut ids: Vec<NodeId> = starts.iter().filter(|(_, b)| lo <= **b && **b < hi).map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    let mut parts = Vec::new();
+    let before = a - p_start;
+    if before >= MIN {
+        parts.push(SongPart { start: p_start, cue_in: p.track_cue_in_beat, duration: before, effects: Vec::new() });
+    }
+    let first_pass = parts.len();
+    let loop_cue = p.track_cue_in_beat + before;
+    for k in 0..count {
+        parts.push(SongPart { start: a + k as f64 * len, cue_in: loop_cue, duration: len, effects: Vec::new() });
+    }
+    // The first part keeps whatever no part lists.
+    if first_pass > 0 {
+        parts[first_pass].effects = starting_in(a, b);
+    }
+    let later = starting_in(b, f64::INFINITY);
+    let after = p_end - b;
+    if after >= MIN {
+        parts.push(SongPart {
+            start: a + count as f64 * len,
+            cue_in: p.track_cue_in_beat + (b - p_start),
+            duration: after,
+            effects: later,
+        });
+    } else if let Some(last) = parts.last_mut() {
+        last.effects.extend(later);
+    }
+    let looped = split_song(src, play_id, &parts)?;
+    match track_deck {
+        Some(deck) => insert_time(&looped, b, len * (count - 1) as f64, deck),
+        None => Ok(looped),
+    }
+}
+
+/// See [`loop_region`]'s `track_deck`.
+fn check_track_loop(mix: &CompiledMix, p: &TrackPlacement, deck: &str, a: f64, b: f64) -> Result<(), DslError> {
+    const EPS: f64 = 1e-6;
+    if p.deck != deck {
+        return Err(DslError::Patch(format!(
+            "Only the track being edited can loop here: loop a stretch of the song on deck {deck}."
+        )));
+    }
+    if mix.placements.iter().any(|q| {
+        (q.deck == "A" || q.deck == "B") && q.deck != deck && q.set_start_beat < b - EPS && song_end(q) > a + EPS
+    }) {
+        return Err(DslError::Patch(
+            "A loop must lie between the transitions, where only this song plays: pick a stretch clear of the songs either side."
+                .into(),
+        ));
+    }
+    let own = |m: f64| p.track_cue_in_beat + (m - p.set_start_beat);
+    let (lo, hi) = (own(a), own(b));
+    if mix.placements.iter().any(|q| {
+        q.id != p.id
+            && q.deck == deck
+            && q.track_id == p.track_id
+            && q.track_cue_in_beat < hi - EPS
+            && q.track_cue_in_beat + q.duration_beats > lo + EPS
+    }) {
+        return Err(DslError::Patch(
+            "That stretch is looped already: undo that loop first, or loop a stretch outside it.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Makes `beats` more beats of room at mix beat `at`, as when a song in the mix plays longer:
+/// every song starting there or later moves later by that much, with its own effects, and so does
+/// every timeline statement that starts there or later (tempo changes, deck settings, `at`
+/// blocks). Songs on `keep_deck` stay where they are: the song that grew is laid out already.
+/// Statements that start before `at` stay too, even if they reach past it.
+pub fn insert_time(src: &str, at: f64, beats: f64, keep_deck: &str) -> Result<String, DslError> {
+    const EPS: f64 = 1e-6;
+    if beats.abs() < EPS {
+        return Ok(src.to_string());
+    }
+    let ast = parse_script(src)?;
+    let mix = crate::compile_script(&ast, &HashMap::new())?;
+    let index = StmtIndex::new(&ast);
+    // Songs move as they are: deck statements stay at the top level (not adopted into a song,
+    // as `move_songs` would), moving on their own below.
+    let mut edits = Vec::new();
+    for p in mix.placements.iter().filter(|p| p.deck != keep_deck && p.set_start_beat >= at - EPS) {
+        let (_, play) = index.play_for(p)?;
+        edits.push(Edit::replace(play.at.span, &fmt_beats(p.set_start_beat + beats)));
+    }
+    let moved = src;
+    for item in &ast.items {
+        let TopItem::Timeline(stmts) = &item.node else { continue };
+        for stmt in stmts {
+            match &stmt.node {
+                TimelineStmt::Play(_) | TimelineStmt::ApplyTemplate(_) => {}
+                TimelineStmt::At(block) => {
+                    let beat = match &block.at.node {
+                        TimeExpr::BarBeat(bar, beat) => Some((bar - 1.0) * 4.0 + (beat - 1.0)),
+                        TimeExpr::AbsoluteBeats(e) => match &e.node {
+                            Expr::Number(n, Unit::Beats | Unit::None) => Some(*n),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(beat) = beat.filter(|b| *b >= at - EPS) {
+                        edits.push(Edit::replace(block.at.span, &fmt_beats(beat + beats)));
+                    }
+                }
+                TimelineStmt::Ramp(_) | TimelineStmt::SetParam(_) | TimelineStmt::UsePreset(_) => {
+                    let text = &moved[stmt.span.start..stmt.span.end];
+                    let Ok(effect) = crate::parse_effect_stmt(text) else { continue };
+                    if effect.time_range().is_some_and(|(start, _)| start >= at - EPS) {
+                        edits.push(Edit::replace(stmt.span, &effect.shift(beats).to_string()));
+                    }
+                }
+            }
+        }
+    }
+    apply_edits(moved, edits)
+}
+
 /// Moves a song to `new_deck` at mix beat `new_start`. Its own effects come along because
 /// they are part of its `play` block. Old-style deck effects that lie wholly within the song
 /// on its deck are first adopted into the block so they come along too.
@@ -2194,6 +2352,20 @@ timeline {
 
     fn compile(src: &str) -> CompiledMix {
         compile_script(&parse_script(src).unwrap(), &HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn inserting_time_moves_what_starts_after_it_and_nothing_before() {
+        let src = "track one \"one.flac\" {\n  bpm = 120\n  downbeat = 0s\n}\ntrack two \"two.flac\" {\n  bpm = 120\n  downbeat = 0s\n}\ntimeline {\n  play one on deck A at 0b {\n    cue_in = 0b\n    duration = 64b\n  }\n  play two on deck B at 48b {\n    cue_in = 0b\n    duration = 64b\n    set eq.low = 0% at 8b\n  }\n  play two on deck C at 8b {\n    cue_in = 0b\n    duration = 8b\n  }\n  set deck[B].eq.high = 50% at 50b\n  ramp tempo from 120 at 48b to 124 at 64b curve s_curve\n  set deck[A].eq.mid = 20% at 16b\n}\n";
+        let out = insert_time(src, 32.0, 8.0, "A").unwrap();
+        let mix = compile(&out);
+        let start = |deck: &str| mix.placements.iter().find(|p| p.deck == deck).unwrap().set_start_beat;
+        assert_eq!((start("A"), start("B"), start("C")), (0.0, 56.0, 8.0), "{out}");
+        assert!(out.contains("set deck[B].eq.high = 50% at 58b"), "{out}");
+        assert!(out.contains("ramp tempo from 120 at 56b to 124 at 72b curve s_curve"), "{out}");
+        assert!(out.contains("set deck[A].eq.mid = 20% at 16b"), "{out}");
+        // A song's own effects are on its grid: they move with it unchanged.
+        assert!(out.contains("    set eq.low = 0% at 8b\n"), "{out}");
     }
 
     fn keyframes(mix: &CompiledMix, target: &ParamTarget) -> Vec<(f64, f64)> {

@@ -386,6 +386,7 @@ track clip "Acapella.flac" {
   duration = 16b
   ramp fader from 0% at 64b to 100% at 68b
 }
+track loop { start = 32b  end = 40b  count = 4 }
 then auto
 song "b.flac" { uid = 2  hash = "b" }
 "#;
@@ -394,17 +395,21 @@ song "b.flac" { uid = 2  hash = "b" }
         assert_eq!(e.prop("gain_trim"), Some("-2.00"));
         assert_eq!(e.effects.len(), 1);
         assert_eq!((e.clips.len(), e.clips[0].start, e.clips[0].effects.len()), (1, 64.0, 1));
+        assert_eq!(e.loops, vec![crate::SongLoop { start: 32.0, end: 40.0, count: 4 }]);
         assert_eq!(set.entries[0].out, JointChoice::Auto);
         assert!(set.entries[1].edit.is_empty());
         let text = set.to_text();
         assert!(text.contains("song \"a.flac\" { uid = 1  hash = \"a\" }\ntrack {\n  gain_trim = -2.00\n"), "{text}");
         assert!(text.contains("}\ntrack clip \"Acapella.flac\" {\n"), "{text}");
+        assert!(text.contains("}\ntrack loop { start = 32b  end = 40b  count = 4 }\nthen auto"), "{text}");
         assert_eq!(Setlist::parse(&text).unwrap(), set);
 
         // Only a `play` setting a song has may be set; replacing the song drops its edit.
         let bad = src.replace("gain_trim = -2.00", "duration = 8b");
         assert!(Setlist::parse(&bad).unwrap_err().to_string().contains("can't set `duration`"));
         assert!(Setlist::parse("track { }").is_err());
+        assert!(Setlist::parse(&src.replace("count = 4", "count = 1")).is_err());
+        assert!(Setlist::parse(&src.replace("end = 40b", "end = 30b")).is_err());
         let mut replaced = set.clone();
         replaced.replace(1, "c", "c.flac").unwrap();
         assert!(replaced.entries[0].edit.is_empty());

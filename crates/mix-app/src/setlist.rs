@@ -1357,6 +1357,14 @@ fn carry_tempos(set: &mut Setlist, songs: &dyn SongSource, first: usize, tempos:
     }
 }
 
+/// The deck the track being edited plays on in its working mix at `workspace` (it has that
+/// deck to itself), or `None` when that file is not a track being edited.
+pub fn editing_track_deck(v2: &V2State, workspace: &Path) -> Option<String> {
+    let session = v2.session.relock();
+    let editing = session.editing.as_ref().filter(|e| e.workspace == workspace)?;
+    editing.track.as_ref().map(|(_, ctx)| ctx.focus_deck.clone())
+}
+
 /// Opens the track of song `uid` in a working mix: the whole song, with the song before it from
 /// a few bars before the transition into it and the song after it until a few bars after the
 /// transition out. Returns its path, for the timeline to open.

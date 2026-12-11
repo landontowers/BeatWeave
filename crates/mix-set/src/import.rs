@@ -8,8 +8,9 @@
 //! outgoing song stops before the next comes in). Files made with Combine into file
 //! (`combined/combined_….flac`) are not songs of the set: each becomes a clip of the transition
 //! it plays in. Effects in a song's body, and its own `play` settings, become its track edit in
-//! the setlist. Whatever has no v2 home (loops, three songs at once, effects outside every song)
-//! is listed in the notes, never dropped silently.
+//! the setlist, and so do its loops: parts that jump back and play a stretch over. Whatever has
+//! no v2 home (other jumps, three songs at once, effects outside every song) is listed in the
+//! notes, never dropped silently.
 
 use std::collections::HashMap;
 
@@ -24,6 +25,7 @@ use crate::grids::GridOverride;
 use crate::setlist::{JointChoice, OUTPUT_KEYS, SetEntry, Setlist};
 use crate::store::TransitionStore;
 use crate::text::{self, one_line};
+use crate::track_edit::{SongLoop, SongPart, loops_of_parts};
 use crate::transition::{Clip, SongRef, TempoChange, TempoCurve, Transition, new_transition_id};
 
 /// Stores clip media for any clip matching `should_keep_clip`, then saves `t` (as a fresh
@@ -75,6 +77,9 @@ pub struct Imported {
     /// For each transition, whether the tempo moved in it. When it didn't, its `tempo` is only
     /// a default (the whole transition), not something the `.mix` said.
     pub tempo_moves: Vec<bool>,
+    /// Songs (by index) whose parts jump in a way that is no loop, and what is done instead.
+    /// [`import_mix`] puts them in `notes`.
+    pub jump_notes: Vec<(usize, String)>,
 }
 
 /// Where effects may sit: inside a transition, give or take this many beats.
@@ -92,6 +97,14 @@ struct Song<'a> {
     parts: Vec<&'a TrackPlacement>,
 }
 
+/// How a song's parts play its own beats.
+enum Jumps {
+    /// Straight through, or over loops.
+    Loops(Vec<SongLoop>),
+    /// Some other way: it is taken to play straight through.
+    Other(String),
+}
+
 impl Song<'_> {
     fn first(&self) -> &TrackPlacement {
         self.parts[0]
@@ -106,16 +119,26 @@ impl Song<'_> {
         let last = self.parts[self.parts.len() - 1];
         last.set_start_beat + last.duration_beats
     }
-    /// The song's beat at mix beat `m`, playing straight through from its first part.
-    fn beat_at(&self, m: f64) -> f64 {
-        self.cue() + (m - self.start())
+    fn jumps(&self) -> Jumps {
+        let parts: Vec<SongPart> = self
+            .parts
+            .iter()
+            .map(|p| SongPart { start: p.set_start_beat, cue: p.track_cue_in_beat, duration: p.duration_beats })
+            .collect();
+        match loops_of_parts(&parts) {
+            Ok(loops) => Jumps::Loops(loops),
+            Err(why) => Jumps::Other(why),
+        }
     }
-    /// Whether a part jumps within the song (a loop or a repeat) instead of carrying on.
-    fn jumps(&self) -> bool {
-        self.parts.windows(2).any(|w| {
-            let carry_on = w[0].track_cue_in_beat + (w[1].set_start_beat - w[0].set_start_beat);
-            (w[1].track_cue_in_beat - carry_on).abs() > EPS
-        })
+    /// The song's beat at mix beat `m`: in the part playing there (over loops), else playing
+    /// straight through from its first part.
+    fn beat_at(&self, m: f64) -> f64 {
+        if let Jumps::Loops(_) = self.jumps()
+            && let Some(p) = self.parts.iter().rev().find(|p| p.set_start_beat <= m + EPS)
+        {
+            return p.track_cue_in_beat + (m - p.set_start_beat);
+        }
+        self.cue() + (m - self.start())
     }
 }
 
@@ -188,7 +211,9 @@ pub type FindSong<'a> = dyn FnMut(&str, Option<&str>) -> Result<FoundSong, Strin
 /// Converts a v1 script. `find` looks up each track by the path the script declares (relative
 /// paths as written) and the `hash` it declares, if any.
 pub fn import_mix(src: &str, name: &str, find: &mut FindSong) -> Result<Imported, SetError> {
-    import_with_clips(src, name, find, Vec::new(), &|_, _| false)
+    let mut imported = import_with_clips(src, name, find, Vec::new(), &|_, _| false)?;
+    imported.notes.extend(std::mem::take(&mut imported.jump_notes).into_iter().map(|(_, n)| n));
+    Ok(imported)
 }
 
 /// [`import_mix`], with `given` clips put in the transitions before their effects are gathered,
@@ -299,14 +324,18 @@ pub(crate) fn import_with_clips(
     let song_of = |s: &Song| &found[&s.first().track_id];
     let file_of = |s: &Song| file_name(&song_of(s).0.info);
 
-    for s in &songs {
-        if s.jumps() {
-            notes.push(format!(
-                "{}: loops and jumps inside the song are not kept; it plays straight through",
-                file_of(s)
-            ));
-        }
-    }
+    let mut jump_notes = Vec::new();
+    let loops: Vec<Vec<SongLoop>> = songs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match s.jumps() {
+            Jumps::Loops(loops) => loops,
+            Jumps::Other(why) => {
+                jump_notes.push((i, format!("{}: {why}, which is not kept; it plays straight through", file_of(s))));
+                Vec::new()
+            }
+        })
+        .collect();
 
     // The joints.
     let n = songs.len();
@@ -454,7 +483,7 @@ pub(crate) fn import_with_clips(
     setlist.start = Some(songs[0].cue()).filter(|c| c.abs() > 1e-4);
     setlist.fx = fx;
     setlist.output = output;
-    for (i, (s, effects)) in songs.iter().zip(body_effects).enumerate() {
+    for (i, ((s, effects), loops)) in songs.iter().zip(body_effects).zip(loops).enumerate() {
         // Its own `play` settings, where they differ from how a setlist plays a song.
         let mut props = Vec::new();
         if s.first().gain_trim_db.abs() > 1e-9 {
@@ -464,7 +493,7 @@ pub(crate) fn import_with_clips(
             props.push(("pitch_mode".to_string(), "vinyl_warp".to_string()));
         }
         setlist.entries.push(SetEntry {
-            edit: crate::TrackEdit { props, effects, clips: Vec::new() },
+            edit: crate::TrackEdit { props, effects, loops, ..crate::TrackEdit::default() },
             uid: i as u64 + 1,
             hash: song_of(s).0.hash.clone(),
             file: file_of(s),
@@ -472,7 +501,7 @@ pub(crate) fn import_with_clips(
             out: transitions.get(i).map_or(JointChoice::Resolve, |t| JointChoice::Transition(t.id.clone())),
         });
     }
-    Ok(Imported { setlist, transitions, grids, notes, tempo_moves })
+    Ok(Imported { setlist, transitions, grids, notes, tempo_moves, jump_notes })
 }
 
 /// When, within `[at, at + length]`, the tempo moves: the span of the tempo map's ramps there,

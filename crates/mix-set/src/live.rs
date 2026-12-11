@@ -77,6 +77,26 @@ pub fn check_live_edit(
             {
                 return Err(format!("{} has already started: the transition into it can't change now.", name(op.uid)));
             }
+            // A loop that changes must do so after the lock: where the song plays up to then
+            // stays as it was.
+            let changed = op
+                .loops
+                .iter()
+                .filter(|l| !np.loops.contains(l))
+                .map(|l| op.zero() + crate::heard_beat(&op.loops, l.start))
+                .chain(
+                    np.loops
+                        .iter()
+                        .filter(|l| !op.loops.contains(l))
+                        .map(|l| np.zero() + crate::heard_beat(&np.loops, l.start)),
+                )
+                .fold(f64::INFINITY, f64::min);
+            if changed < locked {
+                return Err(format!(
+                    "{} is playing: a loop this close to the playhead can't change now.",
+                    name(op.uid)
+                ));
+            }
         } else if np.start_beat <= started {
             return Err(format!("That would start {} now or in the past: too late for that change.", name(op.uid)));
         }

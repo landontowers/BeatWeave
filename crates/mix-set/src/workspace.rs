@@ -565,6 +565,7 @@ pub fn read_workspace(
     };
     let mut imported =
         import_with_clips(&rest, "", &mut find, clips.into_iter().map(|c| (0, c)).collect(), &|_, _| false)?;
+    imported.notes.extend(std::mem::take(&mut imported.jump_notes).into_iter().map(|(_, n)| n));
     // A transition keeps only what lies in it: what the songs do elsewhere is a track edit, made
     // in the track editor.
     for e in &mut imported.setlist.entries {

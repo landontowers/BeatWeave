@@ -252,7 +252,12 @@ export const consoleTutorials = {
   'console.loop-repeat': {
     title: 'Cut and repeat',
     what: 'Repeats the marked part of the song several times in a row.',
-    how: ['Drag across the waveform to mark a part', 'Pick ×2, ×4, ×8 or type a count', 'Click Apply'],
+    how: [
+      'Drag across the waveform to mark a part',
+      'Pick ×2, ×4, ×8 or type a count',
+      'Click Apply',
+      'In a setlist’s track editor, mark a part between the transitions: everything after it moves later, and the loop is saved with the track',
+    ],
     terms: ['beat'],
   },
   'console.stems': {

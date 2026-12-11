@@ -24,6 +24,7 @@ use crate::SetError;
 use crate::setlist::{JointChoice, Setlist};
 use crate::store::TransitionStore;
 use crate::text::{fmt_beats, quote};
+use crate::track_edit::{SongLoop, SongPart, TrackEdit, loops_extra, song_parts, usable_loops};
 use crate::transition::{Clip, Side, SongRef, TempoChange, TempoCurve, Transition};
 
 /// What the compiler needs to know about a song in the library.
@@ -93,9 +94,25 @@ pub struct EntryPosition {
     pub start_beat: f64,
     /// Its own beat at `start_beat`.
     pub cue_beat: f64,
+    /// How long it plays, every pass of its loops counted.
     pub duration_beats: f64,
     /// The tempo its body plays at.
     pub bpm: f64,
+    /// The loops of its track edit that play (those in its body).
+    pub loops: Vec<SongLoop>,
+}
+
+impl EntryPosition {
+    /// Mix beat of its own beat 0, were it to play straight through from the start: its own
+    /// beats before its first loop, and its track edit's clips, are timed from here.
+    pub fn zero(&self) -> f64 {
+        self.start_beat - self.cue_beat
+    }
+
+    /// Its parts as it plays, timed from [`Self::zero`].
+    pub fn parts(&self) -> Vec<SongPart> {
+        song_parts(self.cue_beat, self.duration_beats, &self.loops)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,32 +306,57 @@ pub(crate) fn clip_play(id: &str, deck: &str, zero: f64, c: &Clip, key: Option<&
     Ok(out)
 }
 
-/// A song's `play` statement: on `deck` from mix beat `start`, at its own beat `cue`, with its
-/// track edit's settings and effects (already on the song's own grid, as a `play` block keeps
-/// them). `uid` keys it to the setlist entry, for playback to follow it.
+/// A song's `play` statements, one per part (`parts` timed from mix beat `zero`, see
+/// [`EntryPosition::parts`]), with its track edit's settings in each, and its effects (already on
+/// the song's own grid, as a `play` block keeps them) each in the part that plays its start: on
+/// a loop's first pass. `uid` keys each part to the setlist entry, for playback to follow it.
 pub(crate) fn song_play(
     id: &str,
     deck: &str,
-    start: f64,
-    cue: f64,
-    duration: f64,
-    edit: &crate::track_edit::TrackEdit,
+    zero: f64,
+    parts: &[SongPart],
+    edit: &TrackEdit,
     uid: Option<u64>,
 ) -> String {
-    let mut out = format!("  play {id} on deck {deck} at {} {{\n", fmt_beats(start));
-    if let Some(uid) = uid {
-        out.push_str(&format!("    key = {}\n", quote(&format!("song:{uid}"))));
-    }
-    out.push_str(&format!("    cue_in = {}\n    duration = {}\n", fmt_beats(cue), fmt_beats(duration)));
-    out.push_str(&format!("    pitch_mode = {}\n", edit.prop("pitch_mode").unwrap_or("key_lock")));
-    for (k, v) in edit.props.iter().filter(|(k, _)| k != "pitch_mode") {
-        out.push_str(&format!("    {k} = {v}\n"));
-    }
+    let mut effects: Vec<Vec<&mix_types::EffectStmt>> = vec![Vec::new(); parts.len()];
     for e in &edit.effects {
-        out.push_str(&format!("    {e}\n"));
+        let k = match e.time_range() {
+            Some((t, _)) => part_playing(parts, t),
+            None => 0,
+        };
+        if let Some(list) = effects.get_mut(k) {
+            list.push(e);
+        }
     }
-    out.push_str("  }\n");
+    let mut out = String::new();
+    for (k, (part, effects)) in parts.iter().zip(effects).enumerate() {
+        out.push_str(&format!("  play {id} on deck {deck} at {} {{\n", fmt_beats(zero + part.start)));
+        if let Some(uid) = uid {
+            let key = if k == 0 { format!("song:{uid}") } else { format!("song:{uid}#{}", k + 1) };
+            out.push_str(&format!("    key = {}\n", quote(&key)));
+        }
+        out.push_str(&format!("    cue_in = {}\n    duration = {}\n", fmt_beats(part.cue), fmt_beats(part.duration)));
+        out.push_str(&format!("    pitch_mode = {}\n", edit.prop("pitch_mode").unwrap_or("key_lock")));
+        for (k, v) in edit.props.iter().filter(|(k, _)| k != "pitch_mode") {
+            out.push_str(&format!("    {k} = {v}\n"));
+        }
+        for e in effects {
+            out.push_str(&format!("    {e}\n"));
+        }
+        out.push_str("  }\n");
+    }
     out
+}
+
+/// The part that plays the song's own beat `beat` (the first to, so a loop's first pass), else
+/// the last part starting before it, else the first part.
+fn part_playing(parts: &[SongPart], beat: f64) -> usize {
+    const EPS: f64 = 1e-6;
+    parts
+        .iter()
+        .position(|p| beat >= p.cue - EPS && beat < p.cue + p.duration - EPS)
+        .or_else(|| parts.iter().rposition(|p| p.cue <= beat + EPS))
+        .unwrap_or(0)
 }
 
 /// A v1 identifier for a song's track declaration.
@@ -397,14 +439,29 @@ pub fn compile_setlist(
         let entry = &set.entries[i];
         let deck = if i % 2 == 0 { "A" } else { "B" };
         let total = infos[i].total_beats();
+        // Its loops that lie in its body: after the transition into it, before the one out.
+        let body_loops = |until: f64, warnings: &mut Vec<String>| {
+            let (kept, left_out) = usable_loops(&entry.edit.loops, in_end, until);
+            for l in left_out {
+                warnings.push(format!(
+                    "{}: its loop from beat {} to {} is left out: a loop must lie between the transitions either side, apart from the song's other loops",
+                    entry.file,
+                    fmt_beats(l.start),
+                    fmt_beats(l.end)
+                ));
+            }
+            kept
+        };
         let Some(next) = set.entries.get(i + 1) else {
+            let loops = body_loops(total, &mut warnings);
             positions.push(EntryPosition {
                 uid: entry.uid,
                 deck: deck.into(),
                 start_beat: start,
                 cue_beat: cue,
-                duration_beats: (total - cue).max(0.0),
+                duration_beats: (total - cue).max(0.0) + loops_extra(&loops),
                 bpm: body_bpm(i),
+                loops,
             });
             break;
         };
@@ -456,14 +513,17 @@ pub fn compile_setlist(
                 entry.file, next.file
             ));
         }
-        let at_beat = start + transition.exit - cue;
+        let loops = body_loops(transition.exit, &mut warnings);
+        let extra = loops_extra(&loops);
+        let at_beat = start + transition.exit + extra - cue;
         positions.push(EntryPosition {
             uid: entry.uid,
             deck: deck.into(),
             start_beat: start,
             cue_beat: cue,
-            duration_beats: transition.exit + transition.length - cue,
+            duration_beats: transition.exit + transition.length + extra - cue,
             bpm: body_bpm(i),
+            loops,
         });
         start = at_beat;
         cue = transition.entry;
@@ -515,7 +575,7 @@ fn write_script(
         for (idx, c) in e.edit.clips.iter().enumerate() {
             match clip_source(c, songs, media) {
                 Some(found) => {
-                    clips.push((p.start_beat - p.cue_beat, c, found, format!("track:{}:{idx}", e.uid)));
+                    clips.push((p.zero(), c, found, format!("track:{}:{idx}", e.uid)));
                     clip_joint.push(None);
                 }
                 None => warnings.push(format!(
@@ -576,15 +636,7 @@ fn write_script(
 
     out.push_str("timeline {\n");
     for (e, p) in set.entries.iter().zip(positions) {
-        out.push_str(&song_play(
-            &ids[e.hash.as_str()],
-            &p.deck,
-            p.start_beat,
-            p.cue_beat,
-            p.duration_beats,
-            &e.edit,
-            Some(e.uid),
-        ));
+        out.push_str(&song_play(&ids[e.hash.as_str()], &p.deck, p.zero(), &p.parts(), &e.edit, Some(e.uid)));
     }
     for ((zero, c, _, key), deck) in clips.iter().zip(&clip_decks) {
         out.push_str(&clip_play(&ids[c.hash.as_str()], deck, *zero, c, Some(key))?);

@@ -31,7 +31,10 @@ pub use live::{LOCK_MIN_BEATS, LOCK_MIN_SEC, STARTED_GUARD_BEATS, check_live_edi
 pub use mix_types::{BeatTime, EffectRampLeg, EffectStmt};
 pub use setlist::{JointChoice, SetEntry, Setlist};
 pub use store::{TransitionStore, default_data_dir};
-pub use track_edit::{TRACK_PROPS, TrackEdit};
+pub use track_edit::{
+    MIN_LOOP_BEATS, SongLoop, SongPart, TRACK_PROPS, TrackEdit, heard_beat, loops_extra, loops_of_parts, song_parts,
+    usable_loops,
+};
 pub use track_workspace::{EditedTrack, TrackContext, read_track_workspace, track_workspace};
 pub use transition::{
     Clip, Keep, Lane, Side, SongRef, TempoChange, TempoCurve, Transition, is_valid_id, new_transition_id,

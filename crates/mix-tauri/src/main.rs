@@ -514,9 +514,11 @@ fn ensure_workspace_combine_allowed<'a>(
     Ok(())
 }
 
-fn ensure_workspace_loop_allowed(doc_kind: mix_engine::DocKind) -> Result<(), String> {
-    if doc_kind == mix_engine::DocKind::TransitionWorkspace {
-        return Err("Looping a song region is not supported inside a transition workspace.".into());
+/// A transition's working mix keeps its two songs playing straight through; a track's working
+/// mix (`track_deck`: the deck of the track being edited) lets that track loop.
+fn ensure_workspace_loop_allowed(doc_kind: mix_engine::DocKind, track_deck: Option<&str>) -> Result<(), String> {
+    if doc_kind == mix_engine::DocKind::TransitionWorkspace && track_deck.is_none() {
+        return Err("A transition can't loop its songs: loop a stretch of a song in its track editor (✎ on the song in the setlist).".into());
     }
     Ok(())
 }
@@ -1114,66 +1116,34 @@ async fn bounce_placements(state: State<'_, AppState>, placement_ids: Vec<u64>) 
     .await
 }
 
+/// Loops a stretch of a song: it plays `loop_count` times over, then the song carries on. In a
+/// track's working mix everything after the stretch moves later to make room, as the setlist
+/// will play it; elsewhere the rest of the mix stays put.
 #[tauri::command]
 fn loop_song_region(
     state: State<'_, AppState>,
+    v2: State<'_, v2::V2State>,
     placement_id: u64,
     loop_start_beat: f64,
     loop_end_beat: f64,
     loop_count: usize,
 ) -> Result<ProjectSnapshot, String> {
-    ensure_workspace_loop_allowed(state.engine.relock().doc_kind())?;
+    let (doc_kind, path) = {
+        let eng = state.engine.relock();
+        (eng.doc_kind(), eng.script_path().map(Path::to_path_buf))
+    };
+    let track_deck = path.and_then(|p| mix_app::setlist::editing_track_deck(&v2, &p));
+    ensure_workspace_loop_allowed(doc_kind, track_deck.as_deref())?;
     edit_script(&state, |src, mix| {
-        let p = find_placement(mix, placement_id)?;
-        let p_start = p.set_start_beat;
-        let p_end = p.set_start_beat + p.duration_beats;
-        let a = loop_start_beat.max(p_start);
-        let b = loop_end_beat.min(p_end);
-        let loop_dur = b - a;
-        if loop_dur < 0.0625 {
-            return Err(DslError::Patch("loop region must be at least 0.0625 beats".into()));
-        }
-        let count = loop_count.clamp(2, 64);
-        let starts = song_edit::song_effect_starts(src, mix, placement_id)?;
-
-        let mut parts = Vec::new();
-        let before_dur = a - p_start;
-        if before_dur >= 0.0625 {
-            parts.push(SongPart {
-                start: p_start,
-                cue_in: p.track_cue_in_beat,
-                duration: before_dur,
-                effects: Vec::new(),
-            });
-        }
-        let first_pass = parts.len();
-        let loop_cue = p.track_cue_in_beat + before_dur;
-        for k in 0..count {
-            parts.push(SongPart {
-                start: a + (k as f64) * loop_dur,
-                cue_in: loop_cue,
-                duration: loop_dur,
-                effects: Vec::new(),
-            });
-        }
-        // Effects inside the looped region play once, on its first pass (the first part keeps
-        // whatever no part lists). Effects after it move later with the rest of the song.
-        if first_pass > 0 {
-            parts[first_pass].effects = effects_starting_in(&starts, a, b);
-        }
-        let later = effects_starting_in(&starts, b, f64::INFINITY);
-        let after_dur = p_end - b;
-        if after_dur >= 0.0625 {
-            parts.push(SongPart {
-                start: a + (count as f64) * loop_dur,
-                cue_in: p.track_cue_in_beat + (b - p_start),
-                duration: after_dur,
-                effects: later,
-            });
-        } else if let Some(last) = parts.last_mut() {
-            last.effects.extend(later);
-        }
-        song_edit::split_song(src, play_id(mix, placement_id)?, &parts)
+        song_edit::loop_region(
+            src,
+            mix,
+            placement_id,
+            loop_start_beat,
+            loop_end_beat,
+            loop_count.clamp(2, 64) as u32,
+            track_deck.as_deref(),
+        )
     })
 }
 
@@ -1762,8 +1732,9 @@ mod tests {
         assert!(ensure_workspace_combine_allowed(DocKind::TransitionWorkspace, ["C", "D"]).is_ok());
         assert!(ensure_workspace_combine_allowed(DocKind::Timeline, ["A", "B"]).is_ok());
 
-        assert!(ensure_workspace_loop_allowed(DocKind::TransitionWorkspace).is_err());
-        assert!(ensure_workspace_loop_allowed(DocKind::Timeline).is_ok());
+        assert!(ensure_workspace_loop_allowed(DocKind::TransitionWorkspace, None).is_err());
+        assert!(ensure_workspace_loop_allowed(DocKind::TransitionWorkspace, Some("B")).is_ok());
+        assert!(ensure_workspace_loop_allowed(DocKind::Timeline, None).is_ok());
 
         assert!(ensure_workspace_stem_extract_allowed(DocKind::TransitionWorkspace, "A").is_err());
         assert!(ensure_workspace_stem_extract_allowed(DocKind::TransitionWorkspace, "C").is_err());

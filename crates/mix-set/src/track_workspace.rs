@@ -24,7 +24,7 @@ use crate::grids::GridOverride;
 use crate::import::{FoundSong, import_with_clips};
 use crate::setlist::Setlist;
 use crate::text::{fmt_beats, quote};
-use crate::track_edit::TrackEdit;
+use crate::track_edit::{SongLoop, SongPart, TrackEdit, heard_beat, loops_of_parts, usable_loops};
 use crate::transition::{Clip, Side, Transition};
 use crate::workspace::{CONTEXT_BEATS, ClipFiles, take_clips_by, take_stem_lanes};
 
@@ -54,6 +54,9 @@ pub struct TrackContext {
     /// Setlist index of the first song shown, and of the track being edited.
     pub first: usize,
     pub focus: usize,
+    /// The deck the track being edited plays on in the working file (A or B): it has that deck
+    /// to itself.
+    pub focus_deck: String,
     /// The songs shown, in order: `(uid, hash, file)`.
     pub songs: Vec<(u64, String, String)>,
     /// The transitions between them as the set played them, and how each was chosen.
@@ -111,7 +114,9 @@ pub fn track_workspace(
     let first = focus.saturating_sub(1);
     let last = (focus + 1).min(n - 1);
     let end = |k: usize| pos[k].start_beat + pos[k].duration_beats;
-    let zero = |k: usize| pos[k].start_beat - pos[k].cue_beat;
+    let zero = |k: usize| pos[k].zero();
+    // Mix beat where song `k`'s own beat `b` is heard (a loop's first pass).
+    let heard = |k: usize, b: f64| zero(k) + heard_beat(&pos[k].loops, b);
 
     // The window: the whole track, a few bars of the song before the transition into it, and
     // of the song after the transition out. Everything the transitions reach is in it.
@@ -152,7 +157,7 @@ pub fn track_workspace(
         let (mut shown, mut hidden) = (Vec::new(), Vec::new());
         for fx in &e.edit.effects {
             match fx.time_range() {
-                Some((a, b)) if zero(k) + a >= from - SLACK && zero(k) + b <= to + SLACK => shown.push(fx.clone()),
+                Some((a, b)) if heard(k, a) >= from - SLACK && heard(k, b) <= to + SLACK => shown.push(fx.clone()),
                 _ => hidden.push(fx.clone()),
             }
         }
@@ -170,7 +175,7 @@ pub fn track_workspace(
         }
         shown_effects.push(shown);
         hidden_effects.push(hidden);
-        parts.push((k, from, to, TrackEdit { props: e.edit.props.clone(), effects: lane, clips: Vec::new() }));
+        parts.push((k, from, to, TrackEdit { props: e.edit.props.clone(), effects: lane, ..TrackEdit::default() }));
     }
 
     // Clips: the transitions', and the track edits' that the file shows.
@@ -259,8 +264,17 @@ pub fn track_workspace(
 
     out.push_str("timeline {\n");
     for (k, from, to, edit) in &parts {
-        let cue = pos[*k].cue_beat + (from - pos[*k].start_beat);
-        out.push_str(&song_play(&ids[&set.entries[*k].hash], &pos[*k].deck, from - lo, cue, to - from, edit, None));
+        // Its parts, cut to what the file shows of it.
+        let z = zero(*k);
+        let shown: Vec<SongPart> = pos[*k]
+            .parts()
+            .into_iter()
+            .filter_map(|p| {
+                let (a, b) = ((z + p.start).max(*from), (z + p.end()).min(*to));
+                (b - a > 1e-6).then_some(SongPart { start: a - z, cue: p.cue + (a - z - p.start), duration: b - a })
+            })
+            .collect();
+        out.push_str(&song_play(&ids[&set.entries[*k].hash], &pos[*k].deck, z - lo, &shown, edit, None));
     }
     let mut shown_clips = Vec::new();
     for ((z, c, _, owner), deck) in clips.iter().zip(&decks) {
@@ -323,6 +337,7 @@ pub fn track_workspace(
     let ctx = TrackContext {
         first,
         focus,
+        focus_deck: pos[focus].deck.clone(),
         songs: (first..=last)
             .map(|k| (set.entries[k].uid, set.entries[k].hash.clone(), set.entries[k].file.clone()))
             .collect(),
@@ -338,11 +353,20 @@ pub fn track_workspace(
 }
 
 /// One song as the working file plays it on decks A and B: where it starts and ends, and its
-/// own beat 0 (mix beats).
+/// parts (mix beats).
 struct Placed {
     start: f64,
     end: f64,
-    zero: f64,
+    parts: Vec<SongPart>,
+}
+
+impl Placed {
+    /// Mix beat of its own beat 0 on the grid it is heard on, with `loops` before its first
+    /// part counted out (see [`crate::EntryPosition::zero`]).
+    fn zero(&self, loops: &[SongLoop]) -> f64 {
+        let first = &self.parts[0];
+        first.start - heard_beat(loops, first.cue)
+    }
 }
 
 /// The songs on decks A and B, in order, each joined back from its parts.
@@ -352,21 +376,24 @@ fn placed_songs(mix: &CompiledMix) -> Vec<Placed> {
     let mut out: Vec<(Placed, &str, &str)> = Vec::new();
     for p in main {
         let end = p.set_start_beat + p.duration_beats;
+        let part = SongPart { start: p.set_start_beat, cue: p.track_cue_in_beat, duration: p.duration_beats };
         if let Some((last, track, deck)) = out.last_mut()
             && *track == p.track_id
             && *deck == p.deck
             && (last.end - p.set_start_beat).abs() < 0.5
         {
             last.end = end;
+            last.parts.push(part);
             continue;
         }
-        out.push((
-            Placed { start: p.set_start_beat, end, zero: p.set_start_beat - p.track_cue_in_beat },
-            &p.track_id,
-            &p.deck,
-        ));
+        out.push((Placed { start: p.set_start_beat, end, parts: vec![part] }, &p.track_id, &p.deck));
     }
     out.into_iter().map(|(p, _, _)| p).collect()
+}
+
+/// The line without its time (` at …`), to know a line of the file's own however far it moved.
+fn untimed(line: &str) -> &str {
+    line.rsplit_once(" at ").map_or(line, |(head, _)| head)
 }
 
 /// Reads the track editor's working file back. `ctx` is what [`track_workspace`] returned.
@@ -384,15 +411,28 @@ pub fn read_track_workspace(
             names.join(", then ")
         ))
     };
-    // The transitions' effect settings are not effects of any song.
-    let src: String =
-        src.lines().filter(|l| !ctx.fx_lines.iter().any(|f| f == l.trim())).map(|l| format!("{l}\n")).collect();
+    // The transitions' effect settings are not effects of any song (a loop may have moved them).
+    let src: String = src
+        .lines()
+        .filter(|l| !ctx.fx_lines.iter().any(|f| untimed(f) == untimed(l.trim())))
+        .map(|l| format!("{l}\n"))
+        .collect();
     let dsl = |e| SetError::from_dsl(&src, 0, e);
     let mix = compile_script(&parse_script(&src).map_err(dsl)?, &HashMap::new()).map_err(dsl)?;
     let placed = placed_songs(&mix);
     if placed.len() != count {
         return Err(wrong_songs());
     }
+    // The track's loops, from how its parts jump. Those of the songs either side stay as they
+    // were: the file shows only part of them.
+    let focus = ctx.focus - ctx.first;
+    let focus_loops = loops_of_parts(&placed[focus].parts).map_err(|why| {
+        SetError::Invalid(format!(
+            "{}: {why}. Only loops (a stretch played over, then the song carrying on) can be kept",
+            ctx.songs[focus].2
+        ))
+    })?;
+    let loops_of = |r: usize| if r == focus { focus_loops.clone() } else { ctx.edits[r].loops.clone() };
 
     // Who each clip belongs to: where it came from if it is still where it was, else the
     // transition it lies in, else the song it overlaps most (the track being edited on a tie).
@@ -413,13 +453,12 @@ pub fn read_track_workspace(
             }
         }
         let overlap = |r: usize| (e.min(placed[r].end) - s.max(placed[r].start)).max(0.0);
-        let focus = ctx.focus - ctx.first;
         let best = (0..count).max_by(|&x, &y| overlap(x).total_cmp(&overlap(y)).then((y == focus).cmp(&(x == focus))));
         Owner::Song(best.unwrap_or(focus))
     };
     let zero_of = |o: Owner| match o {
         Owner::Joint(r) => placed[r + 1].start,
-        Owner::Song(r) => placed[r].zero,
+        Owner::Song(r) => placed[r].zero(&loops_of(r)),
     };
     let (rest, taken, clip_files) = take_clips_by(&src, files, &|_, p| Ok(zero_of(owner(p))))?;
     let mut joint_clips = Vec::new();
@@ -438,9 +477,31 @@ pub fn read_track_workspace(
     };
     let in_body = |r: usize, e: &EffectStmt| ctx.shown_effects.get(r).is_some_and(|shown| shown.contains(e));
     let imported = import_with_clips(&rest, "", &mut find, joint_clips, &in_body)?;
+    let mut notes = imported.notes;
+    // Why a song's jumps were not read as loops: the track's own were (or it failed above).
+    notes.extend(imported.jump_notes.into_iter().filter(|(r, _)| *r == focus).map(|(_, n)| n));
     let entries = &imported.setlist.entries;
     if entries.len() != count || entries.iter().zip(&ctx.songs).any(|(e, (_, hash, _))| &e.hash != hash) {
         return Err(wrong_songs());
+    }
+
+    // A loop must lie in the track's body, between its transitions.
+    let body_from = match focus.checked_sub(1) {
+        Some(j) => imported.transitions[j].entry + imported.transitions[j].length.max(0.0),
+        None => placed[focus].parts[0].cue,
+    };
+    let body_to = match imported.transitions.get(focus) {
+        Some(t) => t.exit,
+        None => f64::INFINITY,
+    };
+    let (_, left_out) = usable_loops(&focus_loops, body_from, body_to);
+    for l in left_out {
+        notes.push(format!(
+            "{}: its loop from beat {} to {} won't play: a loop must lie between the transitions either side",
+            ctx.songs[focus].2,
+            fmt_beats(l.start),
+            fmt_beats(l.end)
+        ));
     }
 
     let mut transitions = Vec::new();
@@ -477,10 +538,11 @@ pub fn read_track_workspace(
             props: e.edit.props.clone(),
             effects: ctx.hidden_effects[r].iter().cloned().chain(e.edit.effects.iter().cloned()).collect(),
             clips: ctx.hidden_clips[r].iter().cloned().chain(clips).collect(),
+            loops: loops_of(r),
         })
         .collect();
     let tempos = entries.iter().map(|e| e.bpm.or(imported.setlist.master_bpm).unwrap_or(0.0)).collect();
-    Ok(EditedTrack { transitions, edits, tempos, grids: imported.grids, notes: imported.notes, clip_files })
+    Ok(EditedTrack { transitions, edits, tempos, grids: imported.grids, notes, clip_files })
 }
 
 #[cfg(test)]
@@ -594,5 +656,88 @@ mod tests {
         let back = files(|f| read_track_workspace(&src, &ctx, &songs, f)).unwrap();
         assert_eq!(back.transitions.len(), 1);
         assert!(back.transitions[0].same_as(&ab), "{}", back.transitions[0].to_text());
+    }
+
+    #[test]
+    fn a_looped_track_plays_longer_and_its_loop_survives_the_editor() {
+        let songs = library();
+        let (mut set, store, ab, bc) = fixture();
+        let plain = compile_setlist(&set, &store, &songs).unwrap();
+        let l = SongLoop { start: 64.0, end: 72.0, count: 4 };
+        set.entries[1].edit.loops.push(l);
+        set.entries[1].edit.effects.push(fx("set eq.low = 30% at 66b"));
+        set.entries[1].edit.effects.push(fx("set eq.mid = 50% at 100b"));
+        let compiled = compile_setlist(&set, &store, &songs).unwrap();
+        assert!(compiled.warnings.is_empty(), "{:?}", compiled.warnings);
+        // B plays 24 beats longer, so C and the transition into it come 24 beats later.
+        assert_eq!(compiled.joints[1].at_beat, plain.joints[1].at_beat + 24.0);
+        assert_eq!(compiled.positions[2].start_beat, plain.positions[2].start_beat + 24.0);
+        assert_eq!(compiled.positions[1].duration_beats, plain.positions[1].duration_beats + 24.0);
+        // B's parts: up to the loop, four passes, then the rest; each keyed to its song.
+        let b: Vec<_> = compiled.mix.placements.iter().filter(|p| p.deck == "B").collect();
+        assert_eq!(b.len(), 6, "{}", compiled.script);
+        assert!(compiled.script.contains("key = \"song:2#6\""), "{}", compiled.script);
+        // The effect in the loop plays on its first pass; the one after it, later with the song.
+        let eq = |band: mix_types::EqBand| {
+            let target = mix_types::ParamTarget::DeckEq { deck: "B".into(), band };
+            compiled.mix.automations.iter().find(|a| a.target == target).unwrap().keyframes[0].time.beat
+        };
+        assert_eq!(eq(mix_types::EqBand::Low), 64.0 + 66.0);
+        assert_eq!(eq(mix_types::EqBand::Mid), 64.0 + 100.0 + 24.0);
+
+        let (src, ctx) = track_workspace(&set, &compiled, 1, &songs, &|_| None).unwrap();
+        let back = files(|f| read_track_workspace(&src, &ctx, &songs, f)).unwrap();
+        assert!(back.notes.is_empty(), "{:?}", back.notes);
+        assert_eq!(back.edits[1].loops, vec![l]);
+        assert_eq!(back.edits[1], set.entries[1].edit);
+        assert!(back.transitions[0].same_as(&ab), "{}", back.transitions[0].to_text());
+        assert!(back.transitions[1].same_as(&bc), "{}", back.transitions[1].to_text());
+    }
+
+    #[test]
+    fn looping_in_the_editor_moves_what_follows_and_saves_as_a_loop() {
+        let songs = library();
+        let (set, store, ab, bc) = fixture();
+        let compiled = compile_setlist(&set, &store, &songs).unwrap();
+        let (src, ctx) = track_workspace(&set, &compiled, 1, &songs, &|_| None).unwrap();
+        assert_eq!(ctx.focus_deck, "B");
+        let mix = compile_script(&parse_script(&src).unwrap(), &HashMap::new()).unwrap();
+        let track = mix.placements.iter().find(|p| p.deck == "B").unwrap();
+        let zero = track.set_start_beat - track.track_cue_in_beat;
+        let looped =
+            mix_dsl::song_edit::loop_region(&src, &mix, track.id, zero + 96.0, zero + 104.0, 3, Some("B")).unwrap();
+
+        let back = files(|f| read_track_workspace(&looped, &ctx, &songs, f)).unwrap();
+        assert!(back.notes.is_empty(), "{:?}", back.notes);
+        assert_eq!(back.edits[1].loops, vec![SongLoop { start: 96.0, end: 104.0, count: 3 }]);
+        assert!(back.transitions[0].same_as(&ab), "{}", back.transitions[0].to_text());
+        assert!(back.transitions[1].same_as(&bc), "{}\n---\n{}", back.transitions[1].to_text(), bc.to_text());
+
+        // Not inside a transition, and only the track being edited.
+        let c = mix.placements.iter().find(|p| p.deck == "A" && p.set_start_beat > track.set_start_beat).unwrap();
+        assert!(
+            mix_dsl::song_edit::loop_region(
+                &src,
+                &mix,
+                track.id,
+                c.set_start_beat,
+                c.set_start_beat + 4.0,
+                2,
+                Some("B")
+            )
+            .is_err()
+        );
+        assert!(
+            mix_dsl::song_edit::loop_region(
+                &src,
+                &mix,
+                c.id,
+                c.set_start_beat + 20.0,
+                c.set_start_beat + 24.0,
+                2,
+                Some("B")
+            )
+            .is_err()
+        );
     }
 }
