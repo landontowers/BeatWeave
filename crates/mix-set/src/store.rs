@@ -16,10 +16,7 @@ pub fn default_data_dir() -> PathBuf {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     let (new_dir, legacy) = if cfg!(target_os = "macos") {
-        (
-            home.join("Library/Application Support/BeatWeave"),
-            home.join("Library/Application Support/DjMixScripter"),
-        )
+        (home.join("Library/Application Support/BeatWeave"), home.join("Library/Application Support/DjMixScripter"))
     } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let xdg = PathBuf::from(xdg);
         (xdg.join("beatweave"), xdg.join("djmixscripter"))
